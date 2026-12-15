@@ -46,6 +46,6 @@
   },
   "//": "G190: Remove the minimatch override when ESLint accepts minimatch 11 or newer, then verify the lint file census and diagnostics again.",
   "overrides": {
-    "minimatch": "11.0.5"
+    "minimatch": "11.0.13"
   }
 }
