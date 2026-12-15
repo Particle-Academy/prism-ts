@@ -6,6 +6,8 @@ import type { ToolResultValue } from '../../../value-objects/tool-result.js';
 import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
+import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
+import { ToolCall } from '../../../value-objects/tool-call.js';
 
 /**
  * Map messages onto Anthropic's `messages` array.
@@ -25,8 +27,10 @@ import { replayableMessages } from '../../../value-objects/messages/replayable-m
  *      blocks inside ONE user turn rather than as several user turns.
  *
  * @throws PrismError code `unknown_message_type`
+ * @throws PrismError code `invalid_tool_call_id`
  */
 export function mapMessages(messages: readonly Message[]): JsonValue[] {
+  refuseInvalidToolCallIds(messages);
   const items: JsonObject[] = [];
 
   for (const message of replayableMessages(messages)) {
@@ -82,6 +86,12 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
   }
 }
 
+function replayableToolUse(block: JsonObject): JsonObject {
+  if (block.type !== 'tool_use') return block;
+  const stored = new ToolCall('', '', ToolCall.storableArguments(block.input));
+  return stored.hasMalformedArguments() ? { ...block, input: {} } : block;
+}
+
 /** Whether a stored tool_use input is this call's input, canonically. Input that cannot be encoded never matches. */
 function sameInput(stored: JsonValue | undefined, input: JsonObject): boolean {
   try {
@@ -107,7 +117,11 @@ export function mapSystem(systemPrompts: readonly SystemMessage[]): string | nul
 function mapAssistantMessage(message: AssistantMessage, items: JsonObject[]): void {
   const replay = message.additionalContent.content_blocks;
   if (Array.isArray(replay)) {
-    const content: JsonValue[] = replayContentBlocks(replay);
+    // A stored tool_use input that could not be sent as written (one a call's
+    // arguments would refuse) is replayed as {}, the same replay every other
+    // path sends for an answered call with unusable arguments, and as OpenAI
+    // replays a stored function_call.
+    const content: JsonValue[] = replayContentBlocks(replay).map(replayableToolUse);
     // The blocks are replayed as stored, but they need not hold the turn's
     // tool calls: parse-response stores them without tool_use, and blocks
     // ahead of a fallback block are not replayed. Every call not already a

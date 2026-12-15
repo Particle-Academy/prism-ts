@@ -37,6 +37,8 @@ export type PrismErrorCode =
   | 'duplicate_tool_call_id'
   /** A tool result does not name exactly one tool call of the request. */
   | 'unresolved_tool_result'
+  /** A tool call's or tool result's id, or result id, is not a string (a result id may also be null). */
+  | 'invalid_tool_call_id'
   /** A strict tool schema violates a provider's required root properties. */
   | 'invalid_tool_schema'
   /** A value in the message list is not a message this port knows how to map. */
@@ -253,6 +255,13 @@ export class PrismError extends Error {
     return new PrismError(
       'unresolved_tool_result',
       'A tool result in this request does not name exactly one of its tool calls, so it could not be sent under that call.',
+    );
+  }
+
+  static invalidToolCallId(): PrismError {
+    return new PrismError(
+      'invalid_tool_call_id',
+      'A tool call or tool result in this request has an id that is not a string, so it could not be paired.',
     );
   }
 

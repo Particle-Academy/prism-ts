@@ -7,6 +7,7 @@ import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-re
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
+import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
 /**
@@ -25,11 +26,13 @@ import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
  *      produced it.
  *
  * @throws PrismError code `unknown_message_type`
+ * @throws PrismError code `invalid_tool_call_id`
  */
 export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
+  refuseInvalidToolCallIds(messages);
   const items: JsonValue[] = [];
   const emitted: Emitted[] = [];
   const outputs: { item: JsonObject; toolResult: ToolResult }[] = [];
@@ -90,8 +93,11 @@ function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
   }
 }
 
-/** A function_call the request carries: the call it is (null for a stored item that holds no call) and its call_id. */
-interface Emitted { callId: string | null; wire: JsonValue }
+/**
+ * A function_call the request carries: whether it holds one of the request's
+ * calls, the id of that call (null when it holds none), and its call_id.
+ */
+interface Emitted { holds: boolean; callId: string | null; wire: JsonValue }
 
 /**
  * The call_id a tool result is sent with, checked against the function_calls
@@ -115,12 +121,14 @@ interface Emitted { callId: string | null; wire: JsonValue }
  * @throws PrismError code `unresolved_tool_result`
  */
 function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]): JsonValue {
-  const named = emitted.filter((entry) => entry.callId === toolResult.toolCallId);
+  // Only a function_call that holds a call is named by a call id; a stored
+  // item holding no call is never a result's call, whatever its marker.
+  const named = emitted.filter((entry) => entry.holds && entry.callId === toolResult.toolCallId);
   const rid = toolResult.toolCallResultId;
   if (rid !== null) {
     if (rid === '') throw PrismError.unresolvedToolResult();
     if (named.length > 0 && !named.some((entry) => entry.wire === rid)) throw PrismError.unresolvedToolResult();
-    if (emitted.some((entry) => entry.wire === rid && entry.callId !== toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
+    if (emitted.some((entry) => entry.wire === rid && !(entry.holds && entry.callId === toolResult.toolCallId))) throw PrismError.unresolvedToolResult();
     return rid;
   }
   const call = named[0];
@@ -190,12 +198,12 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, toolCall, (item) => item.call_id === toolCall.resultId); });
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, toolCall, (item) => item.call_id === toolCall.id); });
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, toolCall, (item) => item.id === toolCall.id); });
-    for (const item of unclaimed) emitted.push({ callId: null, wire: item.call_id ?? null });
-    for (const [at, item] of held) emitted.push({ callId: message.toolCalls[at]!.id, wire: item.call_id ?? null });
+    for (const item of unclaimed) emitted.push({ holds: false, callId: null, wire: item.call_id ?? null });
+    for (const [at, item] of held) emitted.push({ holds: true, callId: message.toolCalls[at]!.id, wire: item.call_id ?? null });
     for (const [at, toolCall] of message.toolCalls.entries()) {
       if (held.has(at)) continue;
       items.push(functionCallItem(toolCall));
-      emitted.push({ callId: toolCall.id, wire: callIdOf(toolCall) });
+      emitted.push({ holds: true, callId: toolCall.id, wire: callIdOf(toolCall) });
     }
     return;
   }
@@ -213,7 +221,7 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
 
       for (const toolCall of toolCalls) {
         items.push(functionCallItem(toolCall));
-        emitted.push({ callId: toolCall.id, wire: callIdOf(toolCall) });
+        emitted.push({ holds: true, callId: toolCall.id, wire: callIdOf(toolCall) });
       }
     }
   }

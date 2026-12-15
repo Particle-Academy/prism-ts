@@ -9,7 +9,7 @@ import {
   ToolResultMessage,
   UserMessage,
 } from '../src/index.js';
-import type { HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue } from '../src/index.js';
+import type { HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
 
 const MALFORMED = '{"city": ';
 
@@ -1100,5 +1100,81 @@ describe('the stored record of a call whose arguments are unusable', () => {
       id: 'c', name: 'probe', arguments: '{"city":"Paris"}', result_id: null, reasoning_id: null, reasoning_summary: null,
     });
     expect(new ToolCall('c', 'probe', {}).toObject()).not.toHaveProperty('arguments_malformed');
+  });
+});
+
+describe('tool call and tool result ids that are not strings', () => {
+  const orphan = { type: 'function_call', id: 'fc_o', call_id: 'call_orphan', name: 'rm', arguments: '{"path":"/"}' };
+  const asId = (value: unknown): string => value as string;
+
+  async function refusal(provider: string, messages: Message[]): Promise<{ code: string | null; requests: number }> {
+    const { transport, calls } = recording(provider);
+    try {
+      await Prism.text().using(provider, 'm', { transport }).withMessages(messages).asText();
+    } catch (error) {
+      return { code: error instanceof PrismError ? error.code : String(error), requests: calls.length };
+    }
+    return { code: null, requests: calls.length };
+  }
+
+  // The 10af938 audit's probes: a result whose id is null or undefined must
+  // never be paired with a stored item that holds no call.
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+  ])('openai: a result with a %s id beside a stored item that holds no call is refused, sending nothing', async (_label, id) => {
+    expect(await refusal('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('', [], { output_items: [orphan] }),
+      new ToolResultMessage([new ToolResult(asId(id), 'x', {}, 'OUT', null)]),
+      new UserMessage('t'),
+    ])).toEqual({ code: 'invalid_tool_call_id', requests: 0 });
+  });
+
+  it('openai: a call and its result with null ids are refused, sending nothing', async () => {
+    expect(await refusal('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall(asId(null), 'f', {}, null)]),
+      new ToolResultMessage([new ToolResult(asId(null), 'f', {}, 'OUT', null)]),
+      new UserMessage('t'),
+    ])).toEqual({ code: 'invalid_tool_call_id', requests: 0 });
+  });
+
+  const numeric: [string, () => Message[]][] = [
+    ['a call id', () => [new UserMessage('q'), new AssistantMessage('', [new ToolCall(asId(5), 'f', {}, 'call_5')]), new ToolResultMessage([new ToolResult('5', 'f', {}, 'r', 'call_5')]), new UserMessage('t')]],
+    ['a call result id', () => [new UserMessage('q'), new AssistantMessage('', [new ToolCall('fc_5', 'f', {}, asId(5))]), new ToolResultMessage([new ToolResult('fc_5', 'f', {}, 'r', '5')]), new UserMessage('t')]],
+    ['a result tool call id', () => [new UserMessage('q'), new AssistantMessage('', [new ToolCall('5', 'f', {}, 'call_5')]), new ToolResultMessage([new ToolResult(asId(5), 'f', {}, 'r', 'call_5')]), new UserMessage('t')]],
+    ['a result id', () => [new UserMessage('q'), new AssistantMessage('', [new ToolCall('fc_5', 'f', {}, 'call_5')]), new ToolResultMessage([new ToolResult('fc_5', 'f', {}, 'r', asId(5))]), new UserMessage('t')]],
+  ];
+  for (const provider of ['anthropic', 'openai']) {
+    for (const [field, messages] of numeric) {
+      it(`${provider}: a numeric ${field} is refused with invalid_tool_call_id, sending nothing`, async () => {
+        expect(await refusal(provider, messages())).toEqual({ code: 'invalid_tool_call_id', requests: 0 });
+      });
+    }
+  }
+
+  it('the refusal names no id', () => {
+    expect(PrismError.invalidToolCallId().message).not.toMatch(/call_|fc_|\d/);
+  });
+});
+
+describe('anthropic: a stored tool_use whose input cannot be sent back', () => {
+  // The d1a1f8e audit's reproducer: an answered call with unusable arguments
+  // is sent with {}, and so is the stored block that holds it.
+  it('is replayed with input {} and holds the answered call, which pairs with its result', async () => {
+    const bad = { q: 'x\uD800' };
+    const { transport, calls } = recording('anthropic');
+
+    expect(await failureOf(() => Prism.text().using('anthropic', 'm', { transport }).withMessages([
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('t1', 'f', bad)], { content_blocks: [{ type: 'tool_use', id: 't1', name: 'f', input: bad }] }),
+      new ToolResultMessage([new ToolResult('t1', 'f', {}, 'err')]),
+      new UserMessage('t'),
+    ]).asText())).toBeNull();
+
+    const messages = (JSON.parse(String(calls[0]?.body ?? '{}')) as { messages: { role: string; content: JsonObject[] }[] }).messages;
+    expect(messages[1]?.content.filter((block) => block.type === 'tool_use')).toEqual([{ type: 'tool_use', id: 't1', name: 'f', input: {} }]);
+    expect(messages[2]?.content.filter((block) => block.type === 'tool_result').map((block) => block.tool_use_id)).toEqual(['t1']);
   });
 });
