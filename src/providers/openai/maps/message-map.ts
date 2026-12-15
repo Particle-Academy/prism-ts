@@ -150,12 +150,17 @@ function isSameCall(item: JsonObject, toolCall: ToolCall): boolean {
 function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[]): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
-    // The same replay every other path sends for unusable arguments.
-    const replayed = replayableItems(replay).map((item) => (
-      item.type === 'function_call'
-        ? { ...item, arguments: new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText() }
-        : item
-    ));
+    // The same replay every other path sends for unusable arguments. An
+    // empty item id is no item id (a compatible server may omit them), so it
+    // is left out, as for a call this package sends itself.
+    const replayed = replayableItems(replay).map((item) => {
+      if (item.type !== 'function_call') return item;
+      const { id, ...rest } = item;
+      return {
+        ...(id === '' ? rest : item),
+        arguments: new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText(),
+      };
+    });
     items.push(...replayed);
     // The items are replayed as stored, but they need not hold every call of
     // the turn. Each call not among them goes after them, so every

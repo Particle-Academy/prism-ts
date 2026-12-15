@@ -631,6 +631,26 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(input.filter((item) => item.type === 'function_call_output')).toEqual([{ type: 'function_call_output', call_id: 'fc_1', output: 'r1' }]);
   });
 
+  it('openai: a stored function_call with an empty item id is replayed without one, and still holds its call', async () => {
+    const { transport, calls } = recording('openai');
+
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'f', {}, 'call_1')], {
+        output_items: [{ type: 'function_call', id: '', call_id: 'call_1', name: 'f', arguments: '{}' }],
+      }),
+      new ToolResultMessage([new ToolResult('fc_1', 'f', {}, 'r1', 'call_1')]),
+    ]).asText())).toBeNull();
+
+    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
+    const functionCallItems = input.filter((item) => item.type === 'function_call');
+
+    expect(functionCallItems).toHaveLength(1);
+    expect(Object.hasOwn(functionCallItems[0]!, 'id')).toBe(false);
+    expect(functionCallItems[0]).toMatchObject({ call_id: 'call_1', name: 'f', arguments: '{}' });
+    expect(input.filter((item) => item.type === 'function_call_output')).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: 'r1' }]);
+  });
+
   it('openai: a call with no result id is sent without an item id; one with a result id keeps it', async () => {
     const sent = await functionCalls([new ToolCall('callX', 'w', { a: 1 }), new ToolCall('fc_2', 'w', { b: 2 }, 'call_2')], []);
 
