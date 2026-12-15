@@ -75,21 +75,25 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
     items.push(...replayed);
     // The items are replayed as stored, but they need not hold every call of
     // the turn. Each call not among them goes after them, so every
-    // function_call_output that follows has its function_call (G-416). A
-    // stored function_call holds a call when its call_id is the call's result
-    // id, or, failing that, when its id is the call's id: a call can have no
-    // result id. Each stored item holds one call at most, so two calls sharing
-    // an id need two items.
+    // function_call_output that follows has its function_call (G-416).
+    // A call with a result id is held only by a stored function_call whose
+    // call_id is that result id; it never falls back to the item id. A call
+    // with no result id (OpenAI stream and Chat Completions calls) is held by
+    // a stored function_call whose id is the call's id, among the items no
+    // call with a result id holds. Each stored item holds one call at most,
+    // so two calls sharing an id need two items.
     const unclaimed = replayed.filter((item) => item.type === 'function_call');
-    const claim = (matches: (item: (typeof unclaimed)[number]) => boolean): boolean => {
-      const at = unclaimed.findIndex(matches);
-      if (at === -1) return false;
-      unclaimed.splice(at, 1);
-      return true;
+    const held = new Set<number>();
+    const claim = (at: number, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
+      const found = unclaimed.findIndex(matches);
+      if (found === -1) return;
+      unclaimed.splice(found, 1);
+      held.add(at);
     };
-    for (const toolCall of message.toolCalls) {
-      if (toolCall.resultId !== null && claim((item) => item.call_id === toolCall.resultId)) continue;
-      if (claim((item) => item.id === toolCall.id)) continue;
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, (item) => item.call_id === toolCall.resultId); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, (item) => item.id === toolCall.id); });
+    for (const [at, toolCall] of message.toolCalls.entries()) {
+      if (held.has(at)) continue;
       items.push({
         id: toolCall.id,
         call_id: toolCall.resultId,

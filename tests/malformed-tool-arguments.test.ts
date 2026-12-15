@@ -172,6 +172,42 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(sent[0]).toMatchObject({ id: 'fc1', call_id: 'c1' });
   });
 
+  /** The function_call items an OpenAI request carries, for one assistant turn replaying `outputItems`. */
+  async function functionCalls(toolCalls: ToolCall[], outputItems: JsonObject[]): Promise<JsonObject[]> {
+    const { transport, calls } = recording('openai');
+
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('Weather?'),
+      new AssistantMessage('', toolCalls, { output_items: outputItems }),
+    ]).asText())).toBeNull();
+
+    return (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input.filter((item) => item.type === 'function_call');
+  }
+
+  it('openai: a call with a result id claims its stored function_call before a call with none can take it by id', async () => {
+    const sent = await functionCalls(
+      [new ToolCall('x', 'w', { a: 1 }), new ToolCall('y', 'w', { b: 2 }, 'c1')],
+      [{ type: 'function_call', id: 'x', call_id: 'c1', name: 'w', arguments: '{"b":2}' }],
+    );
+
+    // One function_call per call: B (result id c1) is the stored item, sent
+    // once; A (no result id) is not held by it and is appended.
+    expect(sent).toHaveLength(2);
+    expect(sent.filter((item) => item.call_id === 'c1')).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ id: 'x', call_id: 'c1', arguments: '{"b":2}' });
+    expect(sent[1]).toMatchObject({ id: 'x', call_id: null, arguments: '{"a":1}' });
+  });
+
+  it('openai: a call with a result id is not held by a stored function_call that only shares its id', async () => {
+    const sent = await functionCalls(
+      [new ToolCall('fc1', 'w', { a: 1 }, 'r1')],
+      [{ type: 'function_call', id: 'fc1', call_id: 'OTHER', name: 'w', arguments: '{"a":1}' }],
+    );
+
+    expect(sent.filter((item) => item.call_id === 'r1')).toHaveLength(1);
+    expect(sent.find((item) => item.call_id === 'r1')).toMatchObject({ id: 'fc1', arguments: '{"a":1}' });
+  });
+
   it('openai: replays a stored output item empty once answered', async () => {
     const { transport, calls } = recording('openai');
     const item = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'weather', arguments: MALFORMED };
