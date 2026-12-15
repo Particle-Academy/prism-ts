@@ -141,7 +141,36 @@ describe('a tool call whose arguments could not be parsed', () => {
       );
       expect(calls).toHaveLength(0);
     });
+
+    it(`${provider}: replaying ${Object.keys(stored)[0]} sends a call it does not hold empty once answered`, async () => {
+      const { transport, calls } = recording(provider);
+
+      expect(await failureOf(() => Prism.text().using(provider, 'm', { transport }).withMessages([
+        new UserMessage('Weather?'),
+        new AssistantMessage('Checking.', [new ToolCall('call_1', 'weather', MALFORMED, 'call_1')], stored),
+        new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'Tool call arguments are not valid JSON', 'call_1')]),
+      ]).asText())).toBeNull();
+
+      expect(replayed(provider, calls[0])).toEqual(provider === 'openai' ? '{}' : {});
+    });
   }
+
+  it('openai: a stored function_call holds a call with no result id by its id, so the call is sent once', async () => {
+    const { transport, calls } = recording('openai');
+
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('fc1', 'w', { a: 1 })], {
+        output_items: [{ type: 'function_call', id: 'fc1', call_id: 'c1', name: 'w', arguments: '{"a":1}' }],
+      }),
+    ]).asText())).toBeNull();
+
+    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
+    const sent = input.filter((item) => item.type === 'function_call');
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ id: 'fc1', call_id: 'c1' });
+  });
 
   it('openai: replays a stored output item empty once answered', async () => {
     const { transport, calls } = recording('openai');

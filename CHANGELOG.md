@@ -4,8 +4,9 @@
 
 ## 0.12.1 — 2026-12-15
 
-- An assistant message's stored provider content (Anthropic `content_blocks`, OpenAI Responses `output_items`) no longer drops the message's tool calls that are missing from it. Each such call is now sent after the replayed content, so every tool result that follows has its tool call. On Anthropic the order stays thinking, then text, then tool_use.
-- Such a call is now checked like any other tool call in the history. If no later tool result answers it and its arguments cannot be parsed, the call fails with `PrismError` (`malformed_tool_call_arguments`) before any request is sent, as it already did for a message without stored provider content. It used to be dropped from the request without an error. Once a tool result answers it, it is sent with empty arguments, as before.
+- An assistant message's stored provider content (Anthropic `content_blocks`, OpenAI Responses `output_items`) no longer drops the message's tool calls that are missing from it. Each such call is now sent after the replayed content, so every tool result that follows has its tool call. On Anthropic the order stays thinking, then text, then tool_use. On OpenAI a stored `function_call` holds a call when its `call_id` is the call's result id, or when its `id` is the call's id, so a call with no result id is not sent twice.
+- Such a call is now checked like any other tool call in the history. If no later tool result answers it and its arguments cannot be parsed, the call fails with `PrismError` (`malformed_tool_call_arguments`) before any request is sent, as it already did for a message without stored provider content. It used to be dropped from the request without an error. Once a tool result answers it, it is sent with empty arguments, as an answered call without stored provider content already is.
+- A tool call on a replayed turn that no later tool result answers now reaches the provider, as it already did for a message without stored provider content, so a conversation must answer it before continuing.
 
 ## 0.12.0 — 2026-11-26
 

@@ -74,14 +74,22 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
     ));
     items.push(...replayed);
     // The items are replayed as stored, but they need not hold every call of
-    // the turn. Each call not among them, counted by call id occurrence, goes
-    // after them, so every function_call_output that follows has its
-    // function_call (G-416).
-    const held = new Map<JsonValue | undefined, number>();
-    for (const item of replayed) if (item.type === 'function_call') held.set(item.call_id, (held.get(item.call_id) ?? 0) + 1);
+    // the turn. Each call not among them goes after them, so every
+    // function_call_output that follows has its function_call (G-416). A
+    // stored function_call holds a call when its call_id is the call's result
+    // id, or, failing that, when its id is the call's id: a call can have no
+    // result id. Each stored item holds one call at most, so two calls sharing
+    // an id need two items.
+    const unclaimed = replayed.filter((item) => item.type === 'function_call');
+    const claim = (matches: (item: (typeof unclaimed)[number]) => boolean): boolean => {
+      const at = unclaimed.findIndex(matches);
+      if (at === -1) return false;
+      unclaimed.splice(at, 1);
+      return true;
+    };
     for (const toolCall of message.toolCalls) {
-      const count = held.get(toolCall.resultId) ?? 0;
-      if (count > 0) { held.set(toolCall.resultId, count - 1); continue; }
+      if (toolCall.resultId !== null && claim((item) => item.call_id === toolCall.resultId)) continue;
+      if (claim((item) => item.id === toolCall.id)) continue;
       items.push({
         id: toolCall.id,
         call_id: toolCall.resultId,
