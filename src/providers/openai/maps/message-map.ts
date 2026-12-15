@@ -82,8 +82,8 @@ function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
     const seen = new Set<JsonValue | undefined>();
     for (const item of items) {
       if (!isJsonObject(item) || item.type !== type) continue;
-      // An item id is optional on input; only the ids present and non-empty can repeat.
-      if (key === 'id' && (!Object.hasOwn(item, 'id') || item.id === '')) continue;
+      // An item id is optional on input; only an id that is a non-empty string can repeat.
+      if (key === 'id' && (typeof item.id !== 'string' || item.id === '')) continue;
       if (seen.has(item[key])) throw PrismError.duplicateToolCallId();
       seen.add(item[key]);
     }
@@ -150,14 +150,15 @@ function isSameCall(item: JsonObject, toolCall: ToolCall): boolean {
 function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[]): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
-    // The same replay every other path sends for unusable arguments. An
-    // empty item id is no item id (a compatible server may omit them), so it
-    // is left out, as for a call this package sends itself.
+    // The same replay every other path sends for unusable arguments. An item
+    // id that is not a non-empty string is no item id (a compatible server
+    // may omit or null them), so it is left out, as for a call this package
+    // sends itself.
     const replayed = replayableItems(replay).map((item) => {
       if (item.type !== 'function_call') return item;
       const { id, ...rest } = item;
       return {
-        ...(id === '' ? rest : item),
+        ...(typeof id === 'string' && id !== '' ? item : rest),
         arguments: new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText(),
       };
     });
@@ -173,8 +174,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     // calls) is held, among the items no call with a result id holds, first
     // by one whose call_id is the call's id (the stream builds the id from
     // call_id), and failing that by one whose id is the call's id. Each pass
-    // runs over every call before the next starts. An empty item id was
-    // dropped above, so it holds no call by id. Each stored item holds
+    // runs over every call before the next starts. A non-string or empty
+    // item id was dropped above, so it holds no call by id. Each stored item holds
     // one call at most. A stored item that shares an id with a call but is not
     // that call holds nothing: the call is appended, and the duplicate check
     // below then decides whether the request can be sent.

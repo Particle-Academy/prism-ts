@@ -493,3 +493,112 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
     }
   }, 120_000);
 });
+
+// Fixed conversations, written by hand and independently of the pairing rule
+// above: each one is well formed, so it MUST be sent, and every result must go
+// out under its own call's call_id. These catch a rule that refuses too much,
+// which the generated conversations (whose oracle follows the rule) cannot.
+describe('G-416 fixed conversations that must be sent and pair', () => {
+  const fc = (id: string, name: string, args: string, callId: string | null): JsonObject => ({ type: 'function_call', id, call_id: callId, name, arguments: args });
+  const cases: { title: string; messages: Message[]; calls: [string, string][]; outputs: [string, string][] }[] = [
+    {
+      title: 'stream shape: a call with no result id held by its stored call_id, its result with none',
+      messages: [
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('call_s', 'lookup', { q: 1 })], { output_items: [fc('fc_s', 'lookup', '{"q":1}', 'call_s')] }),
+        new ToolResultMessage([new ToolResult('call_s', 'lookup', { q: 1 }, 'rs')]),
+        new UserMessage('t'),
+      ],
+      calls: [['call_s', '{"q":1}']],
+      outputs: [['call_s', 'rs']],
+    },
+    {
+      title: 'item-id shape: a call held by its stored item id, one result with the item call_id and one without a result id',
+      messages: [
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('fc_i', 'lookup', { q: 1 }), new ToolCall('fc_j', 'lookup', { q: 2 })], {
+          output_items: [fc('fc_i', 'lookup', '{"q":1}', 'call_i'), fc('fc_j', 'lookup', '{"q":2}', 'call_j')],
+        }),
+        new ToolResultMessage([new ToolResult('fc_i', 'lookup', { q: 1 }, 'ri', 'call_i'), new ToolResult('fc_j', 'lookup', { q: 2 }, 'rj')]),
+        new UserMessage('t'),
+      ],
+      calls: [['call_i', '{"q":1}'], ['call_j', '{"q":2}']],
+      outputs: [['call_i', 'ri'], ['call_j', 'rj']],
+    },
+    {
+      title: 'mixed: a call with a result id and one without, no stored content',
+      messages: [
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_b', 'search', { q: 2 })]),
+        new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a')]),
+        new UserMessage('t'),
+      ],
+      calls: [['call_a', '{"q":1}'], ['call_b', '{"q":2}']],
+      outputs: [['call_b', 'rb'], ['call_a', 'ra']],
+    },
+    {
+      title: 'late: a result sent after a later turn, with and without a result id',
+      messages: [
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_c', 'lookup', { q: 3 })]),
+        new UserMessage('q2'),
+        new AssistantMessage('', [new ToolCall('call_b', 'search', { q: 2 })]),
+        new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a'), new ToolResult('call_c', 'lookup', { q: 3 }, 'rc')]),
+        new UserMessage('t'),
+      ],
+      calls: [['call_a', '{"q":1}'], ['call_c', '{"q":3}'], ['call_b', '{"q":2}']],
+      outputs: [['call_b', 'rb'], ['call_a', 'ra'], ['call_c', 'rc']],
+    },
+    {
+      title: 'empty item ids: stored and sent calls with empty ids and distinct result ids',
+      messages: [
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('', 'lookup', { q: 1 }, 'call_1'), new ToolCall('', 'lookup', { q: 2 }, 'call_2')], {
+          output_items: [fc('', 'lookup', '{"q":1}', 'call_1')],
+        }),
+        new ToolResultMessage([new ToolResult('', 'lookup', { q: 1 }, 'r1', 'call_1'), new ToolResult('', 'lookup', { q: 2 }, 'r2', 'call_2')]),
+        new UserMessage('t'),
+      ],
+      calls: [['call_1', '{"q":1}'], ['call_2', '{"q":2}']],
+      outputs: [['call_1', 'r1'], ['call_2', 'r2']],
+    },
+    {
+      title: 'null item ids: stored calls with a null item id hold their calls by call_id',
+      messages: [
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('fc_1', 'lookup', { q: 1 }, 'call_1'), new ToolCall('fc_2', 'lookup', { q: 2 }, 'call_2')], {
+          output_items: [{ type: 'function_call', id: null, call_id: 'call_1', name: 'lookup', arguments: '{"q":1}' }, { type: 'function_call', id: null, call_id: 'call_2', name: 'lookup', arguments: '{"q":2}' }],
+        }),
+        new ToolResultMessage([new ToolResult('fc_1', 'lookup', { q: 1 }, 'r1', 'call_1'), new ToolResult('fc_2', 'lookup', { q: 2 }, 'r2', 'call_2')]),
+        new UserMessage('t'),
+      ],
+      calls: [['call_1', '{"q":1}'], ['call_2', '{"q":2}']],
+      outputs: [['call_1', 'r1'], ['call_2', 'r2']],
+    },
+    {
+      title: 'identical calls: two calls with the same name and arguments, one stored, results without result ids',
+      messages: [
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('call_x', 'lookup', { q: 1 }), new ToolCall('call_y', 'lookup', { q: 1 })], {
+          output_items: [fc('fc_y', 'lookup', '{"q":1}', 'call_y')],
+        }),
+        new ToolResultMessage([new ToolResult('call_y', 'lookup', { q: 1 }, 'ry'), new ToolResult('call_x', 'lookup', { q: 1 }, 'rx')]),
+        new UserMessage('t'),
+      ],
+      calls: [['call_y', '{"q":1}'], ['call_x', '{"q":1}']],
+      outputs: [['call_y', 'ry'], ['call_x', 'rx']],
+    },
+  ];
+
+  for (const { title, messages, calls, outputs } of cases) {
+    it(`openai: ${title}`, async () => {
+      const { body, refused } = await attempt('openai', messages);
+
+      expect(refused).toBeNull();
+      const input = (body?.input ?? []) as JsonObject[];
+      expect(input.filter((item) => item.type === 'function_call').map((item) => [item.call_id, item.arguments])).toEqual(calls);
+      expect(input.filter((item) => item.type === 'function_call_output').map((item) => [item.call_id, item.output])).toEqual(outputs);
+      expect(input.filter((item) => item.type === 'function_call').some((item) => item.id === null || item.id === '')).toBe(false);
+    });
+  }
+});

@@ -651,6 +651,28 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(input.filter((item) => item.type === 'function_call_output')).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: 'r1' }]);
   });
 
+  it('openai: stored function_calls with a null item id are replayed without one, hold their calls by call_id, and are not counted as repeats', async () => {
+    const { transport, calls } = recording('openai');
+
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'f', { n: 1 }, 'call_1'), new ToolCall('fc_2', 'f', { n: 2 }, 'call_2')], {
+        output_items: [
+          { type: 'function_call', id: null, call_id: 'call_1', name: 'f', arguments: '{"n":1}' },
+          { type: 'function_call', id: null, call_id: 'call_2', name: 'f', arguments: '{"n":2}' },
+        ],
+      }),
+      new ToolResultMessage([new ToolResult('fc_1', 'f', { n: 1 }, 'r1', 'call_1'), new ToolResult('fc_2', 'f', { n: 2 }, 'r2', 'call_2')]),
+    ]).asText())).toBeNull();
+
+    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
+    const functionCallItems = input.filter((item) => item.type === 'function_call');
+
+    expect(functionCallItems.map((item) => [item.call_id, item.arguments])).toEqual([['call_1', '{"n":1}'], ['call_2', '{"n":2}']]);
+    expect(functionCallItems.some((item) => Object.hasOwn(item, 'id'))).toBe(false);
+    expect(input.filter((item) => item.type === 'function_call_output').map((item) => [item.call_id, item.output])).toEqual([['call_1', 'r1'], ['call_2', 'r2']]);
+  });
+
   it('openai: a stored function_call with an empty item id holds no call by id, so an empty-id call is appended and its result refused, sending nothing', async () => {
     const { transport, calls } = recording('openai');
 
