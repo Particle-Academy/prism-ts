@@ -3,7 +3,7 @@ import { canonicalJson, isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import type { AssistantMessage, Message, SystemMessage, ToolResultMessage } from '../../../value-objects/messages/index.js';
 import type { ToolCall } from '../../../value-objects/tool-call.js';
-import type { ToolResultValue } from '../../../value-objects/tool-result.js';
+import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-result.js';
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
@@ -99,7 +99,7 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
       if (held.has(at)) continue;
       items.push({
         id: toolCall.id,
-        call_id: toolCall.resultId,
+        call_id: callIdOf(toolCall),
         type: 'function_call',
         name: toolCall.name,
         arguments: canonicalJson(toolCall.parsedArguments()),
@@ -122,7 +122,7 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
       for (const toolCall of toolCalls) {
         items.push({
           id: toolCall.id,
-          call_id: toolCall.resultId,
+          call_id: callIdOf(toolCall),
           type: 'function_call',
           name: toolCall.name,
           arguments: canonicalJson(toolCall.parsedArguments()),
@@ -145,10 +145,25 @@ function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[]): v
   for (const toolResult of message.toolResults) {
     items.push({
       type: 'function_call_output',
-      call_id: toolResult.toolCallResultId,
+      call_id: resultCallIdOf(toolResult),
       output: stringifyToolOutput(toolResult.result),
     });
   }
+}
+
+/**
+ * The call_id a function_call is sent with: the call's result id, or, when it
+ * has none (OpenAI stream and Chat Completions calls), its own id (G-432).
+ * resultCallIdOf() falls back the same way, so a call and its result pair
+ * whether or not a result id exists. The PHP reference sends null here.
+ */
+function callIdOf(toolCall: ToolCall): string {
+  return toolCall.resultId ?? toolCall.id;
+}
+
+/** The call_id a function_call_output is sent with; see callIdOf(). */
+function resultCallIdOf(toolResult: ToolResult): string {
+  return toolResult.toolCallResultId ?? toolResult.toolCallId;
 }
 
 /** Calls that share a reasoning id travel together, behind one reasoning item. */

@@ -191,11 +191,12 @@ describe('a tool call whose arguments could not be parsed', () => {
     );
 
     // One function_call per call: B (result id c1) is the stored item, sent
-    // once; A (no result id) is not held by it and is appended.
+    // once; A (no result id) is not held by it and is appended, keyed by its
+    // own id.
     expect(sent).toHaveLength(2);
     expect(sent.filter((item) => item.call_id === 'c1')).toHaveLength(1);
     expect(sent[0]).toMatchObject({ id: 'x', call_id: 'c1', arguments: '{"b":2}' });
-    expect(sent[1]).toMatchObject({ id: 'x', call_id: null, arguments: '{"a":1}' });
+    expect(sent[1]).toMatchObject({ id: 'x', call_id: 'x', arguments: '{"a":1}' });
   });
 
   it('openai: a call with no result id is held by the stored function_call whose call_id is its id, as the stream stores it', async () => {
@@ -207,6 +208,49 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ id: 'fc1', call_id: 'callX' });
   });
+
+  /** The call_ids of the function_call and function_call_output items an OpenAI request carries for one answered turn. */
+  async function pairedCallIds(call: ToolCall, result: ToolResult, stored: JsonObject): Promise<{ calls: JsonValue[]; outputs: JsonValue[] }> {
+    const { transport, calls } = recording('openai');
+
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [call], stored),
+      new ToolResultMessage([result]),
+      new UserMessage('Thanks.'),
+    ]).asText())).toBeNull();
+
+    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
+
+    return {
+      calls: input.filter((item) => item.type === 'function_call').map((item) => item.call_id ?? null),
+      outputs: input.filter((item) => item.type === 'function_call_output').map((item) => item.call_id ?? null),
+    };
+  }
+
+  // G-432: a call with no result id, as the stream builds it (its id is the
+  // provider's call_id), answered by a result that has none either.
+  const withAndWithoutStored: [string, JsonObject][] = [
+    ['with stored output_items', { output_items: [{ type: 'function_call', id: 'fc1', call_id: 'callX', name: 'w', arguments: '{"a":1}' }] }],
+    ['without stored content', {}],
+  ];
+
+  for (const [label, stored] of withAndWithoutStored) {
+    it(`openai: a call and its result with no result id are both keyed by the call's id, ${label}`, async () => {
+      const ids = await pairedCallIds(new ToolCall('callX', 'w', { a: 1 }), new ToolResult('callX', 'w', { a: 1 }, 'sunny'), stored);
+
+      expect(ids).toEqual({ calls: ['callX'], outputs: ['callX'] });
+    });
+
+    it(`openai: a result id, when present, is still the call_id on both sides, ${label}`, async () => {
+      const storedWithResultId: JsonObject = 'output_items' in stored
+        ? { output_items: [{ type: 'function_call', id: 'fc1', call_id: 'call_1', name: 'w', arguments: '{"a":1}' }] }
+        : stored;
+      const ids = await pairedCallIds(new ToolCall('fc1', 'w', { a: 1 }, 'call_1'), new ToolResult('fc1', 'w', { a: 1 }, 'sunny', 'call_1'), storedWithResultId);
+
+      expect(ids).toEqual({ calls: ['call_1'], outputs: ['call_1'] });
+    });
+  }
 
   it('openai: a call with a result id is not held by a stored function_call that only shares its id', async () => {
     const sent = await functionCalls(

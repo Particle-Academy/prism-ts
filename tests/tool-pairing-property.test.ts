@@ -81,6 +81,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape } {
     const calls = ids.map((id, at) => new ToolCall(id, 'lookup', { q: `${step}-${at}` }, rng.chance(0.25) ? null : `call_${id}`));
     if (calls.some((call) => call.resultId === null)) shape.noResultId = true;
     if (calls.some((call) => call.resultId === null) && calls.some((call) => call.resultId !== null)) shape.mixed = true;
+    const resultKeys = new Map<ToolCall, string>();
     const text = rng.chance(0.6) ? `Looking ${step}.` : '';
     const additional: JsonObject = {};
     if (rng.chance(0.6)) {
@@ -98,11 +99,14 @@ function generate(seed: number): { messages: Message[]; shape: Shape } {
     if (rng.chance(0.6)) {
       // OpenAI output items: reasoning, the message, and some of the turn's own calls.
       // A call with no result id is stored in either shape: the stream's
-      // (the call's id is the item's call_id) or one holding it by item id.
+      // (the call's id is the item's call_id) or one holding it by item id,
+      // with a call_id the call does not know. A result for the second is
+      // keyed by that stored call_id, as a consumer replaying it would key it.
       const own = calls.filter(() => rng.chance(0.5)).map((call) => {
         const args = JSON.stringify(call.parsedArguments());
         if (call.resultId !== null) return { type: 'function_call', id: `fc_${call.id}`, call_id: call.resultId, name: call.name, arguments: args };
         if (rng.chance(0.5)) { shape.streamShape = true; return { type: 'function_call', id: `fc_${call.id}`, call_id: call.id, name: call.name, arguments: args }; }
+        resultKeys.set(call, `c_${call.id}`);
         return { type: 'function_call', id: call.id, call_id: `c_${call.id}`, name: call.name, arguments: args };
       });
       if (own.length < calls.length) shape.partial = true;
@@ -114,7 +118,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape } {
       shape.items = true;
     }
     messages.push(new AssistantMessage(text, calls, additional));
-    messages.push(new ToolResultMessage(calls.map((call, at) => new ToolResult(call.id, call.name, call.parsedArguments(), `found ${step}-${at}`, call.resultId))));
+    // A result with no result id is keyed by the call's id (G-432).
+    messages.push(new ToolResultMessage(calls.map((call, at) => new ToolResult(call.id, call.name, call.parsedArguments(), `found ${step}-${at}`, call.resultId ?? resultKeys.get(call) ?? null))));
   }
   messages.push(new UserMessage('Thanks.'));
   return { messages, shape };
@@ -196,9 +201,7 @@ function unpaired(provider: string, body: JsonObject): string[] {
  * call_id (`call_<id>` in these conversations). A call with none is read from
  * a function_call no call with a result id accounts for: by its item id, or,
  * for the stream's shape (item id `fc_<id>`, call_id the call's id), by its
- * call_id. Pairing by
- * call_id is not asserted for a call with no result id: it is sent with
- * call_id null, and so is its result (tracked as G-432).
+ * call_id. Pairing by call_id is checked separately, by unpaired().
  */
 function unsentOnce(body: JsonObject, messages: Message[]): string[] {
   const assistants = messages.filter((message): message is AssistantMessage => message instanceof AssistantMessage);
@@ -233,7 +236,7 @@ describe('G-416 property: every mapped tool result pairs with exactly one tool c
       seen.push(shape);
       for (const provider of ['anthropic', 'openai', 'mistral']) {
         const body = await sent(provider, messages);
-        const problems = provider !== 'openai' ? unpaired(provider, body) : [...unsentOnce(body, messages), ...(shape.noResultId ? [] : unpaired(provider, body))];
+        const problems = provider !== 'openai' ? unpaired(provider, body) : [...unsentOnce(body, messages), ...unpaired(provider, body)];
         if (problems.length > 0) throw new Error(`${provider}, seed ${seed} (replay: PRISM_PROPERTY_BASE_SEED=${seed} PRISM_PROPERTY_EXAMPLES=1): ${problems.join('; ')}`);
       }
     }
