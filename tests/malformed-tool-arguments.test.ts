@@ -50,11 +50,12 @@ function recording(provider: string): { transport: HttpTransport; calls: HttpReq
   return { transport, calls };
 }
 
-function answeredHistory(args: string): (UserMessage | AssistantMessage | ToolResultMessage)[] {
+function answeredHistory(args: string, withResultIds = true): (UserMessage | AssistantMessage | ToolResultMessage)[] {
+  const resultId = withResultIds ? 'call_1' : null;
   return [
     new UserMessage('Weather?'),
-    new AssistantMessage('', [new ToolCall('call_1', 'weather', args, 'call_1')]),
-    new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'Tool call arguments are not valid JSON', 'call_1')]),
+    new AssistantMessage('', [new ToolCall('call_1', 'weather', args, resultId)]),
+    new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'Tool call arguments are not valid JSON', resultId)]),
     new UserMessage('Again'),
   ];
 }
@@ -92,6 +93,13 @@ describe('a tool call whose arguments could not be parsed', () => {
       expect(await failureOf(() => Prism.text().using(provider, 'm', { transport }).withMessages(history).asText())).toBeNull();
       expect(replayed(provider, calls[0])).toEqual(empty);
       expect((history[1] as AssistantMessage).toolCalls[0]?.arguments).toBe(MALFORMED);
+    });
+
+    it(`${provider}: replays empty once answered when neither the call nor its result has a result id`, async () => {
+      const { transport, calls } = recording(provider);
+
+      expect(await failureOf(() => Prism.text().using(provider, 'm', { transport }).withMessages(answeredHistory(MALFORMED, false)).asText())).toBeNull();
+      expect(replayed(provider, calls[0])).toEqual(empty);
     });
 
     it(`${provider}: leaves well-formed arguments alone`, async () => {
@@ -1323,4 +1331,78 @@ describe('the bf33bde audit: an answer marks only its own call answered', () => 
     await expect(Prism.text().using('anthropic', 'm', { transport }).withMessages(history('', '')).asText()).rejects.toBeInstanceOf(PrismError);
     expect(calls).toHaveLength(0);
   });
+});
+
+describe('the bfa737d audit: an answer belongs to its own turn', () => {
+  // Mistral and OpenAI Chat Completions do not refuse ids that repeat across
+  // turns (a server numbering each turn's calls from call_0, or omitting ids,
+  // which parse as ''), so a malformed call answered in its own turn must be
+  // sent with {} however often its id recurs elsewhere.
+  const CHAT_BODY = { id: 'chatcmpl-1', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+
+  async function sendChat(route: 'mistral' | 'chat_completions', messages: Message[]): Promise<{ code: string | null; messages: JsonObject[] }> {
+    const sent: HttpRequest[] = [];
+    const transport: HttpTransport = (request) => {
+      sent.push(request);
+      const body = (route === 'mistral' ? RESPONSES.mistral : CHAT_BODY) as JsonObject;
+      return Promise.resolve({ status: 200, headers: {}, body, rawBody: JSON.stringify(body) });
+    };
+    const pending = route === 'mistral'
+      ? Prism.text().using('mistral', 'm', { transport })
+      : Prism.text().using('openai', 'm', { apiKey: 'sk-test', url: 'https://llm.example.test/v1', apiFormat: 'chat_completions', transport });
+    try {
+      await pending.withMessages(messages).asText();
+    } catch (error) {
+      return { code: error instanceof PrismError ? error.code : String(error), messages: [] };
+    }
+    expect(sent).toHaveLength(1);
+    return { code: null, messages: (JSON.parse(String(sent[0]?.body)) as { messages: JsonObject[] }).messages };
+  }
+
+  const argumentsSent = (messages: JsonObject[]): unknown[] => messages
+    .filter((message) => message.role === 'assistant' && Array.isArray(message.tool_calls))
+    .flatMap((message) => (message.tool_calls as JsonObject[]).map((call) => (call.function as JsonObject).arguments));
+
+  const acrossTurns = (id: string): Message[] => [
+    new UserMessage('hi'),
+    new AssistantMessage('', [new ToolCall(id, 'f', '{"a":')]),
+    new ToolResultMessage([new ToolResult(id, 'f', {}, 'r1')]),
+    new AssistantMessage('', [new ToolCall(id, 'f', '{"a":1}')]),
+    new ToolResultMessage([new ToolResult(id, 'f', {}, 'r2')]),
+  ];
+
+  for (const route of ['mistral', 'chat_completions'] as const) {
+    for (const [label, id] of [['case A: the id call_0 in every turn', 'call_0'], ['case B: omitted (empty) ids', '']] as const) {
+      it(`${route}: ${label}, each call answered in its own turn, is sent with {} for the malformed one`, async () => {
+        const { code, messages } = await sendChat(route, acrossTurns(id));
+
+        expect(code).toBeNull();
+        expect(argumentsSent(messages)).toEqual(['{}', '{"a":1}']);
+      });
+    }
+
+    it(`${route}: a single answered malformed call, neither side with a result id, is sent with {}`, async () => {
+      const { code, messages } = await sendChat(route, [
+        new UserMessage('hi'),
+        new AssistantMessage('', [new ToolCall('call_1', 'f', '{"a":')]),
+        new ToolResultMessage([new ToolResult('call_1', 'f', {}, 'bad args')]),
+        new UserMessage('again'),
+      ]);
+
+      expect(code).toBeNull();
+      expect(argumentsSent(messages)).toEqual(['{}']);
+    });
+
+    it(`${route}: a malformed call left unanswered in its turn is refused, even when a later turn answers a call with the same id`, async () => {
+      const { code } = await sendChat(route, [
+        new UserMessage('hi'),
+        new AssistantMessage('', [new ToolCall('call_0', 'f', '{"a":')]),
+        new UserMessage('next'),
+        new AssistantMessage('', [new ToolCall('call_0', 'f', '{"a":1}')]),
+        new ToolResultMessage([new ToolResult('call_0', 'f', {}, 'r2')]),
+      ]);
+
+      expect(code).toBe('malformed_tool_call_arguments');
+    });
+  }
 });

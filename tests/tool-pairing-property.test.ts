@@ -94,7 +94,7 @@ interface Delivered { key: string; content: string }
 interface Shape {
   steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean;
   partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; decoy: boolean;
-  malformed: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; ghostPassThrough: boolean; late: boolean; identical: boolean;
+  malformed: boolean; malformedUncertain: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; ghostPassThrough: boolean; late: boolean; identical: boolean;
   anthropicCollides: boolean; openaiCollides: boolean; openaiUnresolved: boolean;
 }
 
@@ -137,7 +137,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   const shape: Shape = {
     steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false,
     partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, decoy: false,
-    malformed: false, droppedResultId: false, wrongResultId: false, ghost: false, ghostPassThrough: false, late: false, identical: false,
+    malformed: false, malformedUncertain: false, droppedResultId: false, wrongResultId: false, ghost: false, ghostPassThrough: false, late: false, identical: false,
     anthropicCollides: false, openaiCollides: false, openaiUnresolved: false,
   };
   const expected: Expected[] = [];
@@ -317,6 +317,17 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     for (const result of toolResults) {
       if (step < steps - 1 && rng.chance(0.15)) { late.push(result); shape.late = true; } else now.push(result);
     }
+    // Ground truth for a malformed call: it is clearly answered when its own
+    // result names it in the very next results, no other call of its turn has
+    // its id, and the two result ids do not disagree. Only a malformed call
+    // that is not clearly answered may be refused as malformed.
+    calls.forEach((call, at) => {
+      if (!call.hasMalformedArguments()) return;
+      const result = toolResults[at]!;
+      const alone = calls.filter((other) => other.id === call.id).length === 1;
+      const agree = result.toolCallResultId === null || call.resultId === null || result.toolCallResultId === call.resultId;
+      if (!alone || !agree || late.includes(result)) shape.malformedUncertain = true;
+    });
     if (now.length > 0) messages.push(new ToolResultMessage(rng.shuffle(now)));
     expected.push(turn);
   }
@@ -472,6 +483,8 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
   it(`holds for ${examples} generated conversations from base seed ${base}, on anthropic, openai and mistral`, async () => {
     const seen: Shape[] = [];
     let refusedRight = 0;
+    // Conversations holding a malformed call that each provider really sent.
+    const malformedSent = { anthropic: 0, openai: 0, mistral: 0 };
     for (let i = 0; i < examples; i += 1) {
       const seed = (base + i) >>> 0;
       const { messages, shape, expected, anthropicWant, openaiWant, openaiResults, anthropicResults } = generate(seed);
@@ -485,13 +498,14 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
         if (refused !== null || body === null) {
           // A malformed call may be refused as such wherever its answer is not
           // certain; nothing may be sent first.
-          const acceptable = refused !== null && (want.has(refused) || (shape.malformed && refused === 'malformed_tool_call_arguments'));
+          const acceptable = refused !== null && (want.has(refused) || (shape.malformedUncertain && refused === 'malformed_tool_call_arguments'));
           problems = acceptable && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), expected ${want.size === 0 ? 'no refusal' : [...want].join(' or ')}`];
           if (problems.length === 0) refusedRight += 1;
         } else if (want.size > 0) {
           problems = [`sent, but expected a refusal with ${[...want].join(' or ')}`];
         } else {
           problems = provider === 'mistral' ? mistralUnpaired(body) : mismatches(provider, body, expected, provider === 'openai' ? openaiResults : anthropicResults);
+          if (shape.malformed) malformedSent[provider] += 1;
         }
         if (problems.length > 0) throw new Error(`${provider}, seed ${seed} (replay: PRISM_PROPERTY_BASE_SEED=${seed} PRISM_PROPERTY_EXAMPLES=1): ${problems.join('; ')}`);
       }
@@ -510,7 +524,7 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
       expect(seen.some((shape) => shape.ghostPassThrough && sent(shape)), 'an OpenAI result naming no call, passed through').toBe(true);
       expect(seen.some((shape) => shape.late && sent(shape)), 'OpenAI results a turn late, sent').toBe(true);
       expect(seen.some((shape) => shape.identical && sent(shape)), 'two identical OpenAI calls, sent').toBe(true);
-      expect(seen.some((shape) => shape.malformed && sent(shape)), 'an answered malformed call, sent with {}').toBe(true);
+      for (const provider of ['anthropic', 'openai', 'mistral'] as const) expect(malformedSent[provider], `${provider}: conversations with an answered malformed call, really sent`).toBeGreaterThan(0);
       expect(seen.some((shape) => shape.wrongResultId && shape.openaiUnresolved && !shape.openaiCollides), 'a disagreeing result id, refused as unresolved').toBe(true);
       expect(seen.some((shape) => shape.blocks && !shape.anthropicCollides), 'Anthropic stored content, sent').toBe(true);
       expect(refusedRight, 'refusals on colliding conversations').toBeGreaterThan(0);

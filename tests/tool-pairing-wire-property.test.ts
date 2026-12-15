@@ -47,6 +47,13 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // Adopted from the 0111cb5 audit's fuzz, which found two calls sharing an
 // id swapping their outputs.
 //
+// A second property covers Mistral and OpenAI Chat Completions, which carry
+// no result ids and do not refuse ids repeating across turns: ids distinct
+// within a turn but repeating across turns, results answered in their own
+// turn or not at all, and malformed arguments. A malformed call no result
+// answers must be refused as malformed; anything else must be sent, each turn
+// as itself.
+//
 // CI runs a fixed range. PRISM_WIRE_PROPERTY_SEED sets the seed and
 // PRISM_WIRE_PROPERTY_EXAMPLES how many conversations, for fresh runs.
 
@@ -65,15 +72,22 @@ const ANTHROPIC_BODY = { id: 'msg_1', model: 'm', content: [{ type: 'text', text
 
 type Outcome = { refused: string; requests: number } | { body: JsonObject };
 
-async function send(provider: 'openai' | 'anthropic', messages: Message[]): Promise<Outcome> {
+const CHAT_BODY = { id: 'chatcmpl-1', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } };
+
+type Route = 'openai' | 'anthropic' | 'mistral' | 'chat_completions';
+
+async function send(provider: Route, messages: Message[]): Promise<Outcome> {
   const sent: HttpRequest[] = [];
-  const body = (provider === 'openai' ? OPENAI_BODY : ANTHROPIC_BODY) as JsonObject;
+  const body = (provider === 'openai' ? OPENAI_BODY : provider === 'anthropic' ? ANTHROPIC_BODY : CHAT_BODY) as JsonObject;
   const transport: HttpTransport = (request) => {
     sent.push(request);
     return Promise.resolve({ status: 200, headers: {}, body, rawBody: JSON.stringify(body) });
   };
+  const pending = provider === 'chat_completions'
+    ? Prism.text().using('openai', 'gpt-5', { apiKey: 'k', url: 'https://llm.example.test/v1', apiFormat: 'chat_completions', transport })
+    : Prism.text().using(provider, provider === 'openai' ? 'gpt-5' : provider === 'anthropic' ? 'claude-sonnet-5-5' : 'mistral-large-latest', { apiKey: 'k', transport });
   try {
-    await Prism.text().using(provider, provider === 'openai' ? 'gpt-5' : 'claude-sonnet-5-5', { apiKey: 'k', transport }).withMessages(messages).asText();
+    await pending.withMessages(messages).asText();
   } catch (error) {
     if (error instanceof PrismError) return { refused: error.code, requests: sent.length };
     throw error;
@@ -267,6 +281,100 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       expect(stats.sent, 'conversations sent').toBeGreaterThan(examples / 4);
       expect(stats.refused, 'conversations refused').toBeGreaterThan(0);
       expect(stats.cleanSent, 'well-formed conversations sent').toBeGreaterThan(examples / 4);
+    }
+  }, 120_000);
+
+  // Mistral and OpenAI Chat Completions carry no result ids and do not refuse
+  // ids that repeat across turns: a server may number each turn's calls from
+  // call_0, or omit ids (parsed as ''). Here ids are distinct within a turn and
+  // repeat across turns, every result is answered in its own turn or not at
+  // all, and some arguments are malformed. Ground truth alone decides: a
+  // malformed call no result answers must be refused as malformed; anything
+  // else must be sent, each turn's calls as themselves (a malformed answered
+  // one with {}), and each result under the id of the call it answers.
+  it(`holds for ${examples} turn-by-turn conversations from seed ${seed}, on mistral and chat completions`, async () => {
+    let state = (seed ^ 0x9e3779b9) >>> 0;
+    const rnd = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const TURN_IDS = ['call_0', 'call_1', 'call_2', ''];
+    const fails: string[] = [];
+    const stats = { sent: 0, refused: 0, malformedAnsweredSent: 0 };
+
+    for (let i = 0; i < examples; i += 1) {
+      const messages: Message[] = [new UserMessage('q')];
+      const turns: { calls: [string, string, string][]; results: [string, string][] }[] = [];
+      let unansweredMalformed = false;
+      let malformedAnswered = false;
+      for (let step = 0; step < 1 + Math.floor(rnd() * 3); step += 1) {
+        const ids = [...TURN_IDS].sort(() => rnd() - 0.5).slice(0, 1 + Math.floor(rnd() * 3));
+        const turn: { calls: [string, string, string][]; results: [string, string][] } = { calls: [], results: [] };
+        const calls: ToolCall[] = [];
+        const results: ToolResult[] = [];
+        for (const [k, id] of ids.entries()) {
+          const malformed = rnd() < 0.25;
+          const args = { q: `${i}.${step}.${k}` };
+          const name = rnd() < 0.5 ? 'f' : 'g';
+          calls.push(new ToolCall(id, name, malformed ? '{bad' : args));
+          const answered = rnd() < 0.85;
+          if (malformed && !answered) unansweredMalformed = true;
+          if (malformed && answered) malformedAnswered = true;
+          turn.calls.push([id, name, JSON.stringify(malformed ? {} : args)]);
+          if (answered) {
+            const content = `res ${i}.${step}.${k}`;
+            results.push(new ToolResult(id, name, malformed ? {} : args, content));
+            turn.results.push([id, content]);
+          }
+        }
+        messages.push(new AssistantMessage('', calls));
+        if (results.length > 0) messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
+        messages.push(new UserMessage(`q${step}`));
+        turns.push(turn);
+      }
+
+      const at = `turn-by-turn conversation ${i} (replay: PRISM_WIRE_PROPERTY_SEED=${seed} PRISM_WIRE_PROPERTY_EXAMPLES=${i + 1})`;
+      for (const provider of ['mistral', 'chat_completions'] as const) {
+        const out = await send(provider, messages);
+        if ('refused' in out) {
+          stats.refused += 1;
+          if (out.requests > 0) fails.push(`${at} ${provider}: refused after sending`);
+          if (!unansweredMalformed || out.refused !== 'malformed_tool_call_arguments') fails.push(`${at} ${provider}: refused with ${out.refused}, though every malformed call is answered in its turn`);
+          continue;
+        }
+        stats.sent += 1;
+        if (malformedAnswered) stats.malformedAnsweredSent += 1;
+        if (unansweredMalformed) { fails.push(`${at} ${provider}: sent although a malformed call no result answers is in it`); continue; }
+        // Read the sent turns: each assistant message with tool calls, and the
+        // tool messages up to the next assistant message.
+        const sentTurns: { calls: [string, string, string][]; results: [string, string][] }[] = [];
+        for (const message of out.body.messages as JsonObject[]) {
+          if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+            sentTurns.push({ calls: (message.tool_calls as JsonObject[]).map((call) => {
+              const fn = call.function as JsonObject;
+              return [String(call.id), String(fn.name), JSON.stringify(JSON.parse(String(fn.arguments)))] as [string, string, string];
+            }), results: [] });
+          } else if (message.role === 'tool') {
+            sentTurns.at(-1)?.results.push([String(message.tool_call_id), String(message.content)]);
+          }
+        }
+        const sorted = (rows: string[][]): string => rows.map((row) => JSON.stringify(row)).sort().join(' ');
+        if (sentTurns.length !== turns.length) { fails.push(`${at} ${provider}: ${sentTurns.length} turns sent for ${turns.length}`); continue; }
+        turns.forEach((turn, index) => {
+          const got = sentTurns[index]!;
+          if (sorted(got.calls) !== sorted(turn.calls)) fails.push(`${at} ${provider}: turn ${index} calls ${sorted(got.calls)}, expected ${sorted(turn.calls)}`);
+          if (sorted(got.results) !== sorted(turn.results)) fails.push(`${at} ${provider}: turn ${index} results ${sorted(got.results)}, expected ${sorted(turn.results)}`);
+        });
+      }
+    }
+
+    expect(fails.slice(0, 10)).toEqual([]);
+    if (examples >= DEFAULT_EXAMPLES) {
+      expect(stats.refused, 'conversations refused').toBeGreaterThan(0);
+      expect(stats.malformedAnsweredSent, 'conversations with an answered malformed call, really sent').toBeGreaterThan(examples / 10);
     }
   }, 120_000);
 });
