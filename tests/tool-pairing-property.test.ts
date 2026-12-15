@@ -281,7 +281,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         resultId = null;
         if (right !== null) shape.droppedResultId = true;
       } else if (roll < 0.35) {
-        const others = emitted.filter((entry) => entry.call !== null && entry.call.id !== call.id).map((entry) => entry.wire);
+        const others = emitted.filter((entry) => entry.call !== null && entry.call !== call).map((entry) => entry.wire);
         resultId = others.length > 0 && rng.chance(0.5) ? rng.pick(others) : `wrong~${step}.${at}`;
         shape.wrongResultId = true;
       }
@@ -343,9 +343,17 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   shape.openaiCollides = repeats(emitted.map((entry) => entry.wire)) || repeats(openaiResults.map((r) => r.key)) || repeats(itemIds);
   // An unresolved result is found before duplicate ids are; when both are
   // there, which one is met first depends on which call holds which item.
+  // Two calls of the request sharing a non-empty id are refused first: no
+  // result could say which of them it answers.
+  const sharedCallId = repeats(emitted.flatMap((entry) => (entry.call !== null && entry.call.id !== '' ? [entry.call.id] : [])));
+  if (sharedCallId) shape.openaiCollides = true;
   const openaiWant = new Set<string>();
-  if (shape.openaiUnresolved) openaiWant.add('unresolved_tool_result');
-  if (shape.openaiCollides) openaiWant.add('duplicate_tool_call_id');
+  if (sharedCallId) {
+    openaiWant.add('duplicate_tool_call_id');
+  } else {
+    if (shape.openaiUnresolved) openaiWant.add('unresolved_tool_result');
+    if (shape.openaiCollides) openaiWant.add('duplicate_tool_call_id');
+  }
 
   // Ground truth: when nothing is refused, each result answering a call goes
   // out under the call_id that very call is sent under. A pairing the rule

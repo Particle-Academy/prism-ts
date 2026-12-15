@@ -311,53 +311,65 @@ describe('a tool call whose arguments could not be parsed', () => {
   }
 
   // The 5d8a74d audit's reproducer: two calls with no result id share the id
-  // 'a', and a stored item under that item id is one of them (A). It must hold
-  // A, whatever the order of the calls, and never stand in for B. B's result
-  // names only the id 'a', which two calls have, so it is refused; given its
-  // own result id, it pairs.
+  // 'a', and a stored item under that item id is one of them (A). Since the
+  // 0111cb5 audit, two calls sharing a non-empty id are refused outright,
+  // whatever the order of the calls and whatever result ids their results
+  // carry: a result names its call by that id, so nothing could say which.
   for (const order of ['B, A', 'A, B'] as const) {
-    it(`openai: a result naming an id two calls share is refused, sending nothing, with the calls in the order ${order}`, async () => {
-      const { transport, calls } = recording('openai');
-      const callA = new ToolCall('a', 'w', { q: 'A' });
-      const callB = new ToolCall('a', 'w', { q: 'B' });
-      const resultA = new ToolResult('a', 'w', { q: 'A' }, 'resA', 'c_a');
-      const resultB = new ToolResult('a', 'w', { q: 'B' }, 'resB');
-      const pending = Prism.text().using('openai', 'm', { transport }).withMessages([
-        new UserMessage('Weather?'),
-        new AssistantMessage('', order === 'B, A' ? [callB, callA] : [callA, callB], {
-          output_items: [{ type: 'function_call', id: 'a', call_id: 'c_a', name: 'w', arguments: '{"q":"A"}' }],
-        }),
-        new ToolResultMessage(order === 'B, A' ? [resultB, resultA] : [resultA, resultB]),
-      ]);
+    for (const [label, ridB] of [['names only the shared id', null], ['carries its own result id', 'a']] as const) {
+      it(`openai: two calls sharing an id are refused when B's result ${label}, sending nothing, with the calls in the order ${order}`, async () => {
+        const { transport, calls } = recording('openai');
+        const callA = new ToolCall('a', 'w', { q: 'A' });
+        const callB = new ToolCall('a', 'w', { q: 'B' });
+        const resultA = new ToolResult('a', 'w', { q: 'A' }, 'resA', 'c_a');
+        const resultB = new ToolResult('a', 'w', { q: 'B' }, 'resB', ridB);
+        const pending = Prism.text().using('openai', 'm', { transport }).withMessages([
+          new UserMessage('Weather?'),
+          new AssistantMessage('', order === 'B, A' ? [callB, callA] : [callA, callB], {
+            output_items: [{ type: 'function_call', id: 'a', call_id: 'c_a', name: 'w', arguments: '{"q":"A"}' }],
+          }),
+          new ToolResultMessage(order === 'B, A' ? [resultB, resultA] : [resultA, resultB]),
+        ]);
 
-      await expect(pending.asText()).rejects.toSatisfy(
-        (error: unknown) => error instanceof PrismError && error.code === 'unresolved_tool_result' && !/res[AB]/.test(error.message),
-      );
-      expect(calls).toHaveLength(0);
-    });
+        await expect(pending.asText()).rejects.toSatisfy(
+          (error: unknown) => error instanceof PrismError && error.code === 'duplicate_tool_call_id' && !/res[AB]/.test(error.message),
+        );
+        expect(calls).toHaveLength(0);
+      });
+    }
+  }
 
-    it(`openai: a stored item held by item id holds only the call it is, with the calls in the order ${order}`, async () => {
-      const { transport, calls } = recording('openai');
-      const callA = new ToolCall('a', 'w', { q: 'A' });
-      const callB = new ToolCall('a', 'w', { q: 'B' });
-      const resultA = new ToolResult('a', 'w', { q: 'A' }, 'resA', 'c_a');
-      const resultB = new ToolResult('a', 'w', { q: 'B' }, 'resB', 'a');
+  // The 0111cb5 audit's reproducers: two calls sharing a non-empty id, with
+  // result ids crossed between them, used to swap the outputs (READ-OUT sent
+  // as the output of delete). Refused, on OpenAI as on Anthropic.
+  const sharedId: [string, Message[]][] = [
+    ['mixedSharedId', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('k', 'read', { p: 1 }, 'r1'), new ToolCall('k', 'delete', { p: 1 })]),
+      new ToolResultMessage([new ToolResult('k', 'read', { p: 1 }, 'READ-OUT', 'k'), new ToolResult('k', 'delete', { p: 1 }, 'DELETE-OUT', 'r1')]),
+      new UserMessage('t'),
+    ]],
+    ['storedSharedId', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('call_b', 'read', { p: 1 }), new ToolCall('call_b', 'delete', { p: 1 })], {
+        output_items: [{ type: 'function_call', id: 'call_b', call_id: 'b', name: 'read', arguments: '{"p":1}' }],
+      }),
+      new ToolResultMessage([new ToolResult('call_b', 'read', { p: 1 }, 'READ-OUT', 'call_b'), new ToolResult('call_b', 'delete', { p: 1 }, 'DELETE-OUT', 'b')]),
+      new UserMessage('t'),
+    ]],
+  ];
+  for (const [label, history] of sharedId) {
+    for (const provider of ['openai', 'anthropic']) {
+      it(`${provider}: refuses the ${label} reproducer (two calls sharing an id, result ids crossed), sending nothing`, async () => {
+        const { transport, calls } = recording(provider);
+        const pending = Prism.text().using(provider, 'm', { transport }).withMessages(history);
 
-      expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
-        new UserMessage('Weather?'),
-        new AssistantMessage('', order === 'B, A' ? [callB, callA] : [callA, callB], {
-          output_items: [{ type: 'function_call', id: 'a', call_id: 'c_a', name: 'w', arguments: '{"q":"A"}' }],
-        }),
-        new ToolResultMessage(order === 'B, A' ? [resultB, resultA] : [resultA, resultB]),
-      ]).asText())).toBeNull();
-
-      const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
-      const sentCalls = Object.fromEntries(input.filter((item) => item.type === 'function_call').map((item) => [String(item.call_id), item.arguments]));
-      const sentOutputs = Object.fromEntries(input.filter((item) => item.type === 'function_call_output').map((item) => [String(item.call_id), item.output]));
-
-      expect(sentCalls).toEqual({ c_a: '{"q":"A"}', a: '{"q":"B"}' });
-      expect(sentOutputs).toEqual({ c_a: 'resA', a: 'resB' });
-    });
+        await expect(pending.asText()).rejects.toSatisfy(
+          (error: unknown) => error instanceof PrismError && error.code === 'duplicate_tool_call_id' && !/OUT/.test(error.message),
+        );
+        expect(calls).toHaveLength(0);
+      });
+    }
   }
 
   it('openai: refuses the audit reproducer whose result id is another call\'s call_id, sending nothing', async () => {
@@ -612,23 +624,34 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(input.filter((item) => item.type === 'function_call_output').map((item) => [item.call_id, item.output])).toEqual([['call_1', 'r1'], ['call_2', 'r2']]);
   });
 
-  it('openai: a stored item without a call_id holds no call; the call is appended and its result pairs with it', async () => {
+  // The 0111cb5 audit's numericStored case: a stored item under call_id 5 and
+  // a result whose result id is '5' must not pair through String(5).
+  it('openai: refuses the numericStored reproducer, sending nothing', async () => {
     const { transport, calls } = recording('openai');
-
-    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+    const pending = Prism.text().using('openai', 'm', { transport }).withMessages([
       new UserMessage('q'),
-      new AssistantMessage('', [new ToolCall('fc_1', 'lookup', { q: 1 })], {
-        output_items: [{ type: 'function_call', id: 'fc_1', name: 'lookup', arguments: '{"q":1}' }],
-      }),
-      new ToolResultMessage([new ToolResult('fc_1', 'lookup', { q: 1 }, 'r1')]),
-    ]).asText())).toBeNull();
-
-    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
-
-    expect(input.filter((item) => item.type === 'function_call' && item.call_id === 'fc_1')).toEqual([
-      { call_id: 'fc_1', type: 'function_call', name: 'lookup', arguments: '{"q":1}' },
+      new AssistantMessage('', [], { output_items: [{ type: 'function_call', id: 'fc_5', call_id: 5, name: 'f', arguments: '{}' }] }),
+      new ToolResultMessage([new ToolResult('ghost', 'f', {}, 'out', '5')]),
+      new UserMessage('t'),
     ]);
-    expect(input.filter((item) => item.type === 'function_call_output')).toEqual([{ type: 'function_call_output', call_id: 'fc_1', output: 'r1' }]);
+
+    await expect(pending.asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'invalid_tool_call_id');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('openai: a stored function_call whose call_id is not a string is refused, sending nothing', async () => {
+    for (const callId of [undefined, null, 5]) {
+      const { transport, calls } = recording('openai');
+      const stored: JsonObject = { type: 'function_call', id: 'fc_1', name: 'lookup', arguments: '{"q":1}' };
+      if (callId !== undefined) stored.call_id = callId;
+
+      expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+        new UserMessage('q'),
+        new AssistantMessage('', [new ToolCall('fc_1', 'lookup', { q: 1 }, '5')], { output_items: [stored] }),
+        new ToolResultMessage([new ToolResult('fc_1', 'lookup', { q: 1 }, 'r1', '5')]),
+      ]).asText())).toContain('not a string');
+      expect(calls).toHaveLength(0);
+    }
   });
 
   it('openai: a stored function_call with an empty item id is replayed without one, and still holds its call', async () => {

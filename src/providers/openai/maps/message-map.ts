@@ -27,12 +27,14 @@ import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
  *
  * @throws PrismError code `unknown_message_type`
  * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `duplicate_tool_call_id`
  */
 export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
   refuseInvalidToolCallIds(messages);
+  refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
   const emitted: Emitted[] = [];
   const outputs: { item: JsonObject; toolResult: ToolResult }[] = [];
@@ -69,6 +71,27 @@ export function mapMessages(
   refuseDuplicateCallIds(items);
 
   return items;
+}
+
+/**
+ * Two tool calls of the request sharing a non-empty id. A result names its
+ * call by that id, so with two such calls nothing on the wire can say which
+ * one a result answers, whatever result ids they carry: refused, as Anthropic
+ * refuses two tool_use blocks with one id. An empty id is no id, and is left
+ * to the checks below.
+ *
+ * @throws PrismError code `duplicate_tool_call_id`
+ */
+function refuseSharedToolCallIds(messages: readonly Message[]): void {
+  const seen = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    for (const toolCall of message.toolCalls) {
+      if (toolCall.id === '') continue;
+      if (seen.has(toolCall.id)) throw PrismError.duplicateToolCallId();
+      seen.add(toolCall.id);
+    }
+  }
 }
 
 /**
@@ -164,6 +187,10 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     // sends itself.
     const replayed = replayableItems(replay).map((item) => {
       if (item.type !== 'function_call') return item;
+      // A function_call is sent and answered under its call_id, so a stored
+      // one without a string call_id (absent, null, a number) cannot be sent
+      // or paired as stored: refused rather than guessed at.
+      if (typeof item.call_id !== 'string') throw PrismError.invalidToolCallId();
       const { id, ...rest } = item;
       return {
         ...(typeof id === 'string' && id !== '' ? item : rest),
