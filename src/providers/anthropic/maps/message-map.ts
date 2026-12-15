@@ -111,8 +111,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonObject[]): vo
     // The blocks are replayed as stored, but they need not hold the turn's
     // tool calls: parse-response stores them without tool_use, and blocks
     // ahead of a fallback block are not replayed. Every call not already a
-    // replayed tool_use goes after them, so the order stays thinking, then
-    // text, then tool_use, and the next tool_result has its tool_use (G-416).
+    // replayed tool_use is appended after the stored blocks, so the next
+    // tool_result has its tool_use (G-416).
     // A replayed tool_use holds a call only when it IS that call: the same id,
     // the same name and the same canonical input, so a stored block never
     // stands in for a different call. Each block holds one call at most. A

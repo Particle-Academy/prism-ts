@@ -82,8 +82,8 @@ function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
     const seen = new Set<JsonValue | undefined>();
     for (const item of items) {
       if (!isJsonObject(item) || item.type !== type) continue;
-      // An item id is optional on input; only the ids present can repeat.
-      if (key === 'id' && !Object.hasOwn(item, 'id')) continue;
+      // An item id is optional on input; only the ids present and non-empty can repeat.
+      if (key === 'id' && (!Object.hasOwn(item, 'id') || item.id === '')) continue;
       if (seen.has(item[key])) throw PrismError.duplicateToolCallId();
       seen.add(item[key]);
     }
@@ -94,24 +94,39 @@ function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
 interface Emitted { callId: string | null; wire: JsonValue }
 
 /**
- * The call_id a tool result is sent with. A result id, when the result has
- * one, is used as given. Otherwise the result is resolved THROUGH ITS CALL:
- * the one function_call in this request that is the call whose id the result
- * names, and the result takes that function_call's call_id, however the call
- * was sent (appended, or held by a stored item with its own call_id). The
- * result's id is never sent as a call_id on its own, so it cannot land on a
- * different call's call_id (G-432).
+ * The call_id a tool result is sent with, checked against the function_calls
+ * of this request so a result is never delivered as another call's output.
  *
- * @throws PrismError code `unresolved_tool_result` when no call or more than
- *   one call in the request has that id, or when that id is the call_id of a
- *   different function_call in the request
+ * With a result id: when a call in the request has the id the result names,
+ * that call must be sent under the result id; and no call with a different id
+ * may be sent under it. When no call has that id and none is sent under the
+ * result id, the result is passed through as given: a results-only request
+ * that answers calls the server already holds.
+ *
+ * Without a result id, the result is resolved THROUGH ITS CALL: the one
+ * function_call in this request that is the call whose id the result names,
+ * and it takes that function_call's call_id, however the call was sent
+ * (appended, or held by a stored item). No call, several calls, or an id that
+ * is another function_call's call_id is refused. The result's own id is never
+ * sent as a call_id (G-432).
+ *
+ * A call_id that is not a non-empty string is refused either way.
+ *
+ * @throws PrismError code `unresolved_tool_result`
  */
 function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]): JsonValue {
-  if (toolResult.toolCallResultId !== null) return toolResult.toolCallResultId;
-  const calls = emitted.filter((entry) => entry.callId === toolResult.toolCallId);
-  const call = calls[0];
-  if (calls.length !== 1 || call === undefined) throw PrismError.unresolvedToolResult();
+  const named = emitted.filter((entry) => entry.callId === toolResult.toolCallId);
+  const rid = toolResult.toolCallResultId;
+  if (rid !== null) {
+    if (rid === '') throw PrismError.unresolvedToolResult();
+    if (named.length > 0 && !named.some((entry) => entry.wire === rid)) throw PrismError.unresolvedToolResult();
+    if (emitted.some((entry) => entry.wire === rid && entry.callId !== toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
+    return rid;
+  }
+  const call = named[0];
+  if (named.length !== 1 || call === undefined) throw PrismError.unresolvedToolResult();
   if (emitted.some((entry) => entry !== call && entry.wire === toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
+  if (typeof call.wire !== 'string' || call.wire === '') throw PrismError.unresolvedToolResult();
   return call.wire;
 }
 
@@ -160,7 +175,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     const unclaimed = replayed.filter((item) => item.type === 'function_call');
     const held = new Map<number, JsonObject>();
     const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
-      const found = unclaimed.findIndex((item) => matches(item) && isSameCall(item, toolCall));
+      // Only an item with a usable call_id can stand for a call on the wire.
+      const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall));
       if (found === -1) return;
       held.set(at, unclaimed.splice(found, 1)[0]!);
     };
@@ -209,11 +225,12 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
  * A function_call for a call this package sends itself. A call with no result
  * id (OpenAI stream and Chat Completions calls) carries no item id: its id is
  * a call_id, not a Responses item id, so it goes out as `call_id` only, and
- * `id` is left out, as an input item allows.
+ * `id` is left out, as an input item allows. An empty id is no item id either
+ * (a compatible server may omit item ids).
  */
 function functionCallItem(toolCall: ToolCall): JsonObject {
   return {
-    ...(toolCall.resultId !== null ? { id: toolCall.id } : {}),
+    ...(toolCall.resultId !== null && toolCall.id !== '' ? { id: toolCall.id } : {}),
     call_id: callIdOf(toolCall),
     type: 'function_call',
     name: toolCall.name,
