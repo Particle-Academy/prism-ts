@@ -58,7 +58,37 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
     }
   }
 
+  refuseDuplicateIds(items);
+
   return items;
+}
+
+/**
+ * Two tool_use blocks sharing an id, or two tool_result blocks sharing a
+ * tool_use_id, leave calls and results ambiguous. Refused across the whole
+ * request before it is built, naming neither the ids nor the input.
+ *
+ * @throws PrismError code `duplicate_tool_call_id`
+ */
+function refuseDuplicateIds(items: readonly JsonObject[]): void {
+  const blocks = items.flatMap((item) => (Array.isArray(item.content) ? item.content.filter(isJsonObject) : []));
+  for (const [type, key] of [['tool_use', 'id'], ['tool_result', 'tool_use_id']] as const) {
+    const seen = new Set<JsonValue | undefined>();
+    for (const block of blocks) {
+      if (block.type !== type) continue;
+      if (seen.has(block[key])) throw PrismError.duplicateToolCallId();
+      seen.add(block[key]);
+    }
+  }
+}
+
+/** Whether a stored tool_use input is this call's input, canonically. Input that cannot be encoded never matches. */
+function sameInput(stored: JsonValue | undefined, input: JsonObject): boolean {
+  try {
+    return stored !== undefined && canonicalJson(stored) === canonicalJson(input);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -80,17 +110,21 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonObject[]): vo
     const content: JsonValue[] = replayContentBlocks(replay);
     // The blocks are replayed as stored, but they need not hold the turn's
     // tool calls: parse-response stores them without tool_use, and blocks
-    // ahead of a fallback block are not replayed. Every call whose id is not
-    // already a replayed tool_use goes after them, so the order stays
-    // thinking, then text, then tool_use, and the next tool_result has its
-    // tool_use (G-416).
-    // Counted by id occurrence: two calls sharing an id need two blocks.
-    const held = new Map<JsonValue | undefined, number>();
-    for (const block of content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use')) held.set(block.id, (held.get(block.id) ?? 0) + 1);
+    // ahead of a fallback block are not replayed. Every call not already a
+    // replayed tool_use goes after them, so the order stays thinking, then
+    // text, then tool_use, and the next tool_result has its tool_use (G-416).
+    // A replayed tool_use holds a call only when it IS that call: the same id,
+    // the same name and the same canonical input, so a stored block never
+    // stands in for a different call. Each block holds one call at most. A
+    // block that shares an id with a call but is not that call holds nothing:
+    // the call is appended, and the duplicate check then decides whether the
+    // request can be sent.
+    const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
     for (const toolCall of message.toolCalls) {
-      const count = held.get(toolCall.id) ?? 0;
-      if (count > 0) { held.set(toolCall.id, count - 1); continue; }
-      content.push({ type: 'tool_use', id: toolCall.id, name: toolCall.name, input: toolCall.parsedArguments() });
+      const input = toolCall.parsedArguments();
+      const found = unclaimed.findIndex((block) => block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, input));
+      if (found !== -1) { unclaimed.splice(found, 1); continue; }
+      content.push({ type: 'tool_use', id: toolCall.id, name: toolCall.name, input });
     }
     if (content.length > 0) items.push({ role: 'assistant', content });
     return;

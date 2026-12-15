@@ -312,6 +312,127 @@ describe('a tool call whose arguments could not be parsed', () => {
     });
   }
 
+  // The 5d8a74d audit's reproducer: two calls with no result id share the id
+  // 'a', and a stored item under that item id is one of them (A). It must hold
+  // A, whatever the order of the calls, and never stand in for B.
+  for (const order of ['B, A', 'A, B'] as const) {
+    it(`openai: a stored item held by item id holds only the call it is, with the calls in the order ${order}`, async () => {
+      const { transport, calls } = recording('openai');
+      const callA = new ToolCall('a', 'w', { q: 'A' });
+      const callB = new ToolCall('a', 'w', { q: 'B' });
+      const resultA = new ToolResult('a', 'w', { q: 'A' }, 'resA', 'c_a');
+      const resultB = new ToolResult('a', 'w', { q: 'B' }, 'resB');
+
+      expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+        new UserMessage('Weather?'),
+        new AssistantMessage('', order === 'B, A' ? [callB, callA] : [callA, callB], {
+          output_items: [{ type: 'function_call', id: 'a', call_id: 'c_a', name: 'w', arguments: '{"q":"A"}' }],
+        }),
+        new ToolResultMessage(order === 'B, A' ? [resultB, resultA] : [resultA, resultB]),
+      ]).asText())).toBeNull();
+
+      const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
+      const sentCalls = Object.fromEntries(input.filter((item) => item.type === 'function_call').map((item) => [String(item.call_id), item.arguments]));
+      const sentOutputs = Object.fromEntries(input.filter((item) => item.type === 'function_call_output').map((item) => [String(item.call_id), item.output]));
+
+      expect(sentCalls).toEqual({ c_a: '{"q":"A"}', a: '{"q":"B"}' });
+      expect(sentOutputs).toEqual({ c_a: 'resA', a: 'resB' });
+    });
+  }
+
+  it('openai: refuses the audit reproducer whose two results would share a call_id, sending nothing', async () => {
+    const { transport, calls } = recording('openai');
+    const pending = Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('X', 'w', { a: 1 }), new ToolCall('e', 'w', { b: 2 }, 'X')], {
+        output_items: [{ type: 'function_call', id: 'X', call_id: 'Q', name: 'w', arguments: '{"a":1}' }],
+      }),
+      new ToolResultMessage([new ToolResult('X', 'w', { a: 1 }, 'resX'), new ToolResult('e', 'w', { b: 2 }, 'resE', 'X')]),
+    ]);
+
+    await expect(pending.asText()).rejects.toSatisfy(
+      (error: unknown) => error instanceof PrismError && error.code === 'duplicate_tool_call_id' && !/resX|resE/.test(error.message),
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it('anthropic: refuses the audit reproducer, two calls sharing an id with one stored tool_use, sending nothing', async () => {
+    const { transport, calls } = recording('anthropic');
+    const pending = Prism.text().using('anthropic', 'm', { transport }).withMessages([
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('t1', 'w', { q: 'first' }), new ToolCall('t1', 'w', { q: 'second' })], {
+        content_blocks: [{ type: 'tool_use', id: 't1', name: 'w', input: { q: 'second' } }],
+      }),
+      new ToolResultMessage([new ToolResult('t1', 'w', { q: 'first' }, 'one'), new ToolResult('t1', 'w', { q: 'second' }, 'two')]),
+    ]);
+
+    await expect(pending.asText()).rejects.toSatisfy(
+      (error: unknown) => error instanceof PrismError && error.code === 'duplicate_tool_call_id',
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it('openai: refuses a request where two results share a call_id, sending nothing', async () => {
+    const { transport, calls } = recording('openai');
+    const pending = Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1'), new ToolCall('y', 'w', { b: 2 }, 'c2')]),
+      new ToolResultMessage([new ToolResult('x', 'w', { a: 1 }, 'sunny', 'c1'), new ToolResult('y', 'w', { b: 2 }, 'rain', 'c1')]),
+    ]);
+
+    await expect(pending.asText()).rejects.toSatisfy(
+      (error: unknown) => error instanceof PrismError && error.code === 'duplicate_tool_call_id' && !/sunny|rain/.test(error.message),
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  const anthropicCollisions: [string, (UserMessage | AssistantMessage | ToolResultMessage)[]][] = [
+    ['two calls share an id', [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 }), new ToolCall('toolu_1', 'w', { b: 2 })]),
+    ]],
+    ['two results share a tool_use_id', [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 })]),
+      new ToolResultMessage([new ToolResult('toolu_1', 'w', { a: 1 }, 'sunny'), new ToolResult('toolu_1', 'w', { a: 1 }, 'rain')]),
+    ]],
+    ['a stored tool_use shares an id with a different call', [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 })], {
+        content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'other', input: { secret: 's' } }],
+      }),
+    ]],
+  ];
+
+  for (const [label, history] of anthropicCollisions) {
+    it(`anthropic: refuses a request where ${label}, sending nothing`, async () => {
+      const { transport, calls } = recording('anthropic');
+      const pending = Prism.text().using('anthropic', 'm', { transport }).withMessages(history);
+
+      await expect(pending.asText()).rejects.toSatisfy(
+        (error: unknown) => error instanceof PrismError && error.code === 'duplicate_tool_call_id' && !/secret|sunny|rain/.test(error.message),
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  it('anthropic: a stored tool_use holds the call only when it is that call (id, name and input)', async () => {
+    const { transport, calls } = recording('anthropic');
+
+    expect(await failureOf(() => Prism.text().using('anthropic', 'm', { transport }).withMessages([
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 })], {
+        content_blocks: [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', id: 'toolu_1', name: 'w', input: { a: 1 } }],
+      }),
+      new ToolResultMessage([new ToolResult('toolu_1', 'w', { a: 1 }, 'sunny')]),
+    ]).asText())).toBeNull();
+
+    const messages = (JSON.parse(String(calls[0]?.body ?? '{}')) as { messages: { role: string; content: JsonObject[] }[] }).messages;
+    const uses = messages.flatMap((message) => message.content).filter((block) => block.type === 'tool_use');
+
+    expect(uses).toEqual([{ type: 'tool_use', id: 'toolu_1', name: 'w', input: { a: 1 } }]);
+  });
+
   it('openai: a call with a result id is not held by a stored function_call that only shares its id', async () => {
     const sent = await functionCalls(
       [new ToolCall('fc1', 'w', { a: 1 }, 'r1')],

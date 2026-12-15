@@ -1,4 +1,4 @@
-import type { JsonValue } from '../../../json.js';
+import type { JsonObject, JsonValue } from '../../../json.js';
 import { canonicalJson, isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import type { AssistantMessage, Message, SystemMessage, ToolResultMessage } from '../../../value-objects/messages/index.js';
@@ -66,19 +66,39 @@ export function mapMessages(
 }
 
 /**
- * Two function_call items sharing a call_id leave their results ambiguous:
- * one call's own id can equal another call's result id, and stored items can
- * repeat a call_id. Refused before any request is built, naming neither the
- * ids nor the arguments.
+ * Two function_call items sharing a call_id, or two function_call_output
+ * items sharing one, leave calls and results ambiguous: one call's own id can
+ * equal another call's result id, stored items can repeat a call_id, and two
+ * results can answer the same call. Refused across the whole request before
+ * it is built, naming neither the ids nor the arguments.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
 function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
-  const seen = new Set<JsonValue | undefined>();
-  for (const item of items) {
-    if (!isJsonObject(item) || item.type !== 'function_call') continue;
-    if (seen.has(item.call_id)) throw PrismError.duplicateToolCallId();
-    seen.add(item.call_id);
+  for (const type of ['function_call', 'function_call_output']) {
+    const seen = new Set<JsonValue | undefined>();
+    for (const item of items) {
+      if (!isJsonObject(item) || item.type !== type) continue;
+      if (seen.has(item.call_id)) throw PrismError.duplicateToolCallId();
+      seen.add(item.call_id);
+    }
+  }
+}
+
+/**
+ * Whether a replayed function_call is this call: the same name and the same
+ * canonical arguments. Arguments that cannot be read never match. The call's
+ * own arguments are read as the mapper sends them, so an unanswered call with
+ * unusable arguments still fails with `malformed_tool_call_arguments`.
+ */
+function isSameCall(item: JsonObject, toolCall: ToolCall): boolean {
+  if (item.name !== toolCall.name) return false;
+  const expected = canonicalJson(toolCall.parsedArguments());
+  try {
+    if (typeof item.arguments !== 'string') return false;
+    return canonicalJson(new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).parsedArguments()) === expected;
+  } catch {
+    return false;
   }
 }
 
@@ -95,25 +115,29 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
     // The items are replayed as stored, but they need not hold every call of
     // the turn. Each call not among them goes after them, so every
     // function_call_output that follows has its function_call (G-416).
-    // A call with a result id is held only by a stored function_call whose
-    // call_id is that result id; it never falls back to the item id. A call
-    // with no result id (OpenAI stream and Chat Completions calls) is held,
-    // among the items no call with a result id holds, first by a stored
-    // function_call whose call_id is the call's id (the stream builds the id
-    // from call_id), and failing that by one whose id is the call's id. Each
-    // pass runs over every call before the next starts, and each stored item
-    // holds one call at most, so two calls sharing an id need two items.
+    // A stored function_call holds a call only when it IS that call: the same
+    // name and the same canonical arguments (as replayed), so a stored item
+    // never stands in for a different call. Among those, a call with a result
+    // id is held by the item whose call_id is that result id, and never by the
+    // item id. A call with no result id (OpenAI stream and Chat Completions
+    // calls) is held, among the items no call with a result id holds, first
+    // by one whose call_id is the call's id (the stream builds the id from
+    // call_id), and failing that by one whose id is the call's id. Each pass
+    // runs over every call before the next starts, and each stored item holds
+    // one call at most. A stored item that shares an id with a call but is not
+    // that call holds nothing: the call is appended, and the duplicate check
+    // below then decides whether the request can be sent.
     const unclaimed = replayed.filter((item) => item.type === 'function_call');
     const held = new Set<number>();
-    const claim = (at: number, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
-      const found = unclaimed.findIndex(matches);
+    const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
+      const found = unclaimed.findIndex((item) => matches(item) && isSameCall(item, toolCall));
       if (found === -1) return;
       unclaimed.splice(found, 1);
       held.add(at);
     };
-    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, (item) => item.call_id === toolCall.resultId); });
-    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, (item) => item.call_id === toolCall.id); });
-    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, (item) => item.id === toolCall.id); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, toolCall, (item) => item.call_id === toolCall.resultId); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, toolCall, (item) => item.call_id === toolCall.id); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, toolCall, (item) => item.id === toolCall.id); });
     for (const [at, toolCall] of message.toolCalls.entries()) {
       if (held.has(at)) continue;
       items.push({
