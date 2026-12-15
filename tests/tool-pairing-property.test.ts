@@ -7,6 +7,7 @@ import {
   ToolResultMessage,
   UserMessage,
 } from '../src/index.js';
+import { PrismError } from '../src/index.js';
 import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
 
 // G-416 property: in every request a provider mapper builds, each tool result
@@ -57,21 +58,36 @@ class Rng {
   }
 }
 
-const ID_POOL = ['a', 'b', '', 'toolu_1'];
+// Plain ids, an empty one, and ids shaped like the provider's call ids
+// (`call_*`) and item ids (`fc_*`), so a call's own id can collide with
+// another call's result id or with a stored item's id.
+const ID_POOL = ['a', 'b', '', 'toolu_1', 'call_a', 'call_', 'fc_a'];
 
-interface Shape { steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean; partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean }
+interface Shape { steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean; partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; collides: boolean }
 
-/** One conversation, and what it is made of (for the coverage check). */
-function generate(seed: number): { messages: Message[]; shape: Shape } {
+/**
+ * One conversation, what it is made of (for the coverage check), and the
+ * call_id each assistant turn's calls must be sent with on OpenAI. That key
+ * is the call's result id; for a call with none, the call's own id (G-432),
+ * except when a stored function_call holds the call by its item id: the
+ * documented contract is that such a call keeps the item's call_id, so its
+ * result carries that call_id as toolCallResultId.
+ */
+function generate(seed: number): { messages: Message[]; shape: Shape; keys: string[][] } {
   const rng = new Rng(seed);
   const messages: Message[] = [];
-  const shape: Shape = { steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false, partial: false, noResultId: false, mixed: false, streamShape: false };
+  const shape: Shape = { steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false, partial: false, noResultId: false, mixed: false, streamShape: false, collides: false };
+  const keys: string[][] = [];
+  // Half the conversations draw ids that are distinct across the whole
+  // conversation; the other half draw from the pool as is, so ids repeat and
+  // collide across namespaces.
+  const distinct = rng.chance(0.5);
   const steps = rng.int(1, 3);
   shape.steps = steps;
   for (let step = 0; step < steps; step += 1) {
     messages.push(new UserMessage(`Question ${step}.`));
     const count = rng.int(1, 3);
-    const ids = Array.from({ length: count }, () => rng.pick(ID_POOL));
+    const ids = Array.from({ length: count }, (_, at) => (distinct ? `${rng.pick(ID_POOL)}~${step}.${at}` : rng.pick(ID_POOL)));
     if (new Set(ids).size < ids.length) shape.repeated = true;
     if (ids.includes('')) shape.empty = true;
     // Some calls have no result id, as OpenAI stream and Chat Completions
@@ -100,8 +116,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape } {
       // OpenAI output items: reasoning, the message, and some of the turn's own calls.
       // A call with no result id is stored in either shape: the stream's
       // (the call's id is the item's call_id) or one holding it by item id,
-      // with a call_id the call does not know. A result for the second is
-      // keyed by that stored call_id, as a consumer replaying it would key it.
+      // with a call_id the call does not know. Per the documented contract,
+      // the second keeps that stored call_id, so its result is keyed by it.
       const own = calls.filter(() => rng.chance(0.5)).map((call) => {
         const args = JSON.stringify(call.parsedArguments());
         if (call.resultId !== null) return { type: 'function_call', id: `fc_${call.id}`, call_id: call.resultId, name: call.name, arguments: args };
@@ -118,11 +134,16 @@ function generate(seed: number): { messages: Message[]; shape: Shape } {
       shape.items = true;
     }
     messages.push(new AssistantMessage(text, calls, additional));
-    // A result with no result id is keyed by the call's id (G-432).
+    // A result with no result id falls back to the call's id (G-432), except
+    // for a call held by a stored item's id, whose result carries that item's
+    // call_id (the documented contract).
+    keys.push(calls.map((call) => call.resultId ?? resultKeys.get(call) ?? call.id));
     messages.push(new ToolResultMessage(calls.map((call, at) => new ToolResult(call.id, call.name, call.parsedArguments(), `found ${step}-${at}`, call.resultId ?? resultKeys.get(call) ?? null))));
   }
   messages.push(new UserMessage('Thanks.'));
-  return { messages, shape };
+  const all = keys.flat();
+  shape.collides = new Set(all).size < all.length;
+  return { messages, shape, keys };
 }
 
 const BODIES: Record<string, unknown> = {
@@ -132,14 +153,20 @@ const BODIES: Record<string, unknown> = {
 };
 const MODELS: Record<string, string> = { anthropic: 'claude-sonnet-5-5', openai: 'gpt-5', mistral: 'mistral-large-latest' };
 
-async function sent(provider: string, messages: Message[]): Promise<JsonObject> {
+/** The request body sent, or the refusal raised before anything was sent. */
+async function attempt(provider: string, messages: Message[]): Promise<{ body: JsonObject | null; refusal: string | null; requests: number }> {
   const calls: HttpRequest[] = [];
   const transport: HttpTransport = (request) => {
     calls.push(request);
     return Promise.resolve({ status: 200, headers: {}, body: BODIES[provider] as JsonObject, rawBody: JSON.stringify(BODIES[provider]) });
   };
-  await Prism.text().using(provider, MODELS[provider]!, { apiKey: 'sk-test', transport }).withMessages(messages).asText();
-  return JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject;
+  try {
+    await Prism.text().using(provider, MODELS[provider]!, { apiKey: 'sk-test', transport }).withMessages(messages).asText();
+  } catch (error) {
+    if (error instanceof PrismError && error.code === 'duplicate_tool_call_id') return { body: null, refusal: error.code, requests: calls.length };
+    throw error;
+  }
+  return { body: JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject, refusal: null, requests: calls.length };
 }
 
 /**
@@ -197,30 +224,15 @@ function unpaired(provider: string, body: JsonObject): string[] {
 
 /**
  * OpenAI: each of a turn's calls is sent as exactly one function_call,
- * neither dropped nor repeated. A call with a result id is read by its
- * call_id (`call_<id>` in these conversations). A call with none is read from
- * a function_call no call with a result id accounts for: by its item id, or,
- * for the stream's shape (item id `fc_<id>`, call_id the call's id), by its
- * call_id. Pairing by call_id is checked separately, by unpaired().
+ * neither dropped nor repeated, keyed as generate() says it must be. With no
+ * two keys alike in the request, the same multiset of call_ids per turn means
+ * every call went out once. Pairing with the results is checked by unpaired().
  */
-function unsentOnce(body: JsonObject, messages: Message[]): string[] {
-  const assistants = messages.filter((message): message is AssistantMessage => message instanceof AssistantMessage);
+function unsentOnce(body: JsonObject, keys: string[][]): string[] {
   const sentTurns = turns('openai', body);
-  return assistants.flatMap((message, at) => {
-    const turn = sentTurns[at] ?? { calls: [], results: [], callItemIds: [] };
-    const itemIds = turn.callItemIds ?? [];
-    const withResult = message.toolCalls.filter((call) => call.resultId !== null).map((call) => String(call.resultId));
-    const withoutResult = message.toolCalls.filter((call) => call.resultId === null).map((call) => call.id);
-    const sentWithResult = turn.calls.filter((callId) => callId.startsWith('call_'));
-    const sentWithoutResult = itemIds.flatMap((itemId, position) => {
-      const callId = turn.calls[position] ?? '';
-      if (callId.startsWith('call_')) return [];
-      return [itemId.startsWith('fc_') ? callId : itemId];
-    });
-    const problems: string[] = [];
-    if (sortIds(withResult) !== sortIds(sentWithResult)) problems.push(`turn ${at}: result ids [${sortIds(withResult)}] sent call_ids [${sortIds(sentWithResult)}]`);
-    if (sortIds(withoutResult) !== sortIds(sentWithoutResult)) problems.push(`turn ${at}: calls with no result id [${sortIds(withoutResult)}] sent ids [${sortIds(sentWithoutResult)}]`);
-    return problems;
+  return keys.flatMap((expected, at) => {
+    const actual = sentTurns[at]?.calls ?? [];
+    return sortIds(expected) === sortIds(actual) ? [] : [`turn ${at}: expected call_ids [${sortIds(expected)}] sent [${sortIds(actual)}]`];
   });
 }
 
@@ -232,18 +244,30 @@ describe('G-416 property: every mapped tool result pairs with exactly one tool c
     const seen: Shape[] = [];
     for (let i = 0; i < examples; i += 1) {
       const seed = (base + i) >>> 0;
-      const { messages, shape } = generate(seed);
+      const { messages, shape, keys } = generate(seed);
       seen.push(shape);
       for (const provider of ['anthropic', 'openai', 'mistral']) {
-        const body = await sent(provider, messages);
-        const problems = provider !== 'openai' ? unpaired(provider, body) : [...unsentOnce(body, messages), ...unpaired(provider, body)];
+        const { body, refusal, requests } = await attempt(provider, messages);
+        // OpenAI refuses a request in which two function_calls would share a
+        // call_id, sending nothing. That is the right outcome only for a
+        // conversation whose keys really do collide, and the only one there.
+        const expectRefusal = provider === 'openai' && shape.collides;
+        let problems: string[];
+        if (refusal !== null || body === null) {
+          problems = expectRefusal && requests === 0 ? [] : [`refused with ${String(refusal)} after ${requests} request(s), but the keys ${expectRefusal ? 'collide' : 'do not collide'}`];
+        } else if (expectRefusal) {
+          problems = ['colliding call_ids were sent instead of refused'];
+        } else {
+          problems = provider !== 'openai' ? unpaired(provider, body) : [...unsentOnce(body, keys), ...unpaired(provider, body)];
+        }
         if (problems.length > 0) throw new Error(`${provider}, seed ${seed} (replay: PRISM_PROPERTY_BASE_SEED=${seed} PRISM_PROPERTY_EXAMPLES=1): ${problems.join('; ')}`);
       }
     }
     // The generator reaches every shape it is meant to.
     if (examples >= DEFAULT_EXAMPLES) {
-      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape'] as const) expect(seen.some((shape) => shape[key]), key).toBe(true);
+      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'collides'] as const) expect(seen.some((shape) => shape[key]), key).toBe(true);
       expect(seen.some((shape) => shape.steps > 1), 'several steps').toBe(true);
+      expect(seen.some((shape) => !shape.collides && shape.items && shape.noResultId), 'paired OpenAI turns with stored items and calls with no result id').toBe(true);
       expect(seen.some((shape) => !shape.blocks && !shape.items), 'no stored provider content').toBe(true);
     }
   }, 120_000);

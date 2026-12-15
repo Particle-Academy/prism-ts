@@ -60,7 +60,26 @@ export function mapMessages(
     }
   }
 
+  refuseDuplicateCallIds(items);
+
   return items;
+}
+
+/**
+ * Two function_call items sharing a call_id leave their results ambiguous:
+ * one call's own id can equal another call's result id, and stored items can
+ * repeat a call_id. Refused before any request is built, naming neither the
+ * ids nor the arguments.
+ *
+ * @throws PrismError code `duplicate_tool_call_id`
+ */
+function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
+  const seen = new Set<JsonValue | undefined>();
+  for (const item of items) {
+    if (!isJsonObject(item) || item.type !== 'function_call') continue;
+    if (seen.has(item.call_id)) throw PrismError.duplicateToolCallId();
+    seen.add(item.call_id);
+  }
 }
 
 function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): void {

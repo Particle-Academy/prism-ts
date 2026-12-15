@@ -252,6 +252,66 @@ describe('a tool call whose arguments could not be parsed', () => {
     });
   }
 
+  // The documented contract for hand-built stored content (prism-ts itself
+  // never stores function_call items): a call with no result id held by a
+  // stored function_call's item id keeps that item's call_id, so its result
+  // must carry that call_id as toolCallResultId.
+  const heldByItemId: JsonObject = { output_items: [{ type: 'function_call', id: 'fc1', call_id: 'c1', name: 'w', arguments: '{"a":1}' }] };
+
+  it("openai: a call held by a stored item's id pairs with a result that carries the item's call_id", async () => {
+    const ids = await pairedCallIds(new ToolCall('fc1', 'w', { a: 1 }), new ToolResult('fc1', 'w', { a: 1 }, 'sunny', 'c1'), heldByItemId);
+
+    expect(ids).toEqual({ calls: ['c1'], outputs: ['c1'] });
+  });
+
+  it("openai: a call held by a stored item's id does not pair with a result that has no result id", async () => {
+    const ids = await pairedCallIds(new ToolCall('fc1', 'w', { a: 1 }), new ToolResult('fc1', 'w', { a: 1 }, 'sunny'), heldByItemId);
+
+    // The call keeps the stored call_id; the result falls back to the call's id.
+    expect(ids).toEqual({ calls: ['c1'], outputs: ['fc1'] });
+  });
+
+  /** Two function_calls in one request sharing a call_id: refused before anything is sent. */
+  const collisions: [string, (UserMessage | AssistantMessage | ToolResultMessage)[]][] = [
+    ["one call's own id is another call's result id", [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }), new ToolCall('y', 'w', { b: 2 }, 'x')]),
+    ]],
+    ['two calls share a result id', [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1'), new ToolCall('y', 'w', { b: 2 }, 'c1')]),
+    ]],
+    ['stored items repeat a call_id', [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1')], {
+        output_items: [
+          { type: 'function_call', id: 'fc1', call_id: 'c1', name: 'w', arguments: '{"a":1}' },
+          { type: 'function_call', id: 'fc2', call_id: 'c1', name: 'w', arguments: '{"secret":"s"}' },
+        ],
+      }),
+    ]],
+    ['calls in two turns share a call_id', [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 })]),
+      new ToolResultMessage([new ToolResult('x', 'w', { a: 1 }, 'sunny')]),
+      new UserMessage('Again?'),
+      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 })]),
+    ]],
+  ];
+
+  for (const [label, history] of collisions) {
+    it(`openai: refuses a request where ${label}, sending nothing`, async () => {
+      const { transport, calls } = recording('openai');
+      const pending = Prism.text().using('openai', 'm', { transport }).withMessages(history);
+
+      await expect(pending.asText()).rejects.toSatisfy(
+        (error: unknown) => error instanceof PrismError && error.code === 'duplicate_tool_call_id'
+          && !/secret|"a"|sunny/.test(error.message),
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
+
   it('openai: a call with a result id is not held by a stored function_call that only shares its id', async () => {
     const sent = await functionCalls(
       [new ToolCall('fc1', 'w', { a: 1 }, 'r1')],

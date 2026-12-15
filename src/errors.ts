@@ -33,6 +33,8 @@ export type PrismErrorCode =
   | 'unsupported_provider_action'
   /** A tool call's `arguments` string is not valid JSON. */
   | 'malformed_tool_call_arguments'
+  /** Two tool calls in one request would be sent with the same call id. */
+  | 'duplicate_tool_call_id'
   /** A strict tool schema violates a provider's required root properties. */
   | 'invalid_tool_schema'
   /** A value in the message list is not a message this port knows how to map. */
@@ -235,6 +237,13 @@ export class PrismError extends Error {
     return new PrismError(
       'malformed_tool_call_arguments',
       `Tool call arguments for tool ${toolName} are not a JSON object.`,
+    );
+  }
+
+  static duplicateToolCallId(): PrismError {
+    return new PrismError(
+      'duplicate_tool_call_id',
+      'Two tool calls in this request would be sent with the same call id, so their results could not be told apart.',
     );
   }
 
