@@ -94,7 +94,7 @@ interface Delivered { key: string; content: string }
 interface Shape {
   steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean;
   partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; decoy: boolean;
-  droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; ghostPassThrough: boolean; late: boolean; identical: boolean;
+  malformed: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; ghostPassThrough: boolean; late: boolean; identical: boolean;
   anthropicCollides: boolean; openaiCollides: boolean; openaiUnresolved: boolean;
 }
 
@@ -105,6 +105,9 @@ interface Emitted { call: ToolCall | null; wire: string; itemId: string | undefi
 interface Answer { call: ToolCall | null; toolCallId: string; resultId: string | null; content: string }
 
 const canonical = (args: JsonValue): string => JSON.stringify(args);
+
+/** A call's arguments as sent once answered: {} when they cannot be parsed. */
+const argsOf = (call: ToolCall): JsonObject => (call.hasMalformedArguments() ? {} : call.parsedArguments());
 
 /**
  * One conversation, what it is made of (for the coverage check), what each
@@ -134,7 +137,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   const shape: Shape = {
     steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false,
     partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, decoy: false,
-    droppedResultId: false, wrongResultId: false, ghost: false, ghostPassThrough: false, late: false, identical: false,
+    malformed: false, droppedResultId: false, wrongResultId: false, ghost: false, ghostPassThrough: false, late: false, identical: false,
     anthropicCollides: false, openaiCollides: false, openaiUnresolved: false,
   };
   const expected: Expected[] = [];
@@ -157,9 +160,15 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     // Arguments are unique per call, except that, sometimes, the second call
     // of a turn has the first one's name and arguments.
     const calls = ids.map((id, at) => new ToolCall(id, rng.pick(['lookup', 'search']), { q: `${step}-${at}` }, rng.chance(0.25) ? null : `call_${id}`));
+    // Now and then, arguments that cannot be parsed: sent as {} once
+    // answered, refused (malformed_tool_call_arguments) otherwise. Such a call
+    // is never stored.
+    calls.forEach((call, at) => {
+      if (rng.chance(0.06)) { calls[at] = new ToolCall(call.id, call.name, '{bad', call.resultId); shape.malformed = true; }
+    });
     if (calls.length > 1 && rng.chance(0.2)) {
       const [first, second] = calls as [ToolCall, ToolCall];
-      calls[1] = new ToolCall(second.id, first.name, first.parsedArguments(), second.resultId);
+      calls[1] = new ToolCall(second.id, first.name, argsOf(first), second.resultId);
       shape.identical = true;
     }
     if (calls.some((call) => call.resultId === null)) shape.noResultId = true;
@@ -171,7 +180,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
 
     /** A stored call sharing `call`'s id but not its name or not its arguments. */
     const decoyOf = (call: ToolCall): { name: string; args: JsonObject } => (rng.chance(0.5)
-      ? { name: 'other', args: call.parsedArguments() }
+      ? { name: 'other', args: argsOf(call) }
       : { name: call.name, args: { q: `decoy-${step}` } });
 
     const anthropicHeld = new Set<ToolCall>();
@@ -181,8 +190,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       const blocks: JsonObject[] = [];
       const own = new Map<JsonObject, ToolCall>();
       for (const call of calls) {
-        if (!rng.chance(0.5)) continue;
-        const block = { type: 'tool_use', id: call.id, name: call.name, input: call.parsedArguments() };
+        if (!rng.chance(0.5) || call.hasMalformedArguments()) continue;
+        const block = { type: 'tool_use', id: call.id, name: call.name, input: argsOf(call) };
         own.set(block, call);
         blocks.push(block);
       }
@@ -208,7 +217,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         turn.anthropic.push({ key: String(block.id), name: String(block.name), args: canonical(block.input as JsonValue) });
       });
     }
-    for (const call of calls) if (!anthropicHeld.has(call)) turn.anthropic.push({ key: call.id, name: call.name, args: canonical(call.parsedArguments()) });
+    for (const call of calls) if (!anthropicHeld.has(call)) turn.anthropic.push({ key: call.id, name: call.name, args: canonical(argsOf(call)) });
     if (calls.length > anthropicHeld.size) shape.partial = true;
 
     const openaiHeld = new Set<ToolCall>();
@@ -219,8 +228,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       // under its item id with a call_id the call does not know.
       const own: JsonObject[] = [];
       for (const call of calls) {
-        if (!rng.chance(0.5)) continue;
-        const args = JSON.stringify(call.parsedArguments());
+        if (!rng.chance(0.5) || call.hasMalformedArguments()) continue;
+        const args = JSON.stringify(argsOf(call));
         let item: { type: string; id: string; call_id: string; name: string; arguments: string };
         if (call.resultId !== null) {
           item = { type: 'function_call', id: `fc_${call.id}`, call_id: call.resultId, name: call.name, arguments: args };
@@ -233,7 +242,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
           item = { type: 'function_call', id: call.id, call_id: `c_${call.id}`, name: call.name, arguments: args };
         }
         own.push(item);
-        turn.openai.push({ key: item.call_id, name: call.name, args: canonical(call.parsedArguments()) });
+        turn.openai.push({ key: item.call_id, name: call.name, args: canonical(argsOf(call)) });
         // An item under an empty call_id holds no call, nor does one found
         // only by an empty item id (an empty item id is no item id): it is
         // replayed as stored, and the call is appended.
@@ -269,7 +278,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       if (openaiHeld.has(call)) continue;
       // Appended: only a call with a result id (and a non-empty id) carries an item id.
       emitted.push({ call, wire: call.resultId ?? call.id, itemId: call.resultId !== null && call.id !== '' ? call.id : undefined });
-      turn.openai.push({ key: call.resultId ?? call.id, name: call.name, args: canonical(call.parsedArguments()) });
+      turn.openai.push({ key: call.resultId ?? call.id, name: call.name, args: canonical(argsOf(call)) });
     }
 
     messages.push(new AssistantMessage(text, calls, additional));
@@ -290,7 +299,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       }
       const content = `found ${step}-${at}`;
       answers.push({ call, toolCallId: call.id, resultId, content });
-      return new ToolResult(call.id, call.name, call.parsedArguments(), content, resultId);
+      return new ToolResult(call.id, call.name, argsOf(call), content, resultId);
     });
     if (rng.chance(0.15)) {
       // A result naming no call of the request.
@@ -389,7 +398,7 @@ async function attempt(provider: string, messages: Message[]): Promise<{ body: J
   try {
     await Prism.text().using(provider, MODELS[provider]!, { apiKey: 'sk-test', transport }).withMessages(messages).asText();
   } catch (error) {
-    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result', 'invalid_tool_call_id'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
+    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result', 'invalid_tool_call_id', 'malformed_tool_call_arguments'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
     throw error;
   }
   return { body: JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject, refused: null, requests: calls.length };
@@ -474,7 +483,10 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
           : provider === 'openai' ? openaiWant : new Set();
         let problems: string[];
         if (refused !== null || body === null) {
-          problems = refused !== null && want.has(refused) && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), expected ${want.size === 0 ? 'no refusal' : [...want].join(' or ')}`];
+          // A malformed call may be refused as such wherever its answer is not
+          // certain; nothing may be sent first.
+          const acceptable = refused !== null && (want.has(refused) || (shape.malformed && refused === 'malformed_tool_call_arguments'));
+          problems = acceptable && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), expected ${want.size === 0 ? 'no refusal' : [...want].join(' or ')}`];
           if (problems.length === 0) refusedRight += 1;
         } else if (want.size > 0) {
           problems = [`sent, but expected a refusal with ${[...want].join(' or ')}`];
@@ -486,7 +498,7 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
     }
     // The generator reaches every shape it is meant to.
     if (examples >= DEFAULT_EXAMPLES) {
-      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'decoy', 'droppedResultId', 'wrongResultId', 'ghost', 'ghostPassThrough', 'late', 'identical', 'anthropicCollides', 'openaiCollides', 'openaiUnresolved'] as const) {
+      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'decoy', 'droppedResultId', 'wrongResultId', 'ghost', 'ghostPassThrough', 'late', 'identical', 'malformed', 'anthropicCollides', 'openaiCollides', 'openaiUnresolved'] as const) {
         expect(seen.some((shape) => shape[key]), key).toBe(true);
       }
       const sent = (shape: Shape): boolean => !shape.openaiCollides && !shape.openaiUnresolved;
@@ -498,6 +510,7 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
       expect(seen.some((shape) => shape.ghostPassThrough && sent(shape)), 'an OpenAI result naming no call, passed through').toBe(true);
       expect(seen.some((shape) => shape.late && sent(shape)), 'OpenAI results a turn late, sent').toBe(true);
       expect(seen.some((shape) => shape.identical && sent(shape)), 'two identical OpenAI calls, sent').toBe(true);
+      expect(seen.some((shape) => shape.malformed && sent(shape)), 'an answered malformed call, sent with {}').toBe(true);
       expect(seen.some((shape) => shape.wrongResultId && shape.openaiUnresolved && !shape.openaiCollides), 'a disagreeing result id, refused as unresolved').toBe(true);
       expect(seen.some((shape) => shape.blocks && !shape.anthropicCollides), 'Anthropic stored content, sent').toBe(true);
       expect(refusedRight, 'refusals on colliding conversations').toBeGreaterThan(0);

@@ -1269,3 +1269,58 @@ describe('the e03eca0 audit: pinned edges of the pairing rule', () => {
     });
   }
 });
+
+describe('the bf33bde audit: an answer marks only its own call answered', () => {
+  // Two calls share the empty id; only f is answered (result id r1). The
+  // malformed g (result id r2) is unanswered, so it must fail as malformed,
+  // not be sent with {} because an answer to f named the same id.
+  const history = (fId: string, gId: string): Message[] => [
+    new UserMessage('q'),
+    new AssistantMessage('', [new ToolCall(fId, 'f', '{"a":1}', 'r1'), new ToolCall(gId, 'g', '{bad', 'r2')]),
+    new ToolResultMessage([new ToolResult(fId, 'f', {}, 'ok', 'r1')]),
+    new UserMessage('next'),
+  ];
+
+  for (const [label, fId, gId] of [['sharing the empty id', '', ''], ['with distinct ids', 'x', 'y']] as const) {
+    it(`openai: an unanswered malformed call beside an answered one ${label} is refused as malformed, sending nothing`, async () => {
+      const { transport, calls } = recording('openai');
+
+      await expect(Prism.text().using('openai', 'm', { transport }).withMessages(history(fId, gId)).asText()).rejects.toSatisfy(
+        (error: unknown) => error instanceof PrismError && error.code === 'malformed_tool_call_arguments',
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  it('openai: an unanswered malformed call with no result id, sharing the empty id with an answered call, is refused as malformed, sending nothing', async () => {
+    const { transport, calls } = recording('openai');
+
+    await expect(Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('', 'f', '{"a":1}', 'r1'), new ToolCall('', 'g', '{bad')]),
+      new ToolResultMessage([new ToolResult('', 'f', {}, 'ok', 'r1')]),
+      new UserMessage('next'),
+    ]).asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'malformed_tool_call_arguments');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('openai: an answered malformed call is still sent with {} beside its answered sibling (no over-refusal)', async () => {
+    const { transport, calls } = recording('openai');
+
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('x', 'f', '{"a":1}', 'r1'), new ToolCall('y', 'g', '{bad', 'r2')]),
+      new ToolResultMessage([new ToolResult('x', 'f', {}, 'ok', 'r1'), new ToolResult('y', 'g', {}, 'bad args', 'r2')]),
+      new UserMessage('next'),
+    ]).asText())).toBeNull();
+    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
+    expect(input.filter((item) => item.type === 'function_call').map((item) => [item.call_id, item.arguments])).toEqual([['r1', '{"a":1}'], ['r2', '{}']]);
+  });
+
+  it('anthropic: the shared-empty-id history is refused before anything is sent', async () => {
+    const { transport, calls } = recording('anthropic');
+
+    await expect(Prism.text().using('anthropic', 'm', { transport }).withMessages(history('', '')).asText()).rejects.toBeInstanceOf(PrismError);
+    expect(calls).toHaveLength(0);
+  });
+});

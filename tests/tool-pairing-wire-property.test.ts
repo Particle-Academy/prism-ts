@@ -29,6 +29,9 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 //     call of the request has that id, the tool_use sent under it has the
 //     name and input of such a call (never a stored decoy's);
 //   - no call (by id, name and input) and no result is dropped.
+// Both: a malformed call (arguments that cannot be parsed) that no result
+// answers is never sent, so never with made-up arguments; once answered it is
+// sent with {}.
 // Both: a well-formed conversation (fresh, distinct ids; result ids that
 // agree with their calls; no decoys or stray results) is never refused, and
 // nothing is sent before a refusal.
@@ -40,8 +43,9 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // Anthropic content_blocks (thinking, text, a subset of the turn's calls, a
 // fallback block) holding some of the calls, plus decoys sharing a call's id
 // or its name and arguments; stray result ids; and stray results naming no
-// call or another call. Adopted from the 0111cb5 audit's fuzz, which found two
-// calls sharing an id swapping their outputs.
+// call or another call; calls no result answers; and malformed arguments.
+// Adopted from the 0111cb5 audit's fuzz, which found two calls sharing an
+// id swapping their outputs.
 //
 // CI runs a fixed range. PRISM_WIRE_PROPERTY_SEED sets the seed and
 // PRISM_WIRE_PROPERTY_EXAMPLES how many conversations, for fresh runs.
@@ -79,7 +83,8 @@ async function send(provider: 'openai' | 'anthropic', messages: Message[]): Prom
 
 const POOL = ['a', 'b', 'c', '', 'call_a', 'call_b', 'fc_a', 'fc_b'];
 
-interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; stored: boolean; storedCallId: string | null }
+/** A drawn call. `args` is what it must be sent with once answered: {} for a call whose arguments are malformed. */
+interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; malformed: boolean; stored: boolean; storedCallId: string | null }
 /** A result as the conversation means it: its content, the id it names, and the call it answers (null for none). */
 interface Truth { content: string; toolCallId: string; call: Drawn | null }
 
@@ -117,7 +122,11 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           const rid = shape === 'resp' ? (clean ? fresh('call_') : pick([...POOL, null])) : null;
           const args = rnd() < 0.2 && calls.length > 0 ? calls[0]!.args : { q: `${step}.${k}.${Math.floor(rnd() * 3)}` };
           const name = rnd() < 0.2 && calls.length > 0 ? calls[0]!.name : pick(['f', 'g']);
-          calls.push({ call: new ToolCall(id, name, args, rid), shape, name, args, stored: rnd() < 0.5, storedCallId: shape === 'itemid' ? (clean ? fresh('call_') : pick(POOL)) : null });
+          // Now and then, arguments that cannot be parsed: such a call is sent
+          // with {} once answered, and must be refused while unanswered.
+          const malformed = !clean && rnd() < 0.15;
+          const stored = rnd() < 0.5 && !malformed;
+          calls.push({ call: new ToolCall(id, name, malformed ? '{bad' : args, rid), shape, name, args: malformed ? {} : args, malformed, stored, storedCallId: shape === 'itemid' ? (clean ? fresh('call_') : pick(POOL)) : null });
         }
         const items: JsonObject[] = [];
         if (rnd() < 0.6) {
@@ -144,7 +153,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           const blocks: JsonObject[] = [];
           if (rnd() < 0.4) blocks.push({ type: 'thinking', thinking: 'Thinking.', signature: 'sig' });
           blocks.push({ type: 'text', text: 't' });
-          for (const drawn of calls) if (rnd() < 0.5) blocks.push({ type: 'tool_use', id: drawn.call.id, name: drawn.name, input: drawn.args });
+          for (const drawn of calls) if (rnd() < 0.5 && !drawn.malformed) blocks.push({ type: 'tool_use', id: drawn.call.id, name: drawn.name, input: drawn.args });
           if (!clean && rnd() < 0.5) {
             // A decoy: a call's id with other input or another name, or a
             // call's name and input under another id.
@@ -161,7 +170,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           additional.content_blocks = blocks;
         }
         messages.push(new AssistantMessage('t', calls.map((drawn) => drawn.call), additional));
-        const results = calls.map((drawn, k) => {
+        const results = calls.flatMap((drawn, k) => {
+          // Now and then, a call no result answers.
+          if (!clean && rnd() < 0.15) return [];
           const content = `res ${i}.${step}.${k}`;
           truth.push({ content, toolCallId: drawn.call.id, call: drawn });
           let rid: string | null;
@@ -169,7 +180,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           else if (drawn.shape === 'itemid' && drawn.stored && items.length > 0) rid = rnd() < 0.5 ? drawn.storedCallId : null;
           else rid = null;
           if (!clean && rnd() < 0.15) rid = pick([...POOL, null]);
-          return new ToolResult(drawn.call.id, drawn.name, drawn.args, content, rid);
+          return [new ToolResult(drawn.call.id, drawn.name, drawn.args, content, rid)];
         });
         if (!clean && rnd() < 0.25) {
           // A stray result: naming no call, or naming another call (which it
@@ -198,6 +209,10 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         }
         stats.sent += 1;
         if (clean) stats.cleanSent += 1;
+        // Ground truth: a malformed call no result answers cannot be sent at
+        // all; sending the request means it went out with made-up arguments.
+        const unansweredMalformed = allCalls.filter((drawn) => drawn.malformed && !truth.some((t) => t.call === drawn));
+        if (unansweredMalformed.length > 0) fails.push(`${at} ${provider}: sent although a malformed call no result answers is in it`);
         if (provider === 'openai') {
           const input = out.body.input as JsonObject[];
           const calls = input.filter((item) => item.type === 'function_call');
@@ -218,7 +233,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (call === undefined) { fails.push(`${at} openai: ${String(output.output)} sent under no function_call`); continue; }
             if (!isCall(call.name, argsOf(call), answers.call)) fails.push(`${at} openai: ${String(output.output)} paired with a DIFFERENT call ${text(call)}`);
           }
-          for (const drawn of allCalls) if (!calls.some((item) => isCall(item.name, argsOf(item), drawn))) fails.push(`${at} openai: a call was dropped`);
+          for (const drawn of allCalls) if (!unansweredMalformed.includes(drawn) && !calls.some((item) => isCall(item.name, argsOf(item), drawn))) fails.push(`${at} openai: a call was dropped`);
           for (const t of truth) if (!outputs.some((output) => output.output === t.content)) fails.push(`${at} openai: a result was dropped`);
         } else {
           const blocks = (out.body.messages as JsonObject[]).flatMap((message) => (Array.isArray(message.content) ? message.content as JsonObject[] : []));
@@ -238,6 +253,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (use === undefined || !named.some((drawn) => isCall(use.name, text(use.input), drawn))) fails.push(`${at} anthropic: ${String(result.content)} paired with ${text(use ?? null)}, not a call with the id it names`);
           }
           for (const drawn of allCalls) {
+            if (unansweredMalformed.includes(drawn)) continue;
             if (!uses.some((block) => block.id === drawn.call.id && isCall(block.name, text(block.input), drawn))) fails.push(`${at} anthropic: a call was dropped`);
           }
           for (const t of truth) if (!results.some((result) => result.content === t.content)) fails.push(`${at} anthropic: a result was dropped`);
