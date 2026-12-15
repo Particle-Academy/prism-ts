@@ -651,6 +651,19 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(input.filter((item) => item.type === 'function_call_output')).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: 'r1' }]);
   });
 
+  it('openai: a stored function_call with an empty item id holds no call by id, so an empty-id call is appended and its result refused, sending nothing', async () => {
+    const { transport, calls } = recording('openai');
+
+    await expect(Prism.text().using('openai', 'm', { transport }).withMessages([
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('', 'f', {})], {
+        output_items: [{ type: 'function_call', id: '', call_id: 'c_', name: 'f', arguments: '{}' }],
+      }),
+      new ToolResultMessage([new ToolResult('', 'f', {}, 'r1', 'c_')]),
+    ]).asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'unresolved_tool_result');
+    expect(calls).toHaveLength(0);
+  });
+
   it('openai: a call with no result id is sent without an item id; one with a result id keeps it', async () => {
     const sent = await functionCalls([new ToolCall('callX', 'w', { a: 1 }), new ToolCall('fc_2', 'w', { b: 2 }, 'call_2')], []);
 

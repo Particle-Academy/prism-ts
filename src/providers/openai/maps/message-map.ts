@@ -173,7 +173,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     // calls) is held, among the items no call with a result id holds, first
     // by one whose call_id is the call's id (the stream builds the id from
     // call_id), and failing that by one whose id is the call's id. Each pass
-    // runs over every call before the next starts, and each stored item holds
+    // runs over every call before the next starts. An empty item id was
+    // dropped above, so it holds no call by id. Each stored item holds
     // one call at most. A stored item that shares an id with a call but is not
     // that call holds nothing: the call is appended, and the duplicate check
     // below then decides whether the request can be sent.

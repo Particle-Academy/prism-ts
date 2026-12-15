@@ -231,9 +231,10 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         }
         own.push(item);
         turn.openai.push({ key: item.call_id, name: call.name, args: canonical(call.parsedArguments()) });
-        // An item under an empty call_id holds no call: replayed as stored,
-        // and the call is appended.
-        if (item.call_id === '') {
+        // An item under an empty call_id holds no call, nor does one found
+        // only by an empty item id (an empty item id is no item id): it is
+        // replayed as stored, and the call is appended.
+        if (item.call_id === '' || item.id === '') {
           emitted.push({ call: null, wire: item.call_id, itemId: item.id });
           continue;
         }
