@@ -198,6 +198,16 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(sent[1]).toMatchObject({ id: 'x', call_id: null, arguments: '{"a":1}' });
   });
 
+  it('openai: a call with no result id is held by the stored function_call whose call_id is its id, as the stream stores it', async () => {
+    const sent = await functionCalls(
+      [new ToolCall('callX', 'w', { a: 1 })],
+      [{ type: 'function_call', id: 'fc1', call_id: 'callX', name: 'w', arguments: '{"a":1}' }],
+    );
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ id: 'fc1', call_id: 'callX' });
+  });
+
   it('openai: a call with a result id is not held by a stored function_call that only shares its id', async () => {
     const sent = await functionCalls(
       [new ToolCall('fc1', 'w', { a: 1 }, 'r1')],

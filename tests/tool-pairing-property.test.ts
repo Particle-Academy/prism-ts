@@ -59,13 +59,13 @@ class Rng {
 
 const ID_POOL = ['a', 'b', '', 'toolu_1'];
 
-interface Shape { steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean; partial: boolean; noResultId: boolean; mixed: boolean }
+interface Shape { steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean; partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean }
 
 /** One conversation, and what it is made of (for the coverage check). */
 function generate(seed: number): { messages: Message[]; shape: Shape } {
   const rng = new Rng(seed);
   const messages: Message[] = [];
-  const shape: Shape = { steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false, partial: false, noResultId: false, mixed: false };
+  const shape: Shape = { steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false, partial: false, noResultId: false, mixed: false, streamShape: false };
   const steps = rng.int(1, 3);
   shape.steps = steps;
   for (let step = 0; step < steps; step += 1) {
@@ -97,9 +97,14 @@ function generate(seed: number): { messages: Message[]; shape: Shape } {
     }
     if (rng.chance(0.6)) {
       // OpenAI output items: reasoning, the message, and some of the turn's own calls.
-      const own = calls.filter(() => rng.chance(0.5)).map((call) => (call.resultId === null
-        ? { type: 'function_call', id: call.id, call_id: `c_${call.id}`, name: call.name, arguments: JSON.stringify(call.parsedArguments()) }
-        : { type: 'function_call', id: `fc_${call.id}`, call_id: call.resultId, name: call.name, arguments: JSON.stringify(call.parsedArguments()) }));
+      // A call with no result id is stored in either shape: the stream's
+      // (the call's id is the item's call_id) or one holding it by item id.
+      const own = calls.filter(() => rng.chance(0.5)).map((call) => {
+        const args = JSON.stringify(call.parsedArguments());
+        if (call.resultId !== null) return { type: 'function_call', id: `fc_${call.id}`, call_id: call.resultId, name: call.name, arguments: args };
+        if (rng.chance(0.5)) { shape.streamShape = true; return { type: 'function_call', id: `fc_${call.id}`, call_id: call.id, name: call.name, arguments: args }; }
+        return { type: 'function_call', id: call.id, call_id: `c_${call.id}`, name: call.name, arguments: args };
+      });
       if (own.length < calls.length) shape.partial = true;
       const items: JsonObject[] = [];
       if (rng.chance(0.5)) items.push({ type: 'reasoning', id: `rs_${step}`, summary: [] });
@@ -188,8 +193,10 @@ function unpaired(provider: string, body: JsonObject): string[] {
 /**
  * OpenAI: each of a turn's calls is sent as exactly one function_call,
  * neither dropped nor repeated. A call with a result id is read by its
- * call_id (`call_<id>` in these conversations), a call with none by the item
- * id of a function_call no call with a result id accounts for. Pairing by
+ * call_id (`call_<id>` in these conversations). A call with none is read from
+ * a function_call no call with a result id accounts for: by its item id, or,
+ * for the stream's shape (item id `fc_<id>`, call_id the call's id), by its
+ * call_id. Pairing by
  * call_id is not asserted for a call with no result id: it is sent with
  * call_id null, and so is its result (tracked as G-432).
  */
@@ -202,7 +209,11 @@ function unsentOnce(body: JsonObject, messages: Message[]): string[] {
     const withResult = message.toolCalls.filter((call) => call.resultId !== null).map((call) => String(call.resultId));
     const withoutResult = message.toolCalls.filter((call) => call.resultId === null).map((call) => call.id);
     const sentWithResult = turn.calls.filter((callId) => callId.startsWith('call_'));
-    const sentWithoutResult = itemIds.filter((_, position) => !(turn.calls[position] ?? '').startsWith('call_'));
+    const sentWithoutResult = itemIds.flatMap((itemId, position) => {
+      const callId = turn.calls[position] ?? '';
+      if (callId.startsWith('call_')) return [];
+      return [itemId.startsWith('fc_') ? callId : itemId];
+    });
     const problems: string[] = [];
     if (sortIds(withResult) !== sortIds(sentWithResult)) problems.push(`turn ${at}: result ids [${sortIds(withResult)}] sent call_ids [${sortIds(sentWithResult)}]`);
     if (sortIds(withoutResult) !== sortIds(sentWithoutResult)) problems.push(`turn ${at}: calls with no result id [${sortIds(withoutResult)}] sent ids [${sortIds(sentWithoutResult)}]`);
@@ -228,7 +239,7 @@ describe('G-416 property: every mapped tool result pairs with exactly one tool c
     }
     // The generator reaches every shape it is meant to.
     if (examples >= DEFAULT_EXAMPLES) {
-      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed'] as const) expect(seen.some((shape) => shape[key]), key).toBe(true);
+      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape'] as const) expect(seen.some((shape) => shape[key]), key).toBe(true);
       expect(seen.some((shape) => shape.steps > 1), 'several steps').toBe(true);
       expect(seen.some((shape) => !shape.blocks && !shape.items), 'no stored provider content').toBe(true);
     }

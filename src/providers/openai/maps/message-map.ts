@@ -78,10 +78,12 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
     // function_call_output that follows has its function_call (G-416).
     // A call with a result id is held only by a stored function_call whose
     // call_id is that result id; it never falls back to the item id. A call
-    // with no result id (OpenAI stream and Chat Completions calls) is held by
-    // a stored function_call whose id is the call's id, among the items no
-    // call with a result id holds. Each stored item holds one call at most,
-    // so two calls sharing an id need two items.
+    // with no result id (OpenAI stream and Chat Completions calls) is held,
+    // among the items no call with a result id holds, first by a stored
+    // function_call whose call_id is the call's id (the stream builds the id
+    // from call_id), and failing that by one whose id is the call's id. Each
+    // pass runs over every call before the next starts, and each stored item
+    // holds one call at most, so two calls sharing an id need two items.
     const unclaimed = replayed.filter((item) => item.type === 'function_call');
     const held = new Set<number>();
     const claim = (at: number, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
@@ -91,7 +93,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
       held.add(at);
     };
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, (item) => item.call_id === toolCall.resultId); });
-    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, (item) => item.id === toolCall.id); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, (item) => item.call_id === toolCall.id); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, (item) => item.id === toolCall.id); });
     for (const [at, toolCall] of message.toolCalls.entries()) {
       if (held.has(at)) continue;
       items.push({

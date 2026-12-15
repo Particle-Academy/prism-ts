@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.12.1 — 2026-12-15
+## 0.13.0 — 2026-12-15
 
-- An assistant message's stored provider content (Anthropic `content_blocks`, OpenAI Responses `output_items`) no longer drops the message's tool calls that are missing from it. Each such call is now sent after the replayed content, so every tool result that follows has its tool call. On Anthropic the order stays thinking, then text, then tool_use. On OpenAI a stored `function_call` holds a call with a result id only when its `call_id` is that result id, and holds a call with no result id when its `id` is the call's id; each stored item holds one call at most, so no call is sent twice.
+BREAKING CHANGE: a replayed turn's tool calls are now sent even when the stored provider content (Anthropic `content_blocks`, OpenAI Responses `output_items`) lacks them. An unanswered call now reaches the provider, or, when its arguments are malformed, is refused locally with `malformed_tool_call_arguments` before anything is sent. Answer every tool call before continuing the conversation.
+
+- An assistant message's stored provider content (Anthropic `content_blocks`, OpenAI Responses `output_items`) no longer drops the message's tool calls that are missing from it. Each such call is now sent after the replayed content, so every tool result that follows has its tool call. On Anthropic the order stays thinking, then text, then tool_use. On OpenAI a stored `function_call` holds a call with a result id only when its `call_id` is that result id, and holds a call with no result id when its `call_id` is the call's id (the shape the stream stores) or, failing that, when its `id` is the call's id; each stored item holds at most one call, so every call is sent exactly once.
 - Such a call is now checked like any other tool call in the history. If no later tool result answers it and its arguments cannot be parsed, the call fails with `PrismError` (`malformed_tool_call_arguments`) before any request is sent, as it already did for a message without stored provider content. It used to be dropped from the request without an error. Once a tool result answers it, it is sent with empty arguments, as an answered call without stored provider content already is.
 - A tool call on a replayed turn that no later tool result answers now reaches the provider, as it already did for a message without stored provider content, so a conversation must answer it before continuing: a history that relied on the call being dropped must now answer it.
 
