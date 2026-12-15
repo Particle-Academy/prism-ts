@@ -120,6 +120,29 @@ describe('a tool call whose arguments could not be parsed', () => {
     });
   }
 
+  // The replay path: the stored provider content does not hold the call, so
+  // the call is sent after it (G-416). Unanswered and unusable, it must fail
+  // the same way rather than be dropped from the request.
+  const storedContent: ['anthropic' | 'openai', JsonObject][] = [
+    ['anthropic', { content_blocks: [{ type: 'text', text: 'Checking.' }] }],
+    ['openai', { output_items: [{ id: 'msg_0', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Checking.' }] }] }],
+  ];
+
+  for (const [provider, stored] of storedContent) {
+    it(`${provider}: replaying ${Object.keys(stored)[0]} still fails at mapping when nothing has answered the call`, async () => {
+      const { transport, calls } = recording(provider);
+      const pending = Prism.text().using(provider, 'm', { transport }).withMessages([
+        new UserMessage('Weather?'),
+        new AssistantMessage('Checking.', [new ToolCall('call_1', 'weather', MALFORMED, 'call_1')], stored),
+      ]);
+
+      await expect(pending.asText()).rejects.toSatisfy(
+        (error: unknown) => error instanceof PrismError && error.code === 'malformed_tool_call_arguments',
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
+
   it('openai: replays a stored output item empty once answered', async () => {
     const { transport, calls } = recording('openai');
     const item = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'weather', arguments: MALFORMED };
