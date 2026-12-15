@@ -82,8 +82,11 @@ const identity = (name: string, args: string): string => JSON.stringify([name, a
 interface Shape {
   steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean;
   partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; decoy: boolean;
-  anthropicCollides: boolean; openaiCollides: boolean;
+  droppedResultId: boolean; anthropicCollides: boolean; openaiCollides: boolean; openaiUnresolved: boolean;
 }
+
+/** An OpenAI function_call the request must carry: the call it is (null for a decoy), its call_id, its item id if any. */
+interface Emitted { callId: string | null; wire: string; itemId: string | undefined }
 
 const canonical = (args: JsonValue): string => JSON.stringify(args);
 
@@ -93,9 +96,12 @@ const canonical = (args: JsonValue): string => JSON.stringify(args);
  * when that holds it (same id, name and arguments; Anthropic replays tool_use
  * blocks only from the last fallback block on), otherwise appended. A decoy
  * holds nothing and is replayed as stored. OpenAI's key for a call is its
- * result id, else its own id (G-432), except for a call stored under its
- * item id: per the documented contract it keeps that item's call_id, and its
- * result carries that call_id as toolCallResultId.
+ * result id, else its own id (G-432), except for a call held by a stored
+ * item, which keeps that item's call_id. An OpenAI result with a result id is
+ * sent under it; one without is resolved through the call it names: the one
+ * function_call of the request that is a call with that id, unless no call
+ * or several have it, or the id is another function_call's call_id, which is
+ * refused (`unresolved_tool_result`).
  */
 function generate(seed: number): { messages: Message[]; shape: Shape; expected: Expected[] } {
   const rng = new Rng(seed);
@@ -103,9 +109,11 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   const shape: Shape = {
     steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false,
     partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, decoy: false,
-    anthropicCollides: false, openaiCollides: false,
+    droppedResultId: false, anthropicCollides: false, openaiCollides: false, openaiUnresolved: false,
   };
   const expected: Expected[] = [];
+  const emitted: Emitted[] = [];
+  const resultsSent: { toolCallId: string; resultId: string | null }[] = [];
   // Half the conversations draw ids distinct across the whole conversation;
   // the other half draw from the pool as is, so ids repeat and collide.
   const distinct = rng.chance(0.5);
@@ -180,19 +188,20 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         if (!rng.chance(0.5)) continue;
         const args = JSON.stringify(call.parsedArguments());
         openaiHeld.add(call);
+        let item: { type: string; id: string; call_id: string; name: string; arguments: string };
         if (call.resultId !== null) {
-          own.push({ type: 'function_call', id: `fc_${call.id}`, call_id: call.resultId, name: call.name, arguments: args });
-          turn.openai.push({ key: call.resultId, name: call.name, args: canonical(call.parsedArguments()) });
+          item = { type: 'function_call', id: `fc_${call.id}`, call_id: call.resultId, name: call.name, arguments: args };
         } else if (rng.chance(0.5)) {
           shape.streamShape = true;
-          own.push({ type: 'function_call', id: `fc_${call.id}`, call_id: call.id, name: call.name, arguments: args });
-          turn.openai.push({ key: call.id, name: call.name, args: canonical(call.parsedArguments()) });
+          item = { type: 'function_call', id: `fc_${call.id}`, call_id: call.id, name: call.name, arguments: args };
         } else {
           shape.itemIdShape = true;
           resultKeys.set(call, `c_${call.id}`);
-          own.push({ type: 'function_call', id: call.id, call_id: `c_${call.id}`, name: call.name, arguments: args });
-          turn.openai.push({ key: `c_${call.id}`, name: call.name, args: canonical(call.parsedArguments()) });
+          item = { type: 'function_call', id: call.id, call_id: `c_${call.id}`, name: call.name, arguments: args };
         }
+        own.push(item);
+        emitted.push({ callId: call.id, wire: item.call_id, itemId: item.id });
+        turn.openai.push({ key: item.call_id, name: call.name, args: canonical(call.parsedArguments()) });
       }
       if (rng.chance(0.3)) {
         // A decoy shares the target's call_id, or, for a call with no result
@@ -204,6 +213,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
           ? { type: 'function_call', id: target.id, call_id: `d_${target.id}`, name: decoy.name, arguments: JSON.stringify(decoy.args) }
           : { type: 'function_call', id: `fd_${target.id}`, call_id: target.resultId ?? target.id, name: decoy.name, arguments: JSON.stringify(decoy.args) };
         own.push(item);
+        emitted.push({ callId: null, wire: item.call_id, itemId: item.id });
         turn.openai.push({ key: String(item.call_id), name: decoy.name, args: canonical(decoy.args) });
         shape.decoy = true;
       }
@@ -215,20 +225,38 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       shape.items = true;
     }
     for (const call of calls) {
-      if (!openaiHeld.has(call)) turn.openai.push({ key: call.resultId ?? call.id, name: call.name, args: canonical(call.parsedArguments()) });
+      if (openaiHeld.has(call)) continue;
+      // Appended: a call with no result id carries no item id.
+      emitted.push({ callId: call.id, wire: call.resultId ?? call.id, itemId: call.resultId !== null ? call.id : undefined });
+      turn.openai.push({ key: call.resultId ?? call.id, name: call.name, args: canonical(call.parsedArguments()) });
     }
 
     messages.push(new AssistantMessage(text, calls, additional));
-    // A result with no result id falls back to the call's id (G-432), except
-    // for a call stored under its item id, whose result carries that item's
-    // call_id (the documented contract).
-    messages.push(new ToolResultMessage(calls.map((call, at) => new ToolResult(call.id, call.name, call.parsedArguments(), `found ${step}-${at}`, call.resultId ?? resultKeys.get(call) ?? null))));
+    // A result carries the call_id its call is sent under, or, sometimes, no
+    // result id at all, and is then resolved through its call.
+    const toolResults = calls.map((call, at) => {
+      const resultId = rng.chance(0.3) ? null : (call.resultId ?? resultKeys.get(call) ?? null);
+      if (resultId === null && (call.resultId ?? resultKeys.get(call)) !== undefined && (call.resultId ?? resultKeys.get(call)) !== null) shape.droppedResultId = true;
+      resultsSent.push({ toolCallId: call.id, resultId });
+      return new ToolResult(call.id, call.name, call.parsedArguments(), `found ${step}-${at}`, resultId);
+    });
+    messages.push(new ToolResultMessage(toolResults));
     expected.push(turn);
   }
   messages.push(new UserMessage('Thanks.'));
   const repeats = (keys: string[]): boolean => new Set(keys).size < keys.length;
   shape.anthropicCollides = repeats(expected.flatMap((turn) => turn.anthropic.map((sent) => sent.key)));
-  shape.openaiCollides = repeats(expected.flatMap((turn) => turn.openai.map((sent) => sent.key)));
+  // OpenAI: each result's call_id, or unresolved.
+  const resultKeysSent: string[] = [];
+  for (const result of resultsSent) {
+    if (result.resultId !== null) { resultKeysSent.push(result.resultId); continue; }
+    const named = emitted.filter((entry) => entry.callId === result.toolCallId);
+    const crossed = named.length === 1 && emitted.some((entry) => entry !== named[0] && entry.wire === result.toolCallId);
+    if (named.length !== 1 || crossed) { shape.openaiUnresolved = true; continue; }
+    resultKeysSent.push(named[0]!.wire);
+  }
+  const itemIds = emitted.map((entry) => entry.itemId).filter((id): id is string => id !== undefined);
+  shape.openaiCollides = repeats(emitted.map((entry) => entry.wire)) || repeats(resultKeysSent) || repeats(itemIds);
   return { messages, shape, expected };
 }
 
@@ -240,7 +268,7 @@ const BODIES: Record<string, unknown> = {
 const MODELS: Record<string, string> = { anthropic: 'claude-sonnet-5-5', openai: 'gpt-5', mistral: 'mistral-large-latest' };
 
 /** The request body sent, or the duplicate refusal raised before anything was sent. */
-async function attempt(provider: string, messages: Message[]): Promise<{ body: JsonObject | null; refused: boolean; requests: number }> {
+async function attempt(provider: string, messages: Message[]): Promise<{ body: JsonObject | null; refused: string | null; requests: number }> {
   const calls: HttpRequest[] = [];
   const transport: HttpTransport = (request) => {
     calls.push(request);
@@ -249,10 +277,10 @@ async function attempt(provider: string, messages: Message[]): Promise<{ body: J
   try {
     await Prism.text().using(provider, MODELS[provider]!, { apiKey: 'sk-test', transport }).withMessages(messages).asText();
   } catch (error) {
-    if (error instanceof PrismError && error.code === 'duplicate_tool_call_id') return { body: null, refused: true, requests: calls.length };
+    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
     throw error;
   }
-  return { body: JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject, refused: false, requests: calls.length };
+  return { body: JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject, refused: null, requests: calls.length };
 }
 
 /** A sent call or result, read off the request, in the turn it was sent in. */
@@ -342,13 +370,19 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
       seen.push(shape);
       for (const provider of ['anthropic', 'openai', 'mistral'] as const) {
         const { body, refused, requests } = await attempt(provider, messages);
-        const collides = provider === 'anthropic' ? shape.anthropicCollides : provider === 'openai' ? shape.openaiCollides : false;
+        // The refusal each provider must give, if any: an unresolved result is
+        // found before duplicate ids are.
+        const want = provider === 'anthropic'
+          ? (shape.anthropicCollides ? 'duplicate_tool_call_id' : null)
+          : provider === 'openai'
+            ? (shape.openaiUnresolved ? 'unresolved_tool_result' : shape.openaiCollides ? 'duplicate_tool_call_id' : null)
+            : null;
         let problems: string[];
-        if (refused || body === null) {
-          problems = collides && requests === 0 ? [] : [`refused after ${requests} request(s), but the ids ${collides ? 'collide' : 'do not collide'}`];
+        if (refused !== null || body === null) {
+          problems = want === refused && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), expected ${String(want)}`];
           if (problems.length === 0) refusedRight += 1;
-        } else if (collides) {
-          problems = ['colliding ids were sent instead of refused'];
+        } else if (want !== null) {
+          problems = [`sent, but expected a refusal with ${want}`];
         } else {
           problems = provider === 'mistral' ? mistralUnpaired(body) : mismatches(provider, body, expected);
         }
@@ -357,13 +391,14 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
     }
     // The generator reaches every shape it is meant to.
     if (examples >= DEFAULT_EXAMPLES) {
-      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'decoy', 'anthropicCollides', 'openaiCollides'] as const) {
+      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'decoy', 'droppedResultId', 'anthropicCollides', 'openaiCollides', 'openaiUnresolved'] as const) {
         expect(seen.some((shape) => shape[key]), key).toBe(true);
       }
       expect(seen.some((shape) => shape.steps > 1), 'several steps').toBe(true);
       expect(seen.some((shape) => !shape.blocks && !shape.items), 'no stored provider content').toBe(true);
-      expect(seen.some((shape) => shape.items && shape.decoy && !shape.openaiCollides), 'an OpenAI decoy that is sent, not refused').toBe(true);
-      expect(seen.some((shape) => shape.items && shape.noResultId && !shape.openaiCollides), 'OpenAI calls with no result id, sent').toBe(true);
+      expect(seen.some((shape) => shape.items && shape.decoy && !shape.openaiCollides && !shape.openaiUnresolved), 'an OpenAI decoy that is sent, not refused').toBe(true);
+      expect(seen.some((shape) => shape.items && shape.noResultId && !shape.openaiCollides && !shape.openaiUnresolved), 'OpenAI calls with no result id, sent').toBe(true);
+      expect(seen.some((shape) => shape.itemIdShape && shape.droppedResultId && !shape.openaiCollides && !shape.openaiUnresolved), 'OpenAI results with no result id resolved through a held call, sent').toBe(true);
       expect(seen.some((shape) => shape.blocks && !shape.anthropicCollides), 'Anthropic stored content, sent').toBe(true);
       expect(refusedRight, 'refusals on colliding conversations').toBeGreaterThan(0);
     }

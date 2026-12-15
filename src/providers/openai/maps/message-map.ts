@@ -31,6 +31,8 @@ export function mapMessages(
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
   const items: JsonValue[] = [];
+  const emitted: Emitted[] = [];
+  const outputs: { item: JsonObject; toolResult: ToolResult }[] = [];
 
   for (const message of [...systemPrompts, ...replayableMessages(messages)]) {
     switch (message.type) {
@@ -50,16 +52,17 @@ export function mapMessages(
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items);
+        mapAssistantMessage(message, items, emitted);
         break;
       case 'tool_result':
-        mapToolResultMessage(message, items);
+        mapToolResultMessage(message, items, outputs);
         break;
       default:
         throw PrismError.unknownMessageType(describeMessage(message));
     }
   }
 
+  for (const { item, toolResult } of outputs) item.call_id = resolveResultCallId(toolResult, emitted);
   refuseDuplicateCallIds(items);
 
   return items;
@@ -75,14 +78,41 @@ export function mapMessages(
  * @throws PrismError code `duplicate_tool_call_id`
  */
 function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
-  for (const type of ['function_call', 'function_call_output']) {
+  for (const [type, key] of [['function_call', 'call_id'], ['function_call_output', 'call_id'], ['function_call', 'id']] as const) {
     const seen = new Set<JsonValue | undefined>();
     for (const item of items) {
       if (!isJsonObject(item) || item.type !== type) continue;
-      if (seen.has(item.call_id)) throw PrismError.duplicateToolCallId();
-      seen.add(item.call_id);
+      // An item id is optional on input; only the ids present can repeat.
+      if (key === 'id' && !Object.hasOwn(item, 'id')) continue;
+      if (seen.has(item[key])) throw PrismError.duplicateToolCallId();
+      seen.add(item[key]);
     }
   }
+}
+
+/** A function_call the request carries: the call it is (null for a stored item that holds no call) and its call_id. */
+interface Emitted { callId: string | null; wire: JsonValue }
+
+/**
+ * The call_id a tool result is sent with. A result id, when the result has
+ * one, is used as given. Otherwise the result is resolved THROUGH ITS CALL:
+ * the one function_call in this request that is the call whose id the result
+ * names, and the result takes that function_call's call_id, however the call
+ * was sent (appended, or held by a stored item with its own call_id). The
+ * result's id is never sent as a call_id on its own, so it cannot land on a
+ * different call's call_id (G-432).
+ *
+ * @throws PrismError code `unresolved_tool_result` when no call or more than
+ *   one call in the request has that id, or when that id is the call_id of a
+ *   different function_call in the request
+ */
+function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]): JsonValue {
+  if (toolResult.toolCallResultId !== null) return toolResult.toolCallResultId;
+  const calls = emitted.filter((entry) => entry.callId === toolResult.toolCallId);
+  const call = calls[0];
+  if (calls.length !== 1 || call === undefined) throw PrismError.unresolvedToolResult();
+  if (emitted.some((entry) => entry !== call && entry.wire === toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
+  return call.wire;
 }
 
 /**
@@ -102,7 +132,7 @@ function isSameCall(item: JsonObject, toolCall: ToolCall): boolean {
   }
 }
 
-function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): void {
+function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[]): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
     // The same replay every other path sends for unusable arguments.
@@ -128,25 +158,21 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
     // that call holds nothing: the call is appended, and the duplicate check
     // below then decides whether the request can be sent.
     const unclaimed = replayed.filter((item) => item.type === 'function_call');
-    const held = new Set<number>();
+    const held = new Map<number, JsonObject>();
     const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
       const found = unclaimed.findIndex((item) => matches(item) && isSameCall(item, toolCall));
       if (found === -1) return;
-      unclaimed.splice(found, 1);
-      held.add(at);
+      held.set(at, unclaimed.splice(found, 1)[0]!);
     };
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, toolCall, (item) => item.call_id === toolCall.resultId); });
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, toolCall, (item) => item.call_id === toolCall.id); });
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, toolCall, (item) => item.id === toolCall.id); });
+    for (const item of unclaimed) emitted.push({ callId: null, wire: item.call_id ?? null });
+    for (const [at, item] of held) emitted.push({ callId: message.toolCalls[at]!.id, wire: item.call_id ?? null });
     for (const [at, toolCall] of message.toolCalls.entries()) {
       if (held.has(at)) continue;
-      items.push({
-        id: toolCall.id,
-        call_id: callIdOf(toolCall),
-        type: 'function_call',
-        name: toolCall.name,
-        arguments: canonicalJson(toolCall.parsedArguments()),
-      });
+      items.push(functionCallItem(toolCall));
+      emitted.push({ callId: toolCall.id, wire: callIdOf(toolCall) });
     }
     return;
   }
@@ -163,13 +189,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
       }
 
       for (const toolCall of toolCalls) {
-        items.push({
-          id: toolCall.id,
-          call_id: callIdOf(toolCall),
-          type: 'function_call',
-          name: toolCall.name,
-          arguments: canonicalJson(toolCall.parsedArguments()),
-        });
+        items.push(functionCallItem(toolCall));
+        emitted.push({ callId: toolCall.id, wire: callIdOf(toolCall) });
       }
     }
   }
@@ -184,29 +205,44 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
   }
 }
 
-function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[]): void {
+/**
+ * A function_call for a call this package sends itself. A call with no result
+ * id (OpenAI stream and Chat Completions calls) carries no item id: its id is
+ * a call_id, not a Responses item id, so it goes out as `call_id` only, and
+ * `id` is left out, as an input item allows.
+ */
+function functionCallItem(toolCall: ToolCall): JsonObject {
+  return {
+    ...(toolCall.resultId !== null ? { id: toolCall.id } : {}),
+    call_id: callIdOf(toolCall),
+    type: 'function_call',
+    name: toolCall.name,
+    arguments: canonicalJson(toolCall.parsedArguments()),
+  };
+}
+
+/** Results are placed now; each one's call_id is resolved once every call of the request is known. */
+function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[], outputs: { item: JsonObject; toolResult: ToolResult }[]): void {
   for (const toolResult of message.toolResults) {
-    items.push({
+    const item: JsonObject = {
       type: 'function_call_output',
-      call_id: resultCallIdOf(toolResult),
+      call_id: null,
       output: stringifyToolOutput(toolResult.result),
-    });
+    };
+    items.push(item);
+    outputs.push({ item, toolResult });
   }
 }
 
 /**
  * The call_id a function_call is sent with: the call's result id, or, when it
- * has none (OpenAI stream and Chat Completions calls), its own id (G-432).
- * resultCallIdOf() falls back the same way, so a call and its result pair
- * whether or not a result id exists. The PHP reference sends null here.
+ * has none (OpenAI stream and Chat Completions calls), its own id (G-432). A
+ * result with no result id is resolved through its call (see
+ * resolveResultCallId()), so a call and its result pair whether or not a
+ * result id exists. The PHP reference sends null here.
  */
 function callIdOf(toolCall: ToolCall): string {
   return toolCall.resultId ?? toolCall.id;
-}
-
-/** The call_id a function_call_output is sent with; see callIdOf(). */
-function resultCallIdOf(toolResult: ToolResult): string {
-  return toolResult.toolCallResultId ?? toolResult.toolCallId;
 }
 
 /** Calls that share a reasoning id travel together, behind one reasoning item. */
