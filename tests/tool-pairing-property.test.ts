@@ -140,6 +140,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   const expected: Expected[] = [];
   const emitted: Emitted[] = [];
   const answers: Answer[] = [];
+  // A replayed stored tool_use without a non-empty id is refused outright.
+  let anthropicInvalid = false;
   // Most conversations draw ids distinct across the whole conversation;
   // the others draw from the pool as is, so ids repeat and collide.
   const distinct = rng.chance(0.6);
@@ -200,6 +202,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       const fallback = shuffled.map((block) => block.type).lastIndexOf('fallback');
       shuffled.forEach((block, index) => {
         if (block.type !== 'tool_use' || index < fallback) return;
+        if (block.id === '') anthropicInvalid = true;
         const call = own.get(block);
         if (call !== undefined) anthropicHeld.add(call);
         turn.anthropic.push({ key: String(block.id), name: String(block.name), args: canonical(block.input as JsonValue) });
@@ -314,7 +317,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   // Anthropic: a result goes out under the id of the call it names.
   const anthropicResults = answers.map((answer) => ({ key: answer.toolCallId, content: answer.content }));
   shape.anthropicCollides = repeats(expected.flatMap((turn) => turn.anthropic.map((sent) => sent.key))) || repeats(anthropicResults.map((r) => r.key));
-  const anthropicWant = shape.anthropicCollides ? 'duplicate_tool_call_id' : null;
+  const anthropicWant = anthropicInvalid ? 'invalid_tool_call_id' : shape.anthropicCollides ? 'duplicate_tool_call_id' : null;
 
   // OpenAI: each result's candidate pairings, on the wire.
   const openaiResults: Delivered[] = [];
@@ -386,7 +389,7 @@ async function attempt(provider: string, messages: Message[]): Promise<{ body: J
   try {
     await Prism.text().using(provider, MODELS[provider]!, { apiKey: 'sk-test', transport }).withMessages(messages).asText();
   } catch (error) {
-    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
+    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result', 'invalid_tool_call_id'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
     throw error;
   }
   return { body: JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject, refused: null, requests: calls.length };

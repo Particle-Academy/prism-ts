@@ -10,25 +10,38 @@ import {
 } from '../src/index.js';
 import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
 
-// G-416 wire property: a second, independent check of tool-call pairing.
+// G-416 wire property: a second, independent check of tool-call pairing, on
+// OpenAI Responses and Anthropic.
 //
 // The oracle here never re-derives the mapper's pairing rule. It knows only
-// what the conversation means (which result answers which call: the call's
-// name and arguments) and reads the request that was SENT:
+// what the conversation means (which call each result answers: the call whose
+// id it names, by name and arguments) and reads the request that was SENT.
 //
-//   - no two function_calls, and no two outputs, share a call_id on the wire;
+// OpenAI Responses:
+//   - no two function_calls, and no two outputs, share a call_id;
 //   - each output is sent under a function_call with the same name and
-//     arguments as the call its result answers;
-//   - no call and no result is dropped;
-//   - a well-formed conversation (fresh, distinct ids; result ids that agree
-//     with their calls) is never refused.
+//     arguments as the call its result answers, and a result answering no
+//     call of the request is never sent under a function_call;
+//   - no call (by name and arguments) and no result is dropped.
+// Anthropic, judging a result by the id it names:
+//   - no two tool_use blocks, and no two tool_results, share an id;
+//   - each tool_result goes out under the id its result names, and when a
+//     call of the request has that id, the tool_use sent under it has the
+//     name and input of such a call (never a stored decoy's);
+//   - no call (by id, name and input) and no result is dropped.
+// Both: a well-formed conversation (fresh, distinct ids; result ids that
+// agree with their calls; no decoys or stray results) is never refused, and
+// nothing is sent before a refusal.
 //
-// A refusal of an ill-formed conversation is always acceptable; what is
-// sent must be right. Conversations are drawn from one seeded generator
-// (mulberry32), in the shapes OpenAI Responses and the stream store calls in,
-// with ids from a small colliding pool, decoy stored items and stray result
-// ids. Adopted from the 0111cb5 audit's fuzz, which found two calls sharing an
-// id swapping their outputs (seed 99, conversation 3365).
+// A refusal of an ill-formed conversation is always acceptable; what is sent
+// must be right. Conversations are drawn from one seeded generator
+// (mulberry32): calls in the shapes OpenAI Responses and the stream store them
+// in, with ids from a small colliding pool; stored OpenAI output_items and
+// Anthropic content_blocks (thinking, text, a subset of the turn's calls, a
+// fallback block) holding some of the calls, plus decoys sharing a call's id
+// or its name and arguments; stray result ids; and stray results naming no
+// call or another call. Adopted from the 0111cb5 audit's fuzz, which found two
+// calls sharing an id swapping their outputs.
 //
 // CI runs a fixed range. PRISM_WIRE_PROPERTY_SEED sets the seed and
 // PRISM_WIRE_PROPERTY_EXAMPLES how many conversations, for fresh runs.
@@ -67,7 +80,8 @@ async function send(provider: 'openai' | 'anthropic', messages: Message[]): Prom
 const POOL = ['a', 'b', 'c', '', 'call_a', 'call_b', 'fc_a', 'fc_b'];
 
 interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; stored: boolean; storedCallId: string | null }
-interface Truth { content: string; name: string; args: string }
+/** A result as the conversation means it: its content, the id it names, and the call it answers (null for none). */
+interface Truth { content: string; toolCallId: string; call: Drawn | null }
 
 describe('G-416 wire property: what is sent pairs every result with its own call', () => {
   const seed = setting('PRISM_WIRE_PROPERTY_SEED', DEFAULT_SEED);
@@ -122,10 +136,34 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           }
           if (rnd() < 0.5) items.sort(() => rnd() - 0.5);
         }
-        messages.push(new AssistantMessage('t', calls.map((drawn) => drawn.call), items.length > 0 ? { output_items: items } : {}));
+        const additional: JsonObject = items.length > 0 ? { output_items: items } : {};
+        if (rnd() < 0.6) {
+          // Anthropic content_blocks: thinking, text, some of the turn's own
+          // tool_use blocks, decoys, and perhaps a fallback block (only the
+          // blocks from the last fallback block on are replayed).
+          const blocks: JsonObject[] = [];
+          if (rnd() < 0.4) blocks.push({ type: 'thinking', thinking: 'Thinking.', signature: 'sig' });
+          blocks.push({ type: 'text', text: 't' });
+          for (const drawn of calls) if (rnd() < 0.5) blocks.push({ type: 'tool_use', id: drawn.call.id, name: drawn.name, input: drawn.args });
+          if (!clean && rnd() < 0.5) {
+            // A decoy: a call's id with other input or another name, or a
+            // call's name and input under another id.
+            const target = pick(calls);
+            const kind = pick(['input', 'name', 'id'] as const);
+            blocks.push(kind === 'input'
+              ? { type: 'tool_use', id: target.call.id, name: target.name, input: { d: 1 } }
+              : kind === 'name'
+                ? { type: 'tool_use', id: target.call.id, name: 'other', input: target.args }
+                : { type: 'tool_use', id: pick([...POOL, fresh('toolu_')]), name: target.name, input: target.args });
+          }
+          if (rnd() < 0.25) blocks.splice(Math.floor(rnd() * (blocks.length + 1)), 0, { type: 'fallback' });
+          if (rnd() < 0.5) blocks.sort(() => rnd() - 0.5);
+          additional.content_blocks = blocks;
+        }
+        messages.push(new AssistantMessage('t', calls.map((drawn) => drawn.call), additional));
         const results = calls.map((drawn, k) => {
           const content = `res ${i}.${step}.${k}`;
-          truth.push({ content, name: drawn.name, args: JSON.stringify(drawn.args) });
+          truth.push({ content, toolCallId: drawn.call.id, call: drawn });
           let rid: string | null;
           if (drawn.shape === 'resp') rid = rnd() < 0.7 ? drawn.call.resultId : null;
           else if (drawn.shape === 'itemid' && drawn.stored && items.length > 0) rid = rnd() < 0.5 ? drawn.storedCallId : null;
@@ -133,13 +171,23 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (!clean && rnd() < 0.15) rid = pick([...POOL, null]);
           return new ToolResult(drawn.call.id, drawn.name, drawn.args, content, rid);
         });
+        if (!clean && rnd() < 0.25) {
+          // A stray result: naming no call, or naming another call (which it
+          // then answers, beside that call's own result).
+          const content = `stray ${i}.${step}`;
+          const target = rnd() < 0.5 ? pick(calls) : null;
+          const toolCallId = target === null ? fresh('ghost_') : target.call.id;
+          truth.push({ content, toolCallId, call: target });
+          results.push(new ToolResult(toolCallId, target?.name ?? 'f', target?.args ?? {}, content, pick([...POOL, null, fresh('gr_')])));
+        }
         messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
         allCalls.push(...calls);
       }
       messages.push(new UserMessage('end'));
 
       const at = `conversation ${i} (replay: PRISM_WIRE_PROPERTY_SEED=${seed} PRISM_WIRE_PROPERTY_EXAMPLES=${i + 1})`;
-      const sameCall = (name: unknown, args: string, truthOf: { name: string; args: string }): boolean => name === truthOf.name && args === truthOf.args;
+      const text = (value: unknown): string => JSON.stringify(value);
+      const isCall = (name: unknown, args: string, drawn: Drawn): boolean => name === drawn.name && args === text(drawn.args);
       for (const provider of ['openai', 'anthropic'] as const) {
         const out = await send(provider, messages);
         if ('refused' in out) {
@@ -154,6 +202,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           const input = out.body.input as JsonObject[];
           const calls = input.filter((item) => item.type === 'function_call');
           const outputs = input.filter((item) => item.type === 'function_call_output');
+          const argsOf = (item: JsonObject): string => text(JSON.parse(String(item.arguments)));
           const callIds = calls.map((item) => item.call_id);
           if (new Set(callIds).size !== callIds.length) fails.push(`${at} openai: two function_calls sent under one call_id`);
           const outputIds = outputs.map((item) => item.call_id);
@@ -162,12 +211,14 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             const answers = truth.find((t) => t.content === output.output);
             const call = calls.find((item) => item.call_id === output.call_id);
             if (answers === undefined) { fails.push(`${at} openai: an output no result produced`); continue; }
+            if (answers.call === null) {
+              if (call !== undefined) fails.push(`${at} openai: ${String(output.output)}, answering no call, sent under ${text(call)}`);
+              continue;
+            }
             if (call === undefined) { fails.push(`${at} openai: ${String(output.output)} sent under no function_call`); continue; }
-            if (!sameCall(call.name, JSON.stringify(JSON.parse(String(call.arguments))), answers)) fails.push(`${at} openai: ${String(output.output)} paired with a DIFFERENT call ${JSON.stringify(call)}`);
+            if (!isCall(call.name, argsOf(call), answers.call)) fails.push(`${at} openai: ${String(output.output)} paired with a DIFFERENT call ${text(call)}`);
           }
-          for (const drawn of allCalls) {
-            if (!calls.some((item) => sameCall(item.name, JSON.stringify(JSON.parse(String(item.arguments))), { name: drawn.name, args: JSON.stringify(drawn.args) }))) fails.push(`${at} openai: a call was dropped`);
-          }
+          for (const drawn of allCalls) if (!calls.some((item) => isCall(item.name, argsOf(item), drawn))) fails.push(`${at} openai: a call was dropped`);
           for (const t of truth) if (!outputs.some((output) => output.output === t.content)) fails.push(`${at} openai: a result was dropped`);
         } else {
           const blocks = (out.body.messages as JsonObject[]).flatMap((message) => (Array.isArray(message.content) ? message.content as JsonObject[] : []));
@@ -179,11 +230,15 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (new Set(resultIds).size !== resultIds.length) fails.push(`${at} anthropic: two tool_results sent under one id`);
           for (const result of results) {
             const answers = truth.find((t) => t.content === result.content);
+            if (answers === undefined) { fails.push(`${at} anthropic: a tool_result no result produced`); continue; }
+            if (result.tool_use_id !== answers.toolCallId) { fails.push(`${at} anthropic: ${String(result.content)} sent under another id than it names`); continue; }
+            const named = allCalls.filter((drawn) => drawn.call.id === answers.toolCallId);
+            if (named.length === 0) continue;
             const use = uses.find((block) => block.id === result.tool_use_id);
-            if (answers === undefined || use === undefined || !sameCall(use.name, JSON.stringify(use.input), answers)) fails.push(`${at} anthropic: ${String(result.content)} paired with the wrong call`);
+            if (use === undefined || !named.some((drawn) => isCall(use.name, text(use.input), drawn))) fails.push(`${at} anthropic: ${String(result.content)} paired with ${text(use ?? null)}, not a call with the id it names`);
           }
           for (const drawn of allCalls) {
-            if (!uses.some((block) => sameCall(block.name, JSON.stringify(block.input), { name: drawn.name, args: JSON.stringify(drawn.args) }))) fails.push(`${at} anthropic: a call was dropped`);
+            if (!uses.some((block) => block.id === drawn.call.id && isCall(block.name, text(block.input), drawn))) fails.push(`${at} anthropic: a call was dropped`);
           }
           for (const t of truth) if (!results.some((result) => result.content === t.content)) fails.push(`${at} anthropic: a result was dropped`);
         }

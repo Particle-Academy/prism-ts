@@ -88,6 +88,9 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
 
 function replayableToolUse(block: JsonObject): JsonObject {
   if (block.type !== 'tool_use') return block;
+  // A replayed tool_use is answered under its id, so one whose id is not a
+  // non-empty string could be neither sent nor paired as stored.
+  if (typeof block.id !== 'string' || block.id === '') throw PrismError.invalidToolCallId();
   const stored = new ToolCall('', '', ToolCall.storableArguments(block.input));
   return stored.hasMalformedArguments() ? { ...block, input: {} } : block;
 }
