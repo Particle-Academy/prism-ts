@@ -136,3 +136,20 @@ describe.each(providers)('%s native failure channel', provider => {
     expect(state.closed).toBe(true);
   });
 });
+
+describe('G-391.2 cache writes in a failed chat-shaped stream', () => {
+  it('reads prompt_tokens_details.cache_write_tokens on a chat-shaped usage, as the reference does', async () => {
+    const usage = { prompt_tokens: 11, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 2, cache_write_tokens: 5 } };
+    const streamTransport: HttpStreamTransport = () => Promise.resolve({ status: 200, headers: {}, chunks: (async function* () {
+      yield `data: ${JSON.stringify({ id: 'owned', model: 'owned', usage, choices: [{ delta: { content: 'owned' } }] })}\n\n`;
+      throw new Error('owned-foreign');
+    })() });
+    const events: StreamEvent[] = [];
+    try {
+      for await (const event of Prism.text().using('mistral', 'owned', { apiKey: '', streamTransport }).withPrompt('owned').asStream()) events.push(event);
+    } catch { /* the foreign failure */ }
+    const report = events.find((event): event is ErrorEvent => event instanceof ErrorEvent)!.failureUsage!;
+    expect(report.usage.cacheWriteInputTokens).toBe(5);
+    expect(report.usage.cacheReadInputTokens).toBe(2);
+  });
+});
