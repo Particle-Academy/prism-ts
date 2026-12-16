@@ -128,6 +128,10 @@ interface Mark {
  *
  * Derived and automatic marks may be dropped; explicit ones never are.
  *
+ * Before any rule, a mark at a breakpoint position (a tool, a system block, a
+ * message's top-level block) or the top-level one must have a shape Anthropic
+ * accepts (see checkShape()); a null mark is no mark.
+ *
  * Marks are found by walking the whole request, not by trusting how they were
  * placed, so a mark arriving in replayed stored content or in a user
  * message's attributes is counted like the rest. Only tool inputs and input
@@ -137,23 +141,32 @@ interface Mark {
  * `origins` names the derived marks; any other mark in the tools, system or
  * messages is explicit, and the top-level one is automatic.
  *
+ * @throws PrismError code `invalid_cache_control`
  * @throws PrismError code `cache_breakpoint_conflict`
  */
 export function enforceCacheBreakpoints(body: JsonObject, origins: ReadonlyMap<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
   const marks: Mark[] = [];
+  const positions = blockPositions(body);
   const collect = (value: JsonValue | undefined): void => {
     if (Array.isArray(value)) { value.forEach(collect); return; }
     if (!isJsonObject(value)) return;
     for (const [key, child] of Object.entries(value)) {
       if (key === 'input' || key === 'input_schema') continue;
-      if (key === 'cache_control') { marks.push({ holder: value, origin: origins.get(value) ?? 'explicit', rank: rankOf(child) }); continue; }
-      collect(child);
+      if (key !== 'cache_control') { collect(child); continue; }
+      // A null mark is no mark. At a block position it is removed so that it
+      // never reaches the wire as null; deeper, it is left as stored.
+      if (child === null) { if (positions.has(value)) positions.get(value)!(); continue; }
+      if (positions.has(value)) checkShape(child);
+      marks.push({ holder: value, origin: origins.get(value) ?? 'explicit', rank: rankOf(child) });
     }
   };
   collect(body.tools);
   collect(body.system);
   collect(body.messages);
-  if ('cache_control' in body) marks.push({ holder: body, origin: 'automatic', rank: rankOf(body.cache_control) });
+  if ('cache_control' in body) {
+    checkShape(body.cache_control);
+    marks.push({ holder: body, origin: 'automatic', rank: rankOf(body.cache_control) });
+  }
 
   const dropped: DroppedCacheMark[] = [];
   const drop = (mark: Mark, reason: DroppedCacheMark['reason']): void => {
@@ -166,7 +179,7 @@ export function enforceCacheBreakpoints(body: JsonObject, origins: ReadonlyMap<J
   for (;;) {
     const automatic = marks.find((mark) => mark.origin === 'automatic');
     const landing = automatic === undefined ? undefined : marks.find((mark) => mark.holder === lastCacheableBlock(body.messages));
-    if (automatic !== undefined && landing !== undefined && ttlOf(landing.holder.cache_control) !== ttlOf(automatic.holder.cache_control)) {
+    if (automatic !== undefined && landing !== undefined && landing.rank !== automatic.rank) {
       drop(automatic, 'ttl_order');
       continue;
     }
@@ -202,7 +215,7 @@ function ttlInversion(marks: readonly Mark[]): [Mark, Mark] | null {
 
 /** A mark's `ttl`, with none read as the 5m default. */
 function ttlOf(control: JsonValue | undefined): JsonValue {
-  return isJsonObject(control) && control.ttl !== undefined ? control.ttl : '5m';
+  return isJsonObject(control) && control.ttl !== undefined && control.ttl !== null ? control.ttl : '5m';
 }
 
 function rankOf(control: JsonValue | undefined): Rank {
@@ -211,15 +224,61 @@ function rankOf(control: JsonValue | undefined): Rank {
   return ttl === '5m' ? 'short' : ttl === '1h' ? 'long' : 'unknown';
 }
 
-/** The block the automatic mark lands on: the last block of the last message that can carry one. */
+/** The block the automatic mark lands on: the last block of the messages that can carry one. */
 function lastCacheableBlock(messages: JsonValue | undefined): JsonObject | undefined {
   if (!Array.isArray(messages)) return undefined;
-  const last = messages.at(-1);
-  if (!isJsonObject(last) || !Array.isArray(last.content)) return undefined;
-  for (let index = last.content.length - 1; index >= 0; index -= 1) {
-    const block = last.content[index];
-    if (isJsonObject(block) && !UNCACHEABLE_TYPES.includes(String(block.type))) return block;
+  for (let at = messages.length - 1; at >= 0; at -= 1) {
+    const item = messages[at];
+    if (!isJsonObject(item) || !Array.isArray(item.content)) continue;
+    for (let index = item.content.length - 1; index >= 0; index -= 1) {
+      const block = item.content[index];
+      if (isJsonObject(block) && !UNCACHEABLE_TYPES.includes(String(block.type))) return block;
+    }
   }
 
   return undefined;
+}
+
+/**
+ * The objects at a breakpoint position (each tool, each system block, each
+ * message's top-level content block), each with how to remove a null mark from
+ * it without writing to a caller's stored block: a message's block is
+ * replaced in its content by a copy without the key.
+ */
+function blockPositions(body: JsonObject): Map<JsonObject, () => void> {
+  const found = new Map<JsonObject, () => void>();
+  for (const section of [body.tools, body.system]) {
+    for (const holder of Array.isArray(section) ? section.filter(isJsonObject) : []) found.set(holder, () => { delete holder.cache_control; });
+  }
+  for (const item of Array.isArray(body.messages) ? body.messages.filter(isJsonObject) : []) {
+    const content = item.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content.filter(isJsonObject)) {
+      found.set(block, () => {
+        const { cache_control: _mark, ...rest } = block;
+        content[content.indexOf(block)] = rest;
+      });
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Refuses, before anything is sent, a mark at a breakpoint position (or the
+ * top-level one) that Anthropic would answer with a 400: anything but
+ * `{type: 'ephemeral'}` with an optional `ttl` of `5m` or `1h`. Stricter than
+ * the reference, which sends it; the same rule as the Python port.
+ *
+ * @throws PrismError code `invalid_cache_control`
+ */
+function checkShape(mark: JsonValue | undefined): void {
+  if (
+    !isJsonObject(mark)
+    || mark.type !== 'ephemeral'
+    || Object.keys(mark).some((key) => key !== 'type' && key !== 'ttl')
+    || ('ttl' in mark && mark.ttl !== '5m' && mark.ttl !== '1h')
+  ) {
+    throw PrismError.invalidCacheControl();
+  }
 }

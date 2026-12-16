@@ -301,12 +301,7 @@ describe('G-391.2 TTL ordering', () => {
   });
 });
 
-describe('G-391.2 marks are the caller\'s idiom, sent as given (as the reference does)', () => {
-  it('sends an unknown cacheTtl unjudged and unreordered', async () => {
-    const result = await send([marked('q', '2h')], { system: [new SystemMessage('s').withProviderOptions(ephemeral())] });
-    expect(result.code).toBeNull();
-    expect(((result.body.messages as JsonObject[])[0]!.content as JsonObject[])[0]).toHaveProperty('cache_control', { type: 'ephemeral', ttl: '2h' });
-  });
+describe('G-391.2 hint TTLs and derived system marks', () => {
 
   it.each([
     ['3600', { type: 'ephemeral', ttl: '1h' }],
@@ -353,6 +348,43 @@ describe('G-391.2 marks are the caller\'s idiom, sent as given (as the reference
   it('does not read a cache_control field inside a tool\'s input or schema as a mark', async () => {
     const result = await send([new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', { cache_control: 'x' })]), new ToolResultMessage([new ToolResult('a', 'f', {}, 'x')])]);
     expectSentClean(result);
+  });
+});
+
+describe('G-391.2 marks Anthropic would refuse are refused locally, sending nothing (as the Python port)', () => {
+  it.each([
+    ['a cacheType that is not ephemeral', [new UserMessage('q').withProviderOptions({ cacheType: 'persistent' })], {}],
+    ['a cacheTtl Anthropic does not know', [marked('q', '2h')], {}],
+    ['a cacheType that is an object', [new UserMessage('q').withProviderOptions({ cacheType: { type: 'ephemeral' } })], {}],
+    ['a top-level cache_control that is a string', [new UserMessage('q')], { cache_control: 'ephemeral' }],
+    ['a top-level cache_control with an extra key', [new UserMessage('q')], { cache_control: { type: 'ephemeral', scope: 'org' } }],
+    ['a top-level cache_control with an unknown ttl', [new UserMessage('q')], { cache_control: { type: 'ephemeral', ttl: '24h' } }],
+    ['a tool_result_cache_type that is not ephemeral', [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', {})]), new ToolResultMessage([new ToolResult('a', 'f', {}, 'x')])], { tool_result_cache_type: 'forever' }],
+    ['a stored block holding a mark with an unknown ttl', [new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'text', text: 'r', cache_control: { type: 'ephemeral', ttl: '24h' } }] }), new UserMessage('n')], {}],
+  ] as const)('%s', async (_label, messages, providerOptions) => {
+    expectRefused(await send([...messages], { providerOptions: providerOptions as JsonObject }), 'invalid_cache_control');
+  });
+
+  it('refuses a tool or system prompt mark Anthropic would refuse', async () => {
+    expectRefused(await send([new UserMessage('q')], { tools: [tool('a', ephemeral('1d'))] }), 'invalid_cache_control');
+    expectRefused(await send([new UserMessage('q')], { system: [new SystemMessage('s').withProviderOptions({ cacheType: 'ephemeral', cacheTtl: 3600 })] }), 'invalid_cache_control');
+  });
+
+  it('treats a null stored mark as no mark, removing it from the copy sent and never from the caller\'s block', async () => {
+    const stored: JsonObject[] = [{ type: 'text', text: 'r', cache_control: null }];
+    const result = await send([new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: stored }), new UserMessage('n')]);
+    expectSentClean(result);
+    expect(((result.body.messages as JsonObject[])[1]!.content as JsonObject[])[0]).toEqual({ type: 'text', text: 'r' });
+    expect(stored[0]).toEqual({ type: 'text', text: 'r', cache_control: null });
+  });
+
+  it('lands the automatic mark on the last cacheable block across messages, past a message with none', async () => {
+    const result = await send([
+      marked('q', '1h'),
+      new AssistantMessage('', [], { thinking_blocks: [{ type: 'thinking', thinking: 't', signature: 's' }] }),
+    ], { providerOptions: { cache_control: { type: 'ephemeral' } } });
+    expectSentClean(result);
+    expect(result.body).not.toHaveProperty('cache_control');
   });
 });
 

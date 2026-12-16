@@ -274,6 +274,8 @@ On Anthropic:
   are dropped to fit; the caller's own marks never are. A request whose own
   marks cannot all be sent is refused with `cache_breakpoint_conflict` before
   anything is sent.
+- A mark Anthropic would refuse (anything but `{type: 'ephemeral'}` with an
+  optional `ttl` of `5m` or `1h`) is refused with `invalid_cache_control`.
 
 A system message may also go in the message list, where the provider takes
 one. Ask first: `provider.acceptsSystemMessagesInConversation(model)` (true on

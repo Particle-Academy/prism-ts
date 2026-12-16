@@ -51,6 +51,8 @@ export type PrismErrorCode =
   | 'misplaced_system_message'
   /** A system message in the message list cannot be sent as given (Anthropic: empty, carrying a cache mark, or an unknown `clearAt`). */
   | 'invalid_system_message'
+  /** A `cache_control` mark is not one the provider accepts (Anthropic: `{type: 'ephemeral'}`, with an optional `ttl` of `5m` or `1h`, nothing else). */
+  | 'invalid_cache_control'
   /** A provider option holds a value the provider refuses (`prompt_cache_key`, `prompt_cache_retention`). */
   | 'invalid_provider_option'
   /** The request's own cache marks cannot all be sent: more than the provider's limit, or a longer TTL after a shorter one. */
@@ -301,6 +303,10 @@ export class PrismError extends Error {
 
   static invalidSystemMessage(reason: string): PrismError {
     return new PrismError('invalid_system_message', `A system message in the message list cannot be sent: ${reason}.`);
+  }
+
+  static invalidCacheControl(): PrismError {
+    return new PrismError('invalid_cache_control', "A cache mark must be {type: 'ephemeral'} with an optional ttl of '5m' or '1h', and nothing else.");
   }
 
   static invalidProviderOption(option: string, accepts: string): PrismError {
