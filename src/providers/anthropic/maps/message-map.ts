@@ -6,7 +6,7 @@ import type { ToolResultValue } from '../../../value-objects/tool-result.js';
 import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
-import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
+import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
 
@@ -36,17 +36,6 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
   refuseInvalidToolCallIds(messages);
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
-  // The ids the tool results after each message name: what a stored tool_use
-  // there is answered by on the wire, where a tool_result carries only its
-  // tool_use_id. (Two tool_use blocks with one id are refused below, so the
-  // nearest such block is the only one.)
-  const answeredAfter: Set<string>[] = [];
-  const named = new Set<string>();
-  for (let index = replayable.length - 1; index >= 0; index -= 1) {
-    answeredAfter[index] = new Set(named);
-    const message = replayable[index];
-    if (message?.type === 'tool_result') for (const result of message.toolResults) named.add(result.toolCallId);
-  }
 
   // Every tool_use sent with input {} in place of input that could not be
   // sent, with the call (or stored input) it stands in for.
@@ -71,7 +60,7 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items, answeredAfter[index] ?? new Set(), messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns);
+        mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns);
         break;
       case 'tool_result':
         mapToolResultMessage(message, items);
@@ -96,7 +85,7 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
  *
  * @throws PrismError code `malformed_tool_call_arguments`
  */
-function refuseUnansweredStandIns(items: readonly JsonObject[], standIns: ReadonlyMap<JsonObject, ToolCall>): void {
+export function refuseUnansweredStandIns(items: readonly JsonObject[], standIns: ReadonlyMap<JsonObject, ToolCall>): void {
   const blocksOf = (item: JsonObject | undefined): JsonObject[] => (item !== undefined && Array.isArray(item.content) ? item.content.filter(isJsonObject) : []);
   for (const [block, source] of standIns) {
     const at = items.findIndex((item) => blocksOf(item).includes(block));
@@ -136,22 +125,19 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
 
 /**
  * A replayed stored tool_use as it can be sent. Its input, when it could not be
- * sent back as written, is replayed as {} only once a tool result answers it
- * on the wire (a later tool_result naming its id), as an answered call with
- * unusable arguments is; unanswered, it is refused, as such a call is.
+ * sent back as written, is replayed as {}, and the block is then a stand-in:
+ * sent only if the request built answers it (refuseUnansweredStandIns()), as
+ * an answered call with unusable arguments is.
  *
  * @throws PrismError code `invalid_tool_call_id`
- * @throws PrismError code `malformed_tool_call_arguments`
  */
-function replayableToolUse(block: JsonObject, answered: ReadonlySet<string>): JsonObject {
+function replayableToolUse(block: JsonObject): JsonObject {
   if (block.type !== 'tool_use') return block;
   // A replayed tool_use is answered under its id, so one whose id is not a
-  // non-empty string could be neither sent nor paired as stored.
-  if (typeof block.id !== 'string' || block.id === '') throw PrismError.invalidToolCallId();
+  // non-empty, well-formed string could be neither sent nor paired as stored.
+  if (!isWellFormedId(block.id) || block.id === '') throw PrismError.invalidToolCallId();
   const stored = new ToolCall('', '', ToolCall.storableArguments(block.input));
-  if (!stored.hasMalformedArguments()) return block;
-  if (!answered.has(block.id)) throw PrismError.malformedToolCallArguments(typeof block.name === 'string' ? block.name : '');
-  return { ...block, input: {} };
+  return stored.hasMalformedArguments() ? { ...block, input: {} } : block;
 }
 
 /** Whether a stored tool_use input is this call's input, canonically. Input that cannot be encoded never matches. */
@@ -180,7 +166,6 @@ export function mapSystem(systemPrompts: readonly SystemMessage[]): string | nul
 function mapAssistantMessage(
   message: AssistantMessage,
   items: JsonObject[],
-  answered: ReadonlySet<string>,
   sources: readonly ToolCall[],
   standIns: Map<JsonObject, ToolCall>,
 ): void {
@@ -193,11 +178,11 @@ function mapAssistantMessage(
   const replay = message.additionalContent.content_blocks;
   if (Array.isArray(replay)) {
     // A stored tool_use input that could not be sent as written (one a call's
-    // arguments would refuse) is replayed as {} once answered on the wire, the
-    // same replay every other path sends for an answered call with unusable
-    // arguments; unanswered, it is refused.
+    // arguments would refuse) is replayed as {}, the same replay every other
+    // path sends for an answered call with unusable arguments, and is sent
+    // only if the request built answers it.
     const content: JsonValue[] = replayContentBlocks(replay).map((block) => {
-      const sent = replayableToolUse(block, answered);
+      const sent = replayableToolUse(block);
       if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
       return sent;
     });

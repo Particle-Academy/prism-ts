@@ -9,6 +9,7 @@ import {
   UserMessage,
 } from '../src/index.js';
 import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
+import { refuseUnansweredStandIns } from '../src/providers/anthropic/maps/message-map.js';
 
 // The checks on the BUILT request are a second line: they must refuse a
 // request whose pairing is wrong on the wire even when the conversation-level
@@ -88,5 +89,72 @@ describe('the pairing is checked on the request built, whatever the conversation
       new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
       new UserMessage('end'),
     ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+  });
+});
+
+describe('anthropic: the built-request check itself (refuseUnansweredStandIns)', () => {
+  const use = (id: string): JsonObject => ({ type: 'tool_use', id, name: 'f', input: {} });
+  const answer = (id: string): JsonObject => ({ type: 'tool_result', tool_use_id: id, content: 'x' });
+  const code = (items: JsonObject[], block: JsonObject): string | null => {
+    try {
+      refuseUnansweredStandIns(items, new Map([[block, new ToolCall('a', 'f', BAD)]]));
+    } catch (error) {
+      return error instanceof PrismError ? error.code : String(error);
+    }
+    return null;
+  };
+
+  it('passes a stand-in answered by a tool_result naming its id in a later user message', () => {
+    const block = use('a');
+    expect(code([{ role: 'assistant', content: [block] }, { role: 'user', content: [answer('a')] }], block)).toBeNull();
+  });
+
+  it('A02: refuses a stand-in when the only later tool_result names another id', () => {
+    const block = use('a');
+    expect(code([{ role: 'assistant', content: [block, use('b')] }, { role: 'user', content: [answer('b')] }], block)).toBe('malformed_tool_call_arguments');
+  });
+
+  it('A04: refuses a stand-in whose id a later tool_use takes before the tool_result naming it', () => {
+    const block = use('a');
+    expect(code([
+      { role: 'assistant', content: [block] },
+      { role: 'assistant', content: [use('a')] },
+      { role: 'user', content: [answer('a')] },
+    ], block)).toBe('malformed_tool_call_arguments');
+  });
+
+  it('A08: refuses a stand-in that is not in the request built', () => {
+    expect(code([{ role: 'assistant', content: [use('a')] }, { role: 'user', content: [answer('a')] }], use('a'))).toBe('malformed_tool_call_arguments');
+  });
+
+  it('refuses a stand-in answered only in an earlier message', () => {
+    const block = use('a');
+    expect(code([{ role: 'user', content: [answer('a')] }, { role: 'assistant', content: [block] }], block)).toBe('malformed_tool_call_arguments');
+  });
+});
+
+describe('anthropic: stored blocks are stand-ins, whatever the conversation-level rule decided', () => {
+  it('A07: a stored tool_use with malformed input and no tool_result is refused', async () => {
+    expect(await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
+      new UserMessage('end'),
+    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+  });
+
+  it('A09: a stored tool_use with input {} holding a malformed call nothing answers is refused', async () => {
+    expect(await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('toolu_x', 'f', BAD)], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: {} }] }),
+      new UserMessage('end'),
+    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+  });
+
+  it('a stored tool_use with input {} holding a malformed call that a later tool_result answers is sent', async () => {
+    expect(await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('toolu_x', 'f', BAD)], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: {} }] }),
+      new ToolResultMessage([new ToolResult('toolu_x', 'f', {}, 'answer')]), new UserMessage('end'),
+    ])).toEqual({ code: null, requests: 1 });
   });
 });

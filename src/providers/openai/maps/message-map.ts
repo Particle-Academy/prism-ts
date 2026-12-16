@@ -6,7 +6,7 @@ import type { ToolCall } from '../../../value-objects/tool-call.js';
 import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-result.js';
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
-import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
+import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
@@ -227,9 +227,11 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     const replayed = replayableItems(replay).map((item) => {
       if (item.type !== 'function_call') return item;
       // A function_call is sent and answered under its call_id, so a stored
-      // one without a string call_id (absent, null, a number) cannot be sent
-      // or paired as stored: refused rather than guessed at.
-      if (typeof item.call_id !== 'string') throw PrismError.invalidToolCallId();
+      // one without a well-formed string call_id (absent, null, a number, a
+      // lone surrogate) cannot be sent or paired as stored: refused rather than
+      // guessed at. So is a string item id holding a lone surrogate.
+      if (!isWellFormedId(item.call_id)) throw PrismError.invalidToolCallId();
+      if (typeof item.id === 'string' && !isWellFormedId(item.id)) throw PrismError.invalidToolCallId();
       const { id, ...rest } = item;
       const malformed = malformedCall(item.name, item.arguments);
       const out: JsonObject = {

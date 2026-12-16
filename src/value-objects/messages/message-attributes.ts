@@ -38,14 +38,24 @@ export function refuseNonSystemPrompts(systemPrompts: readonly SystemMessage[]):
 }
 
 /**
+ * A key as a lenient decoder may read it: compatibility-normalised (NFKC maps
+ * the long s to s and the Kelvin sign to K, as Go's case-insensitive field
+ * matching folds them) and lower-cased.
+ */
+const folded = (key: string): string => key.normalize('NFKC').toLowerCase();
+
+/**
  * Refuses a message whose additional attributes set a reserved field, before
- * anything is mapped or sent. The error names no field or value.
+ * anything is mapped or sent, matching keys after case folding (`Role`,
+ * `ROLE` and `TOOL_CALLſ` are reserved too: a decoder matching keys without
+ * regard to case would read them as the field). The error names no field or
+ * value.
  *
  * @throws PrismError code `reserved_message_attribute`
  */
 export function refuseReservedAttributes(messages: readonly Message[]): void {
   for (const message of messages) {
     if (message.type !== 'user') continue;
-    if (Object.keys(message.additionalAttributes).some((key) => RESERVED.has(key))) throw PrismError.reservedMessageAttribute();
+    if (Object.keys(message.additionalAttributes).some((key) => RESERVED.has(folded(key)))) throw PrismError.reservedMessageAttribute();
   }
 }

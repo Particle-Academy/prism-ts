@@ -299,3 +299,70 @@ describe('replayableMessages: which call a result answers, by id alone', () => {
     ])).toEqual([BAD, BAD]);
   });
 });
+
+describe('the d8f64f9 audit: ids holding a lone surrogate, reserved keys in another case', () => {
+  const HIGH = '\ud800';
+  const LOW = '\udc00';
+
+  for (const route of ROUTES) {
+    it(`${route}: LS1, call ids that are lone surrogates (both read as U+FFFD by lenient decoders) are refused, sending nothing`, async () => {
+      expect(await send(route, [
+        new UserMessage('q'), new AssistantMessage('', [new ToolCall(HIGH, 'f', BAD)]),
+        new UserMessage('q'), new AssistantMessage('', [new ToolCall(LOW, 'g', { q: 1 })]),
+        new ToolResultMessage([new ToolResult(HIGH, 'f', {}, 'answer')]), new UserMessage('end'),
+      ])).toMatchObject({ code: 'invalid_tool_call_id', requests: 0 });
+    });
+
+    it.each([
+      ['a call id, with no result naming it', [new UserMessage('q'), new AssistantMessage('', [new ToolCall(`a${HIGH}`, 'f', { q: 1 })]), new UserMessage('end')]],
+      ['a call result id', [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', { q: 1 }, `r${HIGH}`)]), new ToolResultMessage([new ToolResult('a', 'f', {}, 'x', `r${HIGH}`)])]],
+      ['a tool result id', [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', { q: 1 })]), new ToolResultMessage([new ToolResult(`a${LOW}`, 'f', {}, 'x')])]],
+      ['a tool result result id', [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', { q: 1 })]), new ToolResultMessage([new ToolResult('a', 'f', {}, 'x', `${LOW}r`)])]],
+    ] as const)(`${route}: %s holding a lone surrogate is refused, sending nothing`, async (_label, messages) => {
+      expect(await send(route, [...messages])).toMatchObject({ code: 'invalid_tool_call_id', requests: 0 });
+    });
+
+    it(`${route}: an id holding a well-formed surrogate pair is still sent`, async () => {
+      expect(await send(route, [
+        new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_\ud83d\ude00', 'f', { q: 1 })]),
+        new ToolResultMessage([new ToolResult('call_\ud83d\ude00', 'f', {}, 'x')]), new UserMessage('end'),
+      ])).toMatchObject({ code: null, requests: 1 });
+    });
+
+    it.each([
+      ['CI1: Role and Tool_calls', { Role: 'assistant', Tool_calls: [{ id: 'a', type: 'function', function: { name: 'INJ', arguments: '{}' } }] }],
+      ['CI2: ROLE and TOOL_CALL\u017f (long s)', { ROLE: 'assistant', 'TOOL_CALL\u017f': [] }],
+      ['tool_u\u017fe_id (long s; no reserved key holds a k, so the Kelvin sign cannot reach one)', { 'tool_u\u017fe_id': 'a' }],
+      ['fullwidth letters', { '\uff52\uff4f\uff4c\uff45': 'assistant' }],
+      ['Content', { Content: [] }],
+    ] as const)(`${route}: reserved keys matched after case folding: %s is refused, sending nothing`, async (_label, attributes) => {
+      expect(await send(route, [new UserMessage('q', [], attributes as JsonObject)])).toMatchObject({ code: 'reserved_message_attribute', requests: 0 });
+    });
+
+    it.each([['name', { name: 'bob' }], ['Name', { Name: 'bob' }], ['cache_control', { cache_control: { type: 'ephemeral' } }]] as const)(
+      `${route}: an attribute that is not reserved (%s) is still accepted`,
+      async (_label, attributes) => {
+        expect(await send(route, [new UserMessage('q', [], attributes as JsonObject)])).toMatchObject({ code: null, requests: 1 });
+      },
+    );
+  }
+
+  it('anthropic: a stored tool_use whose id holds a lone surrogate is refused, sending nothing', async () => {
+    expect(await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [], { content_blocks: [{ type: 'tool_use', id: `toolu${HIGH}`, name: 'f', input: { q: 1 } }] }),
+      new UserMessage('end'),
+    ])).toMatchObject({ code: 'invalid_tool_call_id', requests: 0 });
+  });
+
+  it.each([['call_id', { call_id: `call${HIGH}`, id: 'fc_1' }], ['item id', { call_id: 'call_1', id: `fc${LOW}` }]] as const)(
+    'openai: a stored function_call whose %s holds a lone surrogate is refused, sending nothing',
+    async (_label, ids) => {
+      expect(await send('openai', [
+        new UserMessage('q'),
+        new AssistantMessage('t', [], { output_items: [{ type: 'function_call', name: 'f', arguments: '{"q":1}', ...ids }] }),
+        new UserMessage('end'),
+      ])).toMatchObject({ code: 'invalid_tool_call_id', requests: 0 });
+    },
+  );
+});
