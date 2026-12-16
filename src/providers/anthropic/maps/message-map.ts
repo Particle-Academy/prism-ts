@@ -7,7 +7,7 @@ import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseAmbiguousKeys, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
+import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
 
 /**
@@ -183,7 +183,7 @@ function mapAssistantMessage(
     // path sends for an answered call with unusable arguments, and is sent
     // only if the request built answers it.
     const stored = replayContentBlocks(replay);
-    refuseAmbiguousKeys(stored);
+    refuseAmbiguousStoredContent(stored);
     const content: JsonValue[] = stored.map((block) => {
       const sent = replayableToolUse(block);
       if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
@@ -224,7 +224,7 @@ function mapAssistantMessage(
     // would reach the provider without any check.
     const thinking = message.additionalContent.thinking_blocks;
     if (!thinking.every((block) => isJsonObject(block) && (block.type === 'thinking' || block.type === 'redacted_thinking'))) throw PrismError.unreplayableStoredContent();
-    refuseAmbiguousKeys(thinking.filter(isJsonObject));
+    refuseAmbiguousStoredContent(thinking.filter(isJsonObject));
     content.push(...thinking);
   } else if (typeof thinking === 'string' && typeof signature === 'string') {
     content.push({ type: 'thinking', thinking, signature });
