@@ -2,7 +2,7 @@ import type { JsonObject, JsonValue } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import type { AssistantMessage, Message, SystemMessage, UserMessage } from '../../../value-objects/messages/index.js';
 import { mapDocument, mapImage } from './media-map.js';
-import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
+import { buildIdKeyedMessages } from '../../../value-objects/messages/id-keyed-request.js';
 
 /**
  * Map messages onto Mistral's chat-completions shape.
@@ -18,13 +18,17 @@ import { replayableMessages } from '../../../value-objects/messages/replayable-m
  * earliest system turn most heavily, and a caller who set one expects it to
  * lead.
  *
+ * The pairing is checked on the messages built (see buildIdKeyedMessages()).
+ *
  * @throws PrismError code `unknown_message_type`
+ * @throws PrismError code `reserved_message_attribute`
+ * @throws PrismError code `malformed_tool_call_arguments`
  */
 export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[],
 ): JsonObject[] {
-  return [...systemPrompts, ...replayableMessages(messages)].flatMap(mapMessage);
+  return buildIdKeyedMessages(messages, systemPrompts, mapMessage);
 }
 
 function mapMessage(message: Message): JsonObject[] {

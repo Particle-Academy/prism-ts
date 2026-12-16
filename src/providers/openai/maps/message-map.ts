@@ -1,12 +1,13 @@
-import type { JsonValue } from '../../../json.js';
+import type { JsonObject, JsonValue } from '../../../json.js';
 import { canonicalJson, isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import type { AssistantMessage, Message, SystemMessage, ToolResultMessage } from '../../../value-objects/messages/index.js';
 import type { ToolCall } from '../../../value-objects/tool-call.js';
-import type { ToolResultValue } from '../../../value-objects/tool-result.js';
+import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-result.js';
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
-import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
+import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
+import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
 /**
@@ -25,14 +26,25 @@ import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
  *      produced it.
  *
  * @throws PrismError code `unknown_message_type`
+ * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `reserved_message_attribute`
+ * @throws PrismError code `unreplayable_stored_content`
+ * @throws PrismError code `duplicate_tool_call_id`
+ * @throws PrismError code `malformed_tool_call_arguments`
  */
 export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
+  refuseNonSystemPrompts(systemPrompts);
+  refuseReservedAttributes(messages);
+  refuseInvalidToolCallIds(messages);
+  refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
+  const emitted: Emitted[] = [];
+  const outputs: { item: JsonObject; toolResult: ToolResult }[] = [];
 
-  for (const message of [...systemPrompts, ...replayableMessages(messages)]) {
+  for (const message of [...systemPrompts, ...messages]) {
     switch (message.type) {
       case 'system':
         items.push({ role: 'system', content: message.content });
@@ -50,45 +62,223 @@ export function mapMessages(
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items);
+        mapAssistantMessage(message, items, emitted);
         break;
       case 'tool_result':
-        mapToolResultMessage(message, items);
+        mapToolResultMessage(message, items, outputs);
         break;
       default:
         throw PrismError.unknownMessageType(describeMessage(message));
     }
   }
 
+  for (const { item, toolResult } of outputs) item.call_id = resolveResultCallId(toolResult, emitted);
+  refuseDuplicateCallIds(items);
+  replayMalformedOnlyWhenAnswered(items, emitted, outputs.map(({ item }) => item));
+
   return items;
 }
 
-function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): void {
+/**
+ * A function_call whose arguments could not be parsed (a call's, or a stored
+ * item's) cannot go back as written. Once a function_call_output is sent
+ * under its call_id after it, the error is on record and it is sent with no
+ * arguments; otherwise it is refused. What answers it is decided on the wire: the
+ * call_id its output is sent under, never a field the request does not carry.
+ *
+ * @throws PrismError code `malformed_tool_call_arguments`
+ */
+function replayMalformedOnlyWhenAnswered(items: readonly JsonValue[], emitted: readonly Emitted[], outputs: readonly JsonObject[]): void {
+  for (const entry of emitted) {
+    if (entry.malformed === null) continue;
+    // An output answers a function_call only when it follows it.
+    const at = items.indexOf(entry.item);
+    if (outputs.some((output) => output.call_id === entry.wire && items.indexOf(output) > at)) continue;
+    // Reading the arguments throws the precise refusal (not JSON, not an object, ...).
+    entry.malformed.parsedArguments();
+    throw PrismError.malformedToolCallArguments(entry.malformed.name);
+  }
+}
+
+/**
+ * Two tool calls of the request sharing a non-empty id. A result names its
+ * call by that id, so with two such calls nothing on the wire can say which
+ * one a result answers, whatever result ids they carry: refused, as Anthropic
+ * refuses two tool_use blocks with one id. An empty id is no id, and is left
+ * to the checks below.
+ *
+ * @throws PrismError code `duplicate_tool_call_id`
+ */
+function refuseSharedToolCallIds(messages: readonly Message[]): void {
+  const seen = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    for (const toolCall of message.toolCalls) {
+      if (toolCall.id === '') continue;
+      if (seen.has(toolCall.id)) throw PrismError.duplicateToolCallId();
+      seen.add(toolCall.id);
+    }
+  }
+}
+
+/**
+ * Two function_call items sharing a call_id, or two function_call_output
+ * items sharing one, leave calls and results ambiguous: one call's own id can
+ * equal another call's result id, stored items can repeat a call_id, and two
+ * results can answer the same call. Refused across the whole request before
+ * it is built, naming neither the ids nor the arguments.
+ *
+ * @throws PrismError code `duplicate_tool_call_id`
+ */
+function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
+  for (const [type, key] of [['function_call', 'call_id'], ['function_call_output', 'call_id'], ['function_call', 'id']] as const) {
+    const seen = new Set<JsonValue | undefined>();
+    for (const item of items) {
+      if (!isJsonObject(item) || item.type !== type) continue;
+      // An item id is optional on input; only an id that is a non-empty string can repeat.
+      if (key === 'id' && (typeof item.id !== 'string' || item.id === '')) continue;
+      if (seen.has(item[key])) throw PrismError.duplicateToolCallId();
+      seen.add(item[key]);
+    }
+  }
+}
+
+/**
+ * A function_call the request carries: whether it holds one of the request's
+ * calls, the id of that call (null when it holds none), its call_id, and, when
+ * its arguments could not be parsed (and are sent as {} only if answered), the
+ * tool name.
+ */
+interface Emitted { item: JsonObject; holds: boolean; callId: string | null; wire: JsonValue; malformed: ToolCall | null }
+
+/** The call these arguments make when they could not be parsed, else null. */
+function malformedCall(name: unknown, args: unknown): ToolCall | null {
+  const call = new ToolCallValue('', typeof name === 'string' ? name : '', ToolCallValue.storableArguments(args));
+
+  return call.hasMalformedArguments() ? call : null;
+}
+
+/**
+ * The call_id a tool result is sent with, checked against the function_calls
+ * of this request so a result is never delivered as another call's output.
+ *
+ * With a result id: when a call in the request has the id the result names,
+ * that call must be sent under the result id; and no call with a different id
+ * may be sent under it. When no call has that id and none is sent under the
+ * result id, the result is passed through as given: a results-only request
+ * that answers calls the server already holds.
+ *
+ * Without a result id, the result is resolved THROUGH ITS CALL: the one
+ * function_call in this request that is the call whose id the result names,
+ * and it takes that function_call's call_id, however the call was sent
+ * (appended, or held by a stored item). No call, several calls, or an id that
+ * is another function_call's call_id is refused. The result's own id is never
+ * sent as a call_id (G-432).
+ *
+ * A call_id that is not a non-empty string is refused either way.
+ *
+ * @throws PrismError code `unresolved_tool_result`
+ */
+function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]): JsonValue {
+  // Only a function_call that holds a call is named by a call id; a stored
+  // item holding no call is never a result's call, whatever its marker.
+  const named = emitted.filter((entry) => entry.holds && entry.callId === toolResult.toolCallId);
+  const rid = toolResult.toolCallResultId;
+  if (rid !== null) {
+    if (rid === '') throw PrismError.unresolvedToolResult();
+    if (named.length > 0 && !named.some((entry) => entry.wire === rid)) throw PrismError.unresolvedToolResult();
+    if (emitted.some((entry) => entry.wire === rid && !(entry.holds && entry.callId === toolResult.toolCallId))) throw PrismError.unresolvedToolResult();
+    return rid;
+  }
+  const call = named[0];
+  if (named.length !== 1 || call === undefined) throw PrismError.unresolvedToolResult();
+  if (emitted.some((entry) => entry !== call && entry.wire === toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
+  if (typeof call.wire !== 'string' || call.wire === '') throw PrismError.unresolvedToolResult();
+  return call.wire;
+}
+
+/**
+ * Whether a replayed function_call is this call: the same name and the same
+ * canonical arguments. Arguments that cannot be read never match. The call's
+ * own arguments are read as the mapper sends them, so an unanswered call with
+ * unusable arguments still fails with `malformed_tool_call_arguments`.
+ */
+function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: boolean): boolean {
+  if (item.name !== toolCall.name) return false;
+  // Arguments that cannot be parsed match only arguments that cannot either:
+  // both go out as {} once answered, or are refused.
+  if (toolCall.hasMalformedArguments() || storedMalformed) return toolCall.hasMalformedArguments() && storedMalformed;
+  const expected = canonicalJson(toolCall.parsedArguments());
+  try {
+    if (typeof item.arguments !== 'string') return false;
+    return canonicalJson(new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).parsedArguments()) === expected;
+  } catch {
+    return false;
+  }
+}
+
+function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[]): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
-    // The same replay every other path sends for unusable arguments.
-    const replayed = replayableItems(replay).map((item) => (
-      item.type === 'function_call'
-        ? { ...item, arguments: new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText() }
-        : item
-    ));
+    // Arguments that cannot be parsed go out as {} (once answered: see
+    // replayMalformedOnlyWhenAnswered()). An item id that is not a non-empty
+    // string is no item id (a compatible server may omit or null them), so it
+    // is left out, as for a call this package sends itself.
+    const malformedStored = new Map<JsonObject, ToolCall>();
+    const stored = replayableItems(replay);
+    refuseAmbiguousStoredContent(stored);
+    const replayed = stored.map((item) => {
+      if (item.type !== 'function_call') return item;
+      // A function_call is sent and answered under its call_id, so a stored
+      // one without a well-formed string call_id (absent, null, a number, a
+      // lone surrogate) cannot be sent or paired as stored: refused rather than
+      // guessed at. So is a string item id holding a lone surrogate.
+      if (!isWellFormedId(item.call_id)) throw PrismError.invalidToolCallId();
+      if (typeof item.id === 'string' && !isWellFormedId(item.id)) throw PrismError.invalidToolCallId();
+      const { id, ...rest } = item;
+      const malformed = malformedCall(item.name, item.arguments);
+      const out: JsonObject = {
+        ...(typeof id === 'string' && id !== '' ? item : rest),
+        arguments: malformed === null ? new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText() : '{}',
+      };
+      if (malformed !== null) malformedStored.set(out, malformed);
+      return out;
+    });
     items.push(...replayed);
     // The items are replayed as stored, but they need not hold every call of
-    // the turn. Each call not among them, counted by call id occurrence, goes
-    // after them, so every function_call_output that follows has its
-    // function_call (G-416).
-    const held = new Map<JsonValue | undefined, number>();
-    for (const item of replayed) if (item.type === 'function_call') held.set(item.call_id, (held.get(item.call_id) ?? 0) + 1);
-    for (const toolCall of message.toolCalls) {
-      const count = held.get(toolCall.resultId) ?? 0;
-      if (count > 0) { held.set(toolCall.resultId, count - 1); continue; }
-      items.push({
-        id: toolCall.id,
-        call_id: toolCall.resultId,
-        type: 'function_call',
-        name: toolCall.name,
-        arguments: canonicalJson(toolCall.parsedArguments()),
-      });
+    // the turn. Each call not among them goes after them, so every
+    // function_call_output that follows has its function_call (G-416).
+    // A stored function_call holds a call only when it IS that call: the same
+    // name and the same canonical arguments (as replayed), so a stored item
+    // never stands in for a different call. Among those, a call with a result
+    // id is held by the item whose call_id is that result id, and never by the
+    // item id. A call with no result id (OpenAI stream and Chat Completions
+    // calls) is held, among the items no call with a result id holds, first
+    // by one whose call_id is the call's id (the stream builds the id from
+    // call_id), and failing that by one whose id is the call's id. Each pass
+    // runs over every call before the next starts. A non-string or empty
+    // item id was dropped above, so it holds no call by id. Each stored item holds
+    // one call at most. A stored item that shares an id with a call but is not
+    // that call holds nothing: the call is appended, and the duplicate check
+    // below then decides whether the request can be sent.
+    const unclaimed = replayed.filter((item) => item.type === 'function_call');
+    const held = new Map<number, JsonObject>();
+    const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
+      // Only an item with a usable call_id can stand for a call on the wire.
+      const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall, malformedStored.has(item)));
+      if (found === -1) return;
+      held.set(at, unclaimed.splice(found, 1)[0]!);
+    };
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, toolCall, (item) => item.call_id === toolCall.resultId); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, toolCall, (item) => item.call_id === toolCall.id); });
+    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, toolCall, (item) => item.id === toolCall.id); });
+    for (const item of unclaimed) emitted.push({ item, holds: false, callId: null, wire: item.call_id ?? null, malformed: malformedStored.get(item) ?? null });
+    for (const [at, item] of held) emitted.push({ item, holds: true, callId: message.toolCalls[at]!.id, wire: item.call_id ?? null, malformed: malformedStored.get(item) ?? null });
+    for (const [at, toolCall] of message.toolCalls.entries()) {
+      if (held.has(at)) continue;
+      const item = functionCallItem(toolCall);
+      items.push(item);
+      emitted.push({ item, holds: true, callId: toolCall.id, wire: callIdOf(toolCall), malformed: toolCall.hasMalformedArguments() ? toolCall : null });
     }
     return;
   }
@@ -105,13 +295,9 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
       }
 
       for (const toolCall of toolCalls) {
-        items.push({
-          id: toolCall.id,
-          call_id: toolCall.resultId,
-          type: 'function_call',
-          name: toolCall.name,
-          arguments: canonicalJson(toolCall.parsedArguments()),
-        });
+        const item = functionCallItem(toolCall);
+        items.push(item);
+        emitted.push({ item, holds: true, callId: toolCall.id, wire: callIdOf(toolCall), malformed: toolCall.hasMalformedArguments() ? toolCall : null });
       }
     }
   }
@@ -126,14 +312,47 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[]): voi
   }
 }
 
-function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[]): void {
+/**
+ * A function_call for a call this package sends itself. A call with no result
+ * id (OpenAI stream and Chat Completions calls) carries no item id: its id is
+ * a call_id, not a Responses item id, so it goes out as `call_id` only, and
+ * `id` is left out, as an input item allows. An empty id is no item id either
+ * (a compatible server may omit item ids).
+ */
+function functionCallItem(toolCall: ToolCall): JsonObject {
+  return {
+    ...(toolCall.resultId !== null && toolCall.id !== '' ? { id: toolCall.id } : {}),
+    call_id: callIdOf(toolCall),
+    type: 'function_call',
+    name: toolCall.name,
+    // Arguments that cannot be parsed go out as {} once answered; otherwise
+    // the request is refused (replayMalformedOnlyWhenAnswered()).
+    arguments: toolCall.hasMalformedArguments() ? '{}' : canonicalJson(toolCall.parsedArguments()),
+  };
+}
+
+/** Results are placed now; each one's call_id is resolved once every call of the request is known. */
+function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[], outputs: { item: JsonObject; toolResult: ToolResult }[]): void {
   for (const toolResult of message.toolResults) {
-    items.push({
+    const item: JsonObject = {
       type: 'function_call_output',
-      call_id: toolResult.toolCallResultId,
+      call_id: null,
       output: stringifyToolOutput(toolResult.result),
-    });
+    };
+    items.push(item);
+    outputs.push({ item, toolResult });
   }
+}
+
+/**
+ * The call_id a function_call is sent with: the call's result id, or, when it
+ * has none (OpenAI stream and Chat Completions calls), its own id (G-432). A
+ * result with no result id is resolved through its call (see
+ * resolveResultCallId()), so a call and its result pair whether or not a
+ * result id exists. The PHP reference sends null here.
+ */
+function callIdOf(toolCall: ToolCall): string {
+  return toolCall.resultId ?? toolCall.id;
 }
 
 /** Calls that share a reasoning id travel together, behind one reasoning item. */

@@ -33,6 +33,16 @@ export type PrismErrorCode =
   | 'unsupported_provider_action'
   /** A tool call's `arguments` string is not valid JSON. */
   | 'malformed_tool_call_arguments'
+  /** Two tool calls or two tool results in one request would be sent with the same id. */
+  | 'duplicate_tool_call_id'
+  /** A tool result does not name exactly one tool call of the request. */
+  | 'unresolved_tool_result'
+  /** A tool call's or tool result's id, or result id, is not a string (a result id may also be null), or is empty where an id is required. */
+  | 'invalid_tool_call_id'
+  /** A message's additional attributes set a field the request's structure rests on (role, content, tool-call fields). */
+  | 'reserved_message_attribute'
+  /** Replayed stored provider content could be read as something other than what was checked (a key shadowing another, a type that is not one plain lower-case name, or a block that does not belong where it is). */
+  | 'unreplayable_stored_content'
   /** A strict tool schema violates a provider's required root properties. */
   | 'invalid_tool_schema'
   /** A value in the message list is not a message this port knows how to map. */
@@ -235,6 +245,41 @@ export class PrismError extends Error {
     return new PrismError(
       'malformed_tool_call_arguments',
       `Tool call arguments for tool ${toolName} are not a JSON object.`,
+    );
+  }
+
+  static duplicateToolCallId(): PrismError {
+    return new PrismError(
+      'duplicate_tool_call_id',
+      'Two tool calls or two tool results in this request would be sent with the same id, so they could not be told apart.',
+    );
+  }
+
+  static unresolvedToolResult(): PrismError {
+    return new PrismError(
+      'unresolved_tool_result',
+      'A tool result in this request does not name exactly one of its tool calls, so it could not be sent under that call.',
+    );
+  }
+
+  static invalidToolCallId(): PrismError {
+    return new PrismError(
+      'invalid_tool_call_id',
+      'A tool call or tool result in this request has an id that is not a string, or is empty where an id is required, so it could not be paired.',
+    );
+  }
+
+  static reservedMessageAttribute(): PrismError {
+    return new PrismError(
+      'reserved_message_attribute',
+      "A message's additional attributes set its role, content or a tool-call field, which would rewrite the request's structure, so it was not sent.",
+    );
+  }
+
+  static unreplayableStoredContent(): PrismError {
+    return new PrismError(
+      'unreplayable_stored_content',
+      'Stored provider content in this request could be read as something other than what was checked (a key differing from another only in case or form, a type that is not one plain lower-case name, or a block or item that does not belong where it is), so it was not sent.',
     );
   }
 
