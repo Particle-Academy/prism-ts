@@ -49,9 +49,11 @@ export type PrismErrorCode =
   | 'unknown_message_type'
   /** A system message in the message list is where the provider refuses one (Anthropic: it must follow a user turn, and be last or followed by an assistant turn). */
   | 'misplaced_system_message'
-  /** A `cache_control` mark is not one the provider accepts (Anthropic: `{type: 'ephemeral'}`, with an optional `ttl` of `5m` or `1h`). */
-  | 'invalid_cache_control'
-  /** The request's own cache marks cannot all be sent: more than the provider's limit, a longer TTL after a shorter one, or a TTL that conflicts with the request-level mark. */
+  /** A system message in the message list cannot be sent as given (Anthropic: empty, carrying a cache mark, or an unknown `clearAt`). */
+  | 'invalid_system_message'
+  /** A provider option holds a value the provider refuses (`prompt_cache_key`, `prompt_cache_retention`). */
+  | 'invalid_provider_option'
+  /** The request's own cache marks cannot all be sent: more than the provider's limit, or a longer TTL after a shorter one. */
   | 'cache_breakpoint_conflict'
   /** The response finished on tool calls; the tool-execution loop is not ported. */
   | 'tool_loop_not_supported'
@@ -297,8 +299,12 @@ export class PrismError extends Error {
     return new PrismError('misplaced_system_message', 'A system message in the message list must follow a user message, and be the last message or be followed by an assistant message.');
   }
 
-  static invalidCacheControl(): PrismError {
-    return new PrismError('invalid_cache_control', "A cache mark must be {type: 'ephemeral'} with an optional ttl of '5m' or '1h'.");
+  static invalidSystemMessage(reason: string): PrismError {
+    return new PrismError('invalid_system_message', `A system message in the message list cannot be sent: ${reason}.`);
+  }
+
+  static invalidProviderOption(option: string, accepts: string): PrismError {
+    return new PrismError('invalid_provider_option', `The provider option ${option} must be ${accepts}.`);
   }
 
   static cacheBreakpointConflict(detail: string): PrismError {

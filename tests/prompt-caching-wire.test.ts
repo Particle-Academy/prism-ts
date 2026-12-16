@@ -10,6 +10,7 @@ import {
   ToolResult,
   ToolResultMessage,
   UserMessage,
+  resolveProvider,
 } from '../src/index.js';
 import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
 
@@ -87,6 +88,9 @@ function anthropicWouldRefuse(body: JsonObject): string | null {
     if (control.ttl !== undefined && control.ttl !== '5m' && control.ttl !== '1h') return 'an unknown ttl';
     ttls.push(control.ttl === '1h' ? '1h' : '5m');
   }
+  // (Malformed marks and unknown TTLs are the caller's own: the reference
+  // sends them as given, and so does this port. The property below never
+  // draws one.)
   if (ttls.join(',').includes('5m') && ttls.slice(ttls.indexOf('5m')).includes('1h')) return 'a 1h mark after a 5m one';
   const messages = Array.isArray(body.messages) ? body.messages.filter(isObject) : [];
   if (isObject(body.cache_control)) {
@@ -277,23 +281,73 @@ describe('G-391.2 TTL ordering', () => {
     expect(marksOf(result.body)).toHaveLength(1);
   });
 
-  it('refuses an explicit mark on the last block whose TTL differs from the top-level one, and sends one that agrees', async () => {
-    expectRefused(await send([marked('q', '1h')], { providerOptions: { cache_control: { type: 'ephemeral' } } }), 'cache_breakpoint_conflict');
-    expectSentClean(await send([marked('q', '1h')], { providerOptions: { cache_control: { type: 'ephemeral', ttl: '1h' } } }));
+  it('drops the automatic mark when the last block carries a mark with another TTL, and keeps one that agrees', async () => {
+    const differs = await send([marked('q', '1h')], { providerOptions: { cache_control: { type: 'ephemeral' } } });
+    expectSentClean(differs);
+    expect(differs.body).not.toHaveProperty('cache_control');
+    const agrees = await send([marked('q', '1h')], { providerOptions: { cache_control: { type: 'ephemeral', ttl: '1h' } } });
+    expectSentClean(agrees);
+    expect(agrees.body.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+  });
+
+  it('drops the later 1h derived mark rather than the earlier one (the long side of the pair first)', async () => {
+    const result = await send([
+      new UserMessage('a').withCacheHint(CacheStability.Stable),
+      new AssistantMessage('b').withCacheHint(CacheStability.Stable, '1h'),
+      new UserMessage('c'),
+    ], { system: [new SystemMessage('s').withProviderOptions(ephemeral())] });
+    expectSentClean(result);
+    expect(marksOf(result.body)).toHaveLength(1);
   });
 });
 
-describe('G-391.2 marks Anthropic does not accept are refused, sending nothing', () => {
+describe('G-391.2 marks are the caller\'s idiom, sent as given (as the reference does)', () => {
+  it('sends an unknown cacheTtl unjudged and unreordered', async () => {
+    const result = await send([marked('q', '2h')], { system: [new SystemMessage('s').withProviderOptions(ephemeral())] });
+    expect(result.code).toBeNull();
+    expect(((result.body.messages as JsonObject[])[0]!.content as JsonObject[])[0]).toHaveProperty('cache_control', { type: 'ephemeral', ttl: '2h' });
+  });
+
   it.each([
-    ['a cacheType that is not ephemeral', [new UserMessage('q').withProviderOptions({ cacheType: 'persistent' })], {}],
-    ['a cacheTtl Anthropic does not know', [marked('q', '2h')], {}],
-    ['a cacheType that is an object', [new UserMessage('q').withProviderOptions({ cacheType: { type: 'ephemeral', ttl: '1h', extra: 1 } })], {}],
-    ['a top-level cache_control that is a string', [new UserMessage('q')], { cache_control: 'ephemeral' }],
-    ['a top-level cache_control with an extra key', [new UserMessage('q')], { cache_control: { type: 'ephemeral', scope: 'org' } }],
-    ['a tool_result_cache_type that is not ephemeral', [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', {})]), new ToolResultMessage([new ToolResult('a', 'f', {}, 'x')])], { tool_result_cache_type: 'forever' }],
-    ['a stored block holding a mark with an unknown ttl', [new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'text', text: 'r', cache_control: { type: 'ephemeral', ttl: '24h' } }] }), new UserMessage('n')], {}],
-  ] as const)('%s', async (_label, messages, providerOptions) => {
-    expectRefused(await send([...messages], { providerOptions: providerOptions as JsonObject }), 'invalid_cache_control');
+    ['3600', { type: 'ephemeral', ttl: '1h' }],
+    ['1h', { type: 'ephemeral', ttl: '1h' }],
+    ['301', { type: 'ephemeral', ttl: '1h' }],
+    ['300', { type: 'ephemeral' }],
+    ['5m', { type: 'ephemeral' }],
+    [' 5 M\n', { type: 'ephemeral' }],
+    ['0', { type: 'ephemeral' }],
+    ['soon', { type: 'ephemeral', ttl: '1h' }],
+    ['\u00a05m', { type: 'ephemeral', ttl: '1h' }],
+    ['\uff15m', { type: 'ephemeral', ttl: '1h' }],
+  ] as const)('normalises a hint TTL of %j as the reference does', async (ttl, control) => {
+    const result = await send([new UserMessage('q').withCacheHint(CacheStability.Stable, ttl), new AssistantMessage('a')]);
+    expectSentClean(result);
+    expect(((result.body.messages as JsonObject[])[0]!.content as JsonObject[])[0]).toHaveProperty('cache_control', control);
+  });
+
+  it('derives a system mark from system prompt hints: the last stable prompt before the first volatile one', async () => {
+    const result = await send([new UserMessage('q')], {
+      system: [
+        new SystemMessage('a').withCacheHint(CacheStability.Stable),
+        new SystemMessage('b').withCacheHint(CacheStability.Stable, '1h'),
+        new SystemMessage('c').withCacheHint(CacheStability.Volatile),
+        new SystemMessage('d').withCacheHint(CacheStability.Stable),
+      ],
+    });
+    expectSentClean(result);
+    expect(result.body.system).toEqual([
+      { type: 'text', text: 'a' },
+      { type: 'text', text: 'b', cache_control: { type: 'ephemeral', ttl: '1h' } },
+      { type: 'text', text: 'c' },
+      { type: 'text', text: 'd' },
+    ]);
+  });
+
+  it('adds no derived system mark to a prompt that carries its own, and none when the first prompt is volatile', async () => {
+    const own = await send([new UserMessage('q')], { system: [new SystemMessage('a').withProviderOptions(ephemeral()).withCacheHint(CacheStability.Stable, '1h')] });
+    expect(own.body.system).toEqual([{ type: 'text', text: 'a', cache_control: { type: 'ephemeral' } }]);
+    const volatileFirst = await send([new UserMessage('q')], { system: [new SystemMessage('a').withCacheHint(CacheStability.Volatile), new SystemMessage('b').withCacheHint(CacheStability.Stable)] });
+    expect(volatileFirst.body.system).toBe('a\n\nb');
   });
 
   it('does not read a cache_control field inside a tool\'s input or schema as a mark', async () => {
@@ -330,10 +384,57 @@ describe('G-391.2 system messages in the message list (G-441)', () => {
     expectRefused(await send([new UserMessage('q'), new SystemMessage('c')], { model: REFUSES }), 'unknown_message_type');
   });
 
-  it('leaves an empty one out, as an empty system prompt is', async () => {
-    const result = await send([new UserMessage('q'), new SystemMessage('')]);
+  it.each([
+    ['empty', new SystemMessage('')],
+    ['carrying a cacheType', new SystemMessage('c').withProviderOptions(ephemeral())],
+    ['with a clearAt other than next_user_message', new SystemMessage('c').withProviderOptions({ clearAt: 'never' })],
+  ] as const)('refuses one %s, sending nothing', async (_label, system) => {
+    expectRefused(await send([new UserMessage('q'), system]), 'invalid_system_message');
+  });
+
+  it('sends clear_at and adds its beta to the header once', async () => {
+    const sent: HttpRequest[] = [];
+    const transport: HttpTransport = (request) => {
+      sent.push(request);
+      return Promise.resolve({ status: 200, headers: {}, body: OK, rawBody: JSON.stringify(OK) });
+    };
+    await Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k', transport, betaFeatures: 'other-2026-01-01' })
+      .withMessages([new UserMessage('q'), new SystemMessage('c').withProviderOptions({ clearAt: 'next_user_message' })]).asText();
+    expect((JSON.parse(String(sent[0]?.body)) as JsonObject).messages).toEqual([
+      { role: 'user', content: [{ type: 'text', text: 'q' }] },
+      { role: 'system', content: [{ type: 'text', text: 'c' }], clear_at: 'next_user_message' },
+    ]);
+    expect(sent[0]?.headers['anthropic-beta']).toBe('other-2026-01-01,mid-conversation-system-clear-at-2026-08-21');
+    await Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k', transport, betaFeatures: 'mid-conversation-system-clear-at-2026-08-21' })
+      .withMessages([new UserMessage('q'), new SystemMessage('c').withProviderOptions({ clearAt: 'next_user_message' })]).asText();
+    expect(sent[1]?.headers['anthropic-beta']).toBe('mid-conversation-system-clear-at-2026-08-21');
+  });
+
+  it('lets a volatile hint on a system message in the list end the stable prefix, and never marks it', async () => {
+    const result = await send([
+      new UserMessage('q').withCacheHint(CacheStability.Stable),
+      new SystemMessage('c').withCacheHint(CacheStability.Volatile),
+      new AssistantMessage('a').withCacheHint(CacheStability.Stable),
+    ]);
     expectSentClean(result);
-    expect(result.body.messages).toHaveLength(1);
+    expect(marksOf(result.body).map(({ holder }) => holder.text)).toEqual(['q']);
+  });
+
+  it('answers the capability question per provider and model, without a request', () => {
+    const anthropic = resolveProvider('anthropic', { apiKey: 'k' });
+    expect(anthropic.acceptsSystemMessagesInConversation('claude-opus-5-5')).toBe(true);
+    expect(anthropic.acceptsSystemMessagesInConversation('claude-opus-5-5-20261201')).toBe(true);
+    // Trimmed with PHP's trim() set, as the reference reads the id; nothing else.
+    expect(anthropic.acceptsSystemMessagesInConversation(' claude-opus-5-5\n')).toBe(true);
+    for (const model of ['claude-sonnet-5', 'claude-opus-5-5-2026120', 'claude-opus-5-5-202612011', 'anthropic.claude-opus-5-5', 'CLAUDE-OPUS-5-5', '\u00a0claude-opus-5-5', 'claude-opus-5-5-\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff11', 'unknown']) {
+      expect(anthropic.acceptsSystemMessagesInConversation(model), model).toBe(false);
+    }
+    expect(resolveProvider('openai', { apiKey: 'k' }).acceptsSystemMessagesInConversation('any')).toBe(true);
+    expect(resolveProvider('mistral', { apiKey: 'k' }).acceptsSystemMessagesInConversation('any')).toBe(true);
+  });
+
+  it('sends a system message in the list on a dated model id', async () => {
+    expectSentClean(await send([new UserMessage('q'), new SystemMessage('c')], { model: 'claude-haiku-5-5-20261201' }));
   });
 
   it('keeps the system-slot refusal: a user message among the system prompts is refused', async () => {
@@ -429,7 +530,7 @@ describe('G-391.2 wire property', () => {
         expect(['cache_breakpoint_conflict', 'misplaced_system_message'], at).toContain(result.code);
         // Never refused for marks the caller's own could all be sent with.
         const ordered = !explicitTtls.join(',').includes('5m') || !explicitTtls.slice(explicitTtls.indexOf('5m')).includes('1h');
-        if (result.code === 'cache_breakpoint_conflict' && !('cache_control' in providerOptions)) expect(explicit > 4 || !ordered, at).toBe(true);
+        if (result.code === 'cache_breakpoint_conflict') expect(explicit > 4 || !ordered, at).toBe(true);
         continue;
       }
       expect(anthropicWouldRefuse(result.body), at).toBeNull();

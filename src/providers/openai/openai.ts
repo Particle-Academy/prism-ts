@@ -107,6 +107,11 @@ export const DEFAULT_URL = 'https://api.openai.com/v1';
 export class OpenAI extends Provider {
   override readonly providerName = 'OpenAI';
 
+  /** A system message in the list is sent in place, on every model. */
+  override acceptsSystemMessagesInConversation(_model: string): boolean {
+    return true;
+  }
+
   readonly apiKey: string;
 
   readonly url: string;

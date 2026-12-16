@@ -11,10 +11,8 @@ export const MAX_CACHE_BREAKPOINTS = 4;
  */
 export const UNCACHEABLE_TYPES: readonly string[] = ['thinking', 'redacted_thinking', 'fallback', 'connector_text'];
 
-/** The lifetimes Anthropic accepts. A mark without one lives five minutes. */
-const TTLS = ['5m', '1h'] as const;
-
-type Ttl = (typeof TTLS)[number];
+/** A mark's lifetime as the budget ranks it: 5m (or none) is short, 1h is long, anything else is not judged. */
+type Rank = 'short' | 'long' | 'unknown';
 
 /**
  * Where a mark came from, which decides whether it may be dropped:
@@ -22,7 +20,8 @@ type Ttl = (typeof TTLS)[number];
  *   - `explicit`: the caller placed it (a message's, system prompt's or tool's
  *     `cacheType`, `tool_result_cache_type`, or a mark already in replayed
  *     stored content). Never dropped: a request that cannot keep it is refused.
- *   - `derived`: placed here from a message's cache hint (`withCacheHint`).
+ *   - `derived`: placed here from a message's or system prompt's cache hint
+ *     (`withCacheHint`).
  *   - `automatic`: the request's top-level `cache_control`.
  *
  * Derived and automatic marks are dropped first, so that the caller's own
@@ -59,6 +58,30 @@ export function cacheControlOf(source: CarriesProviderOptions): JsonObject | nul
   return control;
 }
 
+/** The characters PHP's trim() removes, which the reference trims a hint TTL with. */
+const PHP_TRIM = /^[ \n\r\t\v\0]+|[ \n\r\t\v\0]+$/g;
+
+/** The reference's TTL grammar: digits, optional ASCII whitespace, an optional unit. */
+const TTL_GRAMMAR = /^([0-9]+)[ \t\n\v\f\r]*([smhd])?$/i;
+
+const UNIT_SECONDS: Readonly<Record<string, number>> = { s: 1, m: 60, h: 3600, d: 86400 };
+
+/**
+ * The mark a cache HINT derives (`withCacheHint(stability, ttl)`), with its
+ * lifetime normalised as in the reference: the TTL is read with the
+ * reference's grammar (`300`, `5m`, `1h`, `3600`; a TTL it cannot read counts
+ * as an hour, its default), at least 60 seconds; up to 300 seconds is the
+ * 5-minute default and carries no `ttl`, anything longer is `1h`. A hint
+ * without a TTL carries none.
+ */
+export function hintCacheControl(ttl: string | null): JsonObject {
+  if (ttl === null) return { type: 'ephemeral' };
+  const match = TTL_GRAMMAR.exec(ttl.replace(PHP_TRIM, ''));
+  const seconds = match === null ? 3600 : Math.max(60, Number(match[1]) * UNIT_SECONDS[(match[2] ?? 's').toLowerCase()]!);
+
+  return seconds <= 300 ? { type: 'ephemeral' } : { type: 'ephemeral', ttl: '1h' };
+}
+
 /**
  * Put `control` on the final block of `blocks` (among `candidates`, when given)
  * that can carry one, replacing that block in `blocks` with a marked copy so
@@ -83,33 +106,37 @@ export function markFinalBlock(blocks: JsonValue[], control: JsonObject, candida
 interface Mark {
   readonly holder: JsonObject;
   readonly origin: CacheMarkOrigin;
-  readonly ttl: Ttl;
+  readonly rank: Rank;
 }
 
 /**
  * Checks every `cache_control` mark in a BUILT Anthropic request body, and
- * drops or refuses what Anthropic would answer with a 400:
+ * drops what Anthropic would answer with a 400 or refuses the request, by the
+ * reference's rules, repeated until none fires:
  *
- *   1. A mark that is not `{type: 'ephemeral'}` with an optional `ttl` of
- *      `5m` or `1h` is refused.
- *   2. Longer lifetimes must come first, in render order (tools, then system,
- *      then messages, then the automatic mark on the last block). A 1h mark
- *      after a 5m one drops the derived or automatic mark of the pair, and is
- *      refused when both are explicit.
- *   3. An explicit mark on the block the automatic mark would land on, with a
- *      different lifetime, is refused.
- *   4. More than four marks: automatic first, then derived marks (the latest
- *      first) are dropped; a request whose explicit marks alone exceed four is
+ *   1. Last-block conflict: when the automatic mark is present and the last
+ *      block of the messages that can carry a mark already carries one with a
+ *      different lifetime, the automatic mark is dropped.
+ *   2. Lifetime order: longer lifetimes come first, in render order (tools,
+ *      system, messages, then the automatic mark). For the first pair where a
+ *      short (5m, or none) mark comes before a long (1h) one, the long one is
+ *      dropped if it may be, else the short one, else the request is refused.
+ *      A lifetime that is neither is not judged.
+ *   3. More than four marks: the automatic mark is dropped, else the last
+ *      derived mark; a request whose explicit marks alone exceed four is
  *      refused.
  *
+ * Derived and automatic marks may be dropped; explicit ones never are.
+ *
  * Marks are found by walking the whole request, not by trusting how they were
- * placed, so a mark arriving in replayed stored content or anywhere else is
- * counted and checked like the rest. Only tool inputs and input schemas are
- * not walked: they are data, where a key named `cache_control` is a field.
+ * placed, so a mark arriving in replayed stored content or in a user
+ * message's attributes is counted like the rest. Only tool inputs and input
+ * schemas are not walked: they are data, where a key named `cache_control` is
+ * a field.
  *
- * `origins` names the derived and automatic marks; any other mark is explicit.
+ * `origins` names the derived marks; any other mark in the tools, system or
+ * messages is explicit, and the top-level one is automatic.
  *
- * @throws PrismError code `invalid_cache_control`
  * @throws PrismError code `cache_breakpoint_conflict`
  */
 export function enforceCacheBreakpoints(body: JsonObject, origins: ReadonlyMap<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
@@ -119,77 +146,69 @@ export function enforceCacheBreakpoints(body: JsonObject, origins: ReadonlyMap<J
     if (!isJsonObject(value)) return;
     for (const [key, child] of Object.entries(value)) {
       if (key === 'input' || key === 'input_schema') continue;
-      if (key === 'cache_control') { marks.push({ holder: value, origin: origins.get(value) ?? 'explicit', ttl: ttlOf(child) }); continue; }
+      if (key === 'cache_control') { marks.push({ holder: value, origin: origins.get(value) ?? 'explicit', rank: rankOf(child) }); continue; }
       collect(child);
     }
   };
   collect(body.tools);
   collect(body.system);
   collect(body.messages);
-  if ('cache_control' in body) marks.push({ holder: body, origin: 'automatic', ttl: ttlOf(body.cache_control) });
+  if ('cache_control' in body) marks.push({ holder: body, origin: 'automatic', rank: rankOf(body.cache_control) });
 
   const dropped: DroppedCacheMark[] = [];
   const drop = (mark: Mark, reason: DroppedCacheMark['reason']): void => {
-    if (mark.origin === 'explicit') return;
     marks.splice(marks.indexOf(mark), 1);
     delete mark.holder.cache_control;
-    dropped.push({ origin: mark.origin, reason });
+    dropped.push({ origin: mark.origin as DroppedCacheMark['origin'], reason });
   };
+  const droppable = (mark: Mark): boolean => mark.origin !== 'explicit';
 
-  // The automatic mark lands on the last block that can carry one; an explicit
-  // mark already there must agree with it.
-  const automatic = marks.find((mark) => mark.origin === 'automatic');
-  const landing = automatic === undefined ? undefined : marks.find((mark) => mark.holder === lastCacheableBlock(body.messages));
-  if (automatic !== undefined && landing !== undefined && landing.ttl !== automatic.ttl) {
-    if (landing.origin === 'explicit') throw PrismError.cacheBreakpointConflict('an explicit cache mark on the last block has a different TTL from the request-level cache_control');
-    drop(landing, 'ttl_order');
+  for (;;) {
+    const automatic = marks.find((mark) => mark.origin === 'automatic');
+    const landing = automatic === undefined ? undefined : marks.find((mark) => mark.holder === lastCacheableBlock(body.messages));
+    if (automatic !== undefined && landing !== undefined && ttlOf(landing.holder.cache_control) !== ttlOf(automatic.holder.cache_control)) {
+      drop(automatic, 'ttl_order');
+      continue;
+    }
+
+    const pair = ttlInversion(marks);
+    if (pair !== null) {
+      const [short, long] = pair;
+      if (droppable(long)) drop(long, 'ttl_order');
+      else if (droppable(short)) drop(short, 'ttl_order');
+      else throw PrismError.cacheBreakpointConflict('a cache mark with a 1h TTL follows one with a 5m TTL');
+      continue;
+    }
+
+    if (marks.length > MAX_CACHE_BREAKPOINTS) {
+      const next = automatic ?? marks.filter((mark) => mark.origin === 'derived').at(-1);
+      if (next === undefined) throw PrismError.cacheBreakpointConflict(`the request carries more than ${MAX_CACHE_BREAKPOINTS} cache marks`);
+      drop(next, 'breakpoint_limit');
+      continue;
+    }
+
+    return dropped;
   }
-
-  for (let pair = ttlInversion(marks); pair !== null; pair = ttlInversion(marks)) {
-    const droppable = pair.filter((mark) => mark.origin !== 'explicit').sort((a, b) => rank(a) - rank(b));
-    if (droppable.length === 0) throw PrismError.cacheBreakpointConflict('a cache mark with a 1h TTL follows one with a 5m TTL');
-    drop(droppable[0]!, 'ttl_order');
-  }
-
-  while (marks.length > MAX_CACHE_BREAKPOINTS) {
-    const next = marks.find((mark) => mark.origin === 'automatic') ?? marks.filter((mark) => mark.origin === 'derived').at(-1);
-    if (next === undefined) throw PrismError.cacheBreakpointConflict(`the request carries more than ${MAX_CACHE_BREAKPOINTS} cache marks`);
-    drop(next, 'breakpoint_limit');
-  }
-
-  return dropped;
 }
 
-/** Automatic before derived: the order droppable marks give way in. */
-function rank(mark: Mark): number {
-  return mark.origin === 'automatic' ? 0 : 1;
-}
-
-/** The first pair (a 5m mark, a later 1h mark), or null. */
+/** The first pair (a short mark, a later long one) in render order, or null. */
 function ttlInversion(marks: readonly Mark[]): [Mark, Mark] | null {
-  const short = marks.find((mark) => mark.ttl === '5m');
-  if (short === undefined) return null;
-  const long = marks.slice(marks.indexOf(short) + 1).find((mark) => mark.ttl === '1h');
+  const short = marks.findIndex((mark) => mark.rank === 'short');
+  if (short === -1) return null;
+  const long = marks.slice(short + 1).find((mark) => mark.rank === 'long');
 
-  return long === undefined ? null : [short, long];
+  return long === undefined ? null : [marks[short]!, long];
 }
 
-/**
- * A mark's lifetime, after checking the mark is one Anthropic accepts: an
- * object holding `type: 'ephemeral'` and, optionally, a `ttl` of `5m` or `1h`,
- * and nothing else.
- *
- * @throws PrismError code `invalid_cache_control`
- */
-function ttlOf(control: JsonValue | undefined): Ttl {
-  if (!isJsonObject(control) || control.type !== 'ephemeral' || Object.keys(control).some((key) => key !== 'type' && key !== 'ttl')) {
-    throw PrismError.invalidCacheControl();
-  }
-  if (control.ttl === undefined) return '5m';
-  const ttl = TTLS.find((known) => known === control.ttl);
-  if (ttl === undefined) throw PrismError.invalidCacheControl();
+/** A mark's `ttl`, with none read as the 5m default. */
+function ttlOf(control: JsonValue | undefined): JsonValue {
+  return isJsonObject(control) && control.ttl !== undefined ? control.ttl : '5m';
+}
 
-  return ttl;
+function rankOf(control: JsonValue | undefined): Rank {
+  const ttl = ttlOf(control);
+
+  return ttl === '5m' ? 'short' : ttl === '1h' ? 'long' : 'unknown';
 }
 
 /** The block the automatic mark lands on: the last block of the last message that can carry one. */

@@ -5,7 +5,7 @@ import { isTruthyByReferenceRules } from '../../internal/filters.js';
 import { PrismError } from '../../errors.js';
 import type { StructuredRequest } from '../../structured/request.js';
 import type { TextRequest } from '../../text/request.js';
-import { mapMessagesWithMarks, mapSystem } from './maps/message-map.js';
+import { mapMessagesWithMarks, mapSystemWithMarks } from './maps/message-map.js';
 import { enforceCacheBreakpoints } from './cache-control.js';
 import { anthropicAcceptsSystemMessages } from './system-messages.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
@@ -36,6 +36,7 @@ const DEFAULT_THINKING_BUDGET = 1024;
  * system prompts never enter `messages` at all.
  */
 export function buildRequestBody(request: TextRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET): JsonObject {
+  const system = mapSystemWithMarks(request.systemPrompts());
   const mapped = mapMessagesWithMarks(request.messages(), {
     systemInMessages: anthropicAcceptsSystemMessages(request.model()),
     toolResultCacheType: request.providerOptions('tool_result_cache_type'),
@@ -50,7 +51,7 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
   const effort = request.providerOptions('effort');
 
   const optional: Record<string, JsonValue | null | undefined> = {
-    system: mapSystem(request.systemPrompts()),
+    system: system.system,
     temperature: request.temperature(),
     top_p: request.topP(),
     top_k: request.topK(),
@@ -72,7 +73,7 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
 
   const built = { ...body, ...whereNotNull(optional) };
   // Checked on the request BUILT: every mark in it, wherever it came from.
-  enforceCacheBreakpoints(built, mapped.origins);
+  enforceCacheBreakpoints(built, new Map([...system.origins, ...mapped.origins]));
 
   return built;
 }

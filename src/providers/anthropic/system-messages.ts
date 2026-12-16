@@ -4,11 +4,13 @@
  * (`role 'system' is not supported on this model`), so a system message in
  * the list is refused locally for it, as it always was.
  *
- * Exact model ids only: a dated, prefixed or unknown id is not assumed to take
- * one, since a wrong yes costs a failed request and a wrong no only keeps the
- * refusal this port has always made. Claude Sonnet 5 is left out on purpose:
- * Anthropic's documentation omits it. So is Claude Opus 4.8, which does take
- * one: models numbered 4 are retired in this ecosystem.
+ * The reference's allowlist: these ids, optionally followed by a `-YYYYMMDD`
+ * date, read after trimming the characters PHP's trim() removes, as the
+ * reference reads it. A prefixed or unknown id is not assumed to take one, since a wrong
+ * yes costs a failed request and a wrong no only keeps the refusal this port
+ * has always made. Claude Sonnet 5 is left out on purpose: Anthropic's
+ * documentation omits it. No model numbered 4 is listed: they are retired in
+ * this ecosystem, even where the API would take one.
  */
 const ACCEPTS_SYSTEM_MESSAGES: ReadonlySet<string> = new Set([
   'claude-opus-5',
@@ -25,5 +27,5 @@ const ACCEPTS_SYSTEM_MESSAGES: ReadonlySet<string> = new Set([
 
 /** Whether `model` takes a system message in the message list on Anthropic. */
 export function anthropicAcceptsSystemMessages(model: string): boolean {
-  return ACCEPTS_SYSTEM_MESSAGES.has(model);
+  return ACCEPTS_SYSTEM_MESSAGES.has(model.replace(/^[ \n\r\t\v\0]+|[ \n\r\t\v\0]+$/g, '').replace(/-[0-9]{8}$/, ''));
 }

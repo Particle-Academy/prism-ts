@@ -16,6 +16,8 @@ import type { TextRequest } from '../../text/request.js';
 import type { TextResponse } from '../../text/response.js';
 import { Provider } from '../provider.js';
 import { buildRequestBody, buildStructuredBody } from './build-request-body.js';
+import { anthropicAcceptsSystemMessages } from './system-messages.js';
+import { CLEAR_AT_BETA } from './maps/message-map.js';
 import { parseTextResponse } from './parse-response.js';
 import { parseRateLimits } from './rate-limits.js';
 import { withoutTrailingSlashes } from '../../internal/url.js';
@@ -57,6 +59,11 @@ const DEFAULT_API_VERSION = '2023-06-01';
 export class Anthropic extends Provider {
   override readonly providerName = 'Anthropic';
 
+  /** Only on the models that take a mid-conversation system message. */
+  override acceptsSystemMessagesInConversation(model: string): boolean {
+    return anthropicAcceptsSystemMessages(model);
+  }
+
   readonly apiKey: string;
 
   readonly url: string;
@@ -93,7 +100,7 @@ export class Anthropic extends Provider {
     const response = await this.#transport({
       url: `${withoutTrailingSlashes(this.url)}/messages`,
       method: 'POST',
-      headers: this.headers(),
+      headers: this.headers(body),
       body: canonicalJson(body),
       clientOptions: request.clientOptions(),
     });
@@ -118,11 +125,12 @@ export class Anthropic extends Provider {
    * hallucinating.
    */
   override async *stream(request: TextRequest): AsyncGenerator<StreamEvent> {
+    const body = buildRequestBody(request, this.defaultThinkingBudget);
     const response = await this.#streamTransport({
       url: `${withoutTrailingSlashes(this.url)}/messages`,
       method: 'POST',
-      headers: { ...this.headers(), Accept: 'text/event-stream' },
-      body: canonicalJson({ ...buildRequestBody(request, this.defaultThinkingBudget), stream: true }),
+      headers: { ...this.headers(body), Accept: 'text/event-stream' },
+      body: canonicalJson({ ...body, stream: true }),
       clientOptions: request.clientOptions(),
     });
 
@@ -160,8 +168,10 @@ export class Anthropic extends Provider {
    * Anthropic authenticates with `x-api-key`, not a bearer token.
    *
    * Optional headers are OMITTED rather than sent empty when unconfigured.
+   * When `body` holds a system message with `clear_at`, its beta is added to
+   * `anthropic-beta` (once).
    */
-  headers(): Record<string, string> {
+  headers(body?: JsonObject): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'anthropic-version': this.apiVersion,
@@ -171,12 +181,19 @@ export class Anthropic extends Provider {
       headers['x-api-key'] = this.apiKey;
     }
 
-    if (this.betaFeatures !== null && this.betaFeatures !== '') {
-      headers['anthropic-beta'] = this.betaFeatures;
+    const betas = this.betaFeatures !== null && this.betaFeatures !== '' ? [this.betaFeatures] : [];
+    if (body !== undefined && needsClearAtBeta(body) && !betas.join(',').split(',').map((beta) => beta.trim()).includes(CLEAR_AT_BETA)) betas.push(CLEAR_AT_BETA);
+    if (betas.length > 0) {
+      headers['anthropic-beta'] = betas.join(',');
     }
 
     return headers;
   }
+}
+
+/** Whether a built body holds a system message with `clear_at`. */
+function needsClearAtBeta(body: JsonObject): boolean {
+  return Array.isArray(body.messages) && body.messages.some((item) => isJsonObject(item) && item.role === 'system' && 'clear_at' in item);
 }
 
 function describeHttpFailure(provider: string, status: number, body: unknown): string {

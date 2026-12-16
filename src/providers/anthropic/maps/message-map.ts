@@ -11,7 +11,7 @@ import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAtt
 import { ToolCall } from '../../../value-objects/tool-call.js';
 import { CacheStability } from '../../../enums.js';
 import type { CacheMarkOrigin } from '../cache-control.js';
-import { UNCACHEABLE_TYPES, cacheControlOf, markFinalBlock } from '../cache-control.js';
+import { UNCACHEABLE_TYPES, cacheControlOf, hintCacheControl, markFinalBlock } from '../cache-control.js';
 
 /** How a request's messages are mapped beyond the messages themselves. */
 export interface MessageMapOptions {
@@ -87,11 +87,9 @@ export function mapMessagesWithMarks(messages: readonly Message[], options: Mess
         // A system message in the list is sent as a mid-conversation system
         // message only where the model takes one; elsewhere it is refused, as
         // it always was. Demoting it to a user turn would change what the
-        // model was told. An empty one says nothing and is left out, as an
-        // empty system prompt is.
+        // model was told.
         if (options.systemInMessages !== true) throw PrismError.unknownMessageType('a system message in the message list; pass it as a system prompt');
-        if (message.content === '') break;
-        const item: JsonObject = { role: 'system', content: [{ type: 'text', text: message.content }] };
+        const item = mapSystemInConversation(message);
         systemItems.add(item);
         items.push(item);
         break;
@@ -126,6 +124,35 @@ export function mapMessagesWithMarks(messages: readonly Message[], options: Mess
 
   return { items, origins: placeMarks(messages, items, contributed, options) };
 }
+
+/**
+ * A system message in the message list, as Anthropic takes it: its text as one
+ * block, and `clear_at` when its `clearAt` provider option asks for it (shown
+ * for one turn, then kept in the transcript cleared). Refused, as in the
+ * reference, when empty, when it asks for a cache mark (no mark is ever placed
+ * on one: a cleared one cannot carry one, and its cache hint only ends a
+ * stable prefix), or when `clearAt` is anything but `next_user_message`.
+ *
+ * @throws PrismError code `invalid_system_message`
+ */
+function mapSystemInConversation(message: SystemMessage): JsonObject {
+  if (message.content === '') throw PrismError.invalidSystemMessage('it is empty');
+  if (cacheControlOf(message) !== null) throw PrismError.invalidSystemMessage('a system message in the list carries no cache mark');
+  const clearAt = message.providerOptions('clearAt');
+  if (clearAt !== undefined && clearAt !== null && clearAt !== CLEAR_AT) throw PrismError.invalidSystemMessage(`clearAt must be ${CLEAR_AT}`);
+
+  return {
+    role: 'system',
+    content: [{ type: 'text', text: message.content }],
+    ...(clearAt === CLEAR_AT ? { clear_at: CLEAR_AT } : {}),
+  };
+}
+
+/** The one `clear_at` Anthropic takes. */
+const CLEAR_AT = 'next_user_message';
+
+/** The beta a system message with `clear_at` needs. */
+export const CLEAR_AT_BETA = 'mid-conversation-system-clear-at-2026-08-21';
 
 /**
  * The placement rule for a system message in the message list, checked on the
@@ -256,7 +283,7 @@ function derivedBreakpoint(messages: readonly Message[], contributed: ReadonlyMa
   if (found === null) return null;
   const ttl = messages[found]!.cacheTtl();
 
-  return { index: found, control: ttl === null ? { type: 'ephemeral' } : { type: 'ephemeral', ttl } };
+  return { index: found, control: hintCacheControl(ttl) };
 }
 
 /**
@@ -343,17 +370,47 @@ function sameInput(stored: JsonValue | undefined, input: JsonObject): boolean {
  * either way: an empty text block is refused by Anthropic.
  */
 export function mapSystem(systemPrompts: readonly SystemMessage[]): string | JsonObject[] | null {
+  return mapSystemWithMarks(systemPrompts).system;
+}
+
+/**
+ * {@link mapSystem}, with the system prompts' cache hints applied: one DERIVED
+ * mark on the last stable prompt before the first volatile one, as for
+ * messages, unless that prompt carries its own mark. A derived mark sends the
+ * prompts as blocks too.
+ *
+ * @throws PrismError code `unknown_message_type`
+ */
+export function mapSystemWithMarks(systemPrompts: readonly SystemMessage[]): { system: string | JsonObject[] | null; origins: Map<JsonObject, CacheMarkOrigin> } {
   refuseNonSystemPrompts(systemPrompts);
+  const origins = new Map<JsonObject, CacheMarkOrigin>();
   const prompts = systemPrompts.filter((prompt) => prompt.content !== '');
 
-  if (prompts.length === 0) return null;
+  if (prompts.length === 0) return { system: null, origins };
 
-  if (!prompts.some((prompt) => cacheControlOf(prompt) !== null)) return prompts.map((prompt) => prompt.content).join('\n\n');
+  let derived: SystemMessage | null = null;
+  for (const prompt of prompts) {
+    const stability = prompt.cacheStability();
+    if (stability === CacheStability.Volatile) break;
+    if (stability === CacheStability.Stable) derived = prompt;
+  }
+  if (derived !== null && cacheControlOf(derived) !== null) derived = null;
 
-  return prompts.map((prompt) => {
+  if (derived === null && !prompts.some((prompt) => cacheControlOf(prompt) !== null)) {
+    return { system: prompts.map((prompt) => prompt.content).join('\n\n'), origins };
+  }
+
+  const system = prompts.map((prompt) => {
+    if (prompt === derived) {
+      const block: JsonObject = { type: 'text', text: prompt.content, cache_control: hintCacheControl(prompt.cacheTtl()) };
+      origins.set(block, 'derived');
+      return block;
+    }
     const control = cacheControlOf(prompt);
     return control === null ? { type: 'text', text: prompt.content } : { type: 'text', text: prompt.content, cache_control: control };
   });
+
+  return { system, origins };
 }
 
 function mapAssistantMessage(
