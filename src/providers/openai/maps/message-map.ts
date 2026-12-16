@@ -7,7 +7,7 @@ import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-re
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
 import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
+import { refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
 /**
@@ -35,6 +35,7 @@ export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
+  refuseNonSystemPrompts(systemPrompts);
   refuseReservedAttributes(messages);
   refuseInvalidToolCallIds(messages);
   refuseSharedToolCallIds(messages);

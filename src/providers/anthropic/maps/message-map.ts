@@ -7,7 +7,7 @@ import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
+import { refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
 
 /**
@@ -48,6 +48,10 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
     if (message?.type === 'tool_result') for (const result of message.toolResults) named.add(result.toolCallId);
   }
 
+  // Every tool_use sent with input {} in place of input that could not be
+  // sent, with the call (or stored input) it stands in for.
+  const standIns = new Map<JsonObject, ToolCall>();
+
   for (const [index, message] of replayable.entries()) {
     switch (message.type) {
       case 'system':
@@ -67,7 +71,7 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items, answeredAfter[index] ?? new Set());
+        mapAssistantMessage(message, items, answeredAfter[index] ?? new Set(), messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns);
         break;
       case 'tool_result':
         mapToolResultMessage(message, items);
@@ -78,8 +82,37 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
   }
 
   refuseDuplicateIds(items);
+  refuseUnansweredStandIns(items, standIns);
 
   return items;
+}
+
+/**
+ * The pairing checked on the request BUILT, as Anthropic will pair it: a
+ * tool_use sent with input {} in place of input that could not be sent must
+ * be answered by a tool_result naming its id in a later user message, before
+ * any later tool_use with that id. Otherwise the request is refused, whatever
+ * the conversation said.
+ *
+ * @throws PrismError code `malformed_tool_call_arguments`
+ */
+function refuseUnansweredStandIns(items: readonly JsonObject[], standIns: ReadonlyMap<JsonObject, ToolCall>): void {
+  const blocksOf = (item: JsonObject | undefined): JsonObject[] => (item !== undefined && Array.isArray(item.content) ? item.content.filter(isJsonObject) : []);
+  for (const [block, source] of standIns) {
+    const at = items.findIndex((item) => blocksOf(item).includes(block));
+    let answered = false;
+    for (let index = at + 1; index < items.length && !answered; index += 1) {
+      const item = items[index]!;
+      const blocks = blocksOf(item);
+      if (item.role === 'user' && blocks.some((other) => other.type === 'tool_result' && other.tool_use_id === block.id)) answered = true;
+      else if (blocks.some((other) => other.type === 'tool_use' && other.id === block.id)) break;
+    }
+    if (at === -1 || !answered) {
+      // Reading the arguments throws the precise refusal.
+      source.parsedArguments();
+      throw PrismError.malformedToolCallArguments(source.name);
+    }
+  }
 }
 
 /**
@@ -138,19 +171,36 @@ function sameInput(stored: JsonValue | undefined, input: JsonObject): boolean {
  * and the bytes are the contract.
  */
 export function mapSystem(systemPrompts: readonly SystemMessage[]): string | null {
+  refuseNonSystemPrompts(systemPrompts);
   const parts = systemPrompts.map((prompt) => prompt.content).filter((content) => content !== '');
 
   return parts.length > 0 ? parts.join('\n\n') : null;
 }
 
-function mapAssistantMessage(message: AssistantMessage, items: JsonObject[], answered: ReadonlySet<string>): void {
+function mapAssistantMessage(
+  message: AssistantMessage,
+  items: JsonObject[],
+  answered: ReadonlySet<string>,
+  sources: readonly ToolCall[],
+  standIns: Map<JsonObject, ToolCall>,
+): void {
+  // The call each of the message's calls stands for, as given (before an
+  // answered call's unusable arguments were replaced by none).
+  const standIn = (block: JsonObject, at: number): void => {
+    const source = sources[at];
+    if (source !== undefined && source.hasMalformedArguments()) standIns.set(block, source);
+  };
   const replay = message.additionalContent.content_blocks;
   if (Array.isArray(replay)) {
     // A stored tool_use input that could not be sent as written (one a call's
     // arguments would refuse) is replayed as {} once answered on the wire, the
     // same replay every other path sends for an answered call with unusable
     // arguments; unanswered, it is refused.
-    const content: JsonValue[] = replayContentBlocks(replay).map((block) => replayableToolUse(block, answered));
+    const content: JsonValue[] = replayContentBlocks(replay).map((block) => {
+      const sent = replayableToolUse(block, answered);
+      if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
+      return sent;
+    });
     // The blocks are replayed as stored, but they need not hold the turn's
     // tool calls: parse-response stores them without tool_use, and blocks
     // ahead of a fallback block are not replayed. Every call not already a
@@ -163,11 +213,13 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonObject[], ans
     // the call is appended, and the duplicate check then decides whether the
     // request can be sent.
     const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
-    for (const toolCall of message.toolCalls) {
+    for (const [at, toolCall] of message.toolCalls.entries()) {
       const input = toolCall.parsedArguments();
       const found = unclaimed.findIndex((block) => block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, input));
-      if (found !== -1) { unclaimed.splice(found, 1); continue; }
-      content.push({ type: 'tool_use', id: toolCall.id, name: toolCall.name, input });
+      if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
+      const block: JsonObject = { type: 'tool_use', id: toolCall.id, name: toolCall.name, input };
+      standIn(block, at);
+      content.push(block);
     }
     if (content.length > 0) items.push({ role: 'assistant', content });
     return;
@@ -191,8 +243,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonObject[], ans
     content.push({ type: 'text', text: message.content });
   }
 
-  for (const toolCall of message.toolCalls) {
-    content.push({
+  for (const [at, toolCall] of message.toolCalls.entries()) {
+    const block: JsonObject = {
       type: 'tool_use',
       // The CALL id. Anthropic echoes it back on the matching tool_result, and
       // a mismatch here is rejected rather than ignored.
@@ -201,7 +253,9 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonObject[], ans
       // An OBJECT, not a JSON string. The Responses API takes a document nested
       // inside a document; Anthropic takes the arguments themselves.
       input: toolCall.parsedArguments(),
-    });
+    };
+    standIn(block, at);
+    content.push(block);
   }
 
   // An assistant turn with neither text nor tool calls contributes nothing —

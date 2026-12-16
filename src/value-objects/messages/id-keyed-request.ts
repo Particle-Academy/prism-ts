@@ -1,6 +1,7 @@
 import type { JsonObject } from '../../json.js';
 import type { Message, SystemMessage } from './index.js';
-import { refuseReservedAttributes } from './message-attributes.js';
+import { refuseNonSystemPrompts, refuseReservedAttributes } from './message-attributes.js';
+import { refuseInvalidToolCallIds } from './tool-call-ids.js';
 import { replayableMessages } from './replayable-messages.js';
 
 /**
@@ -16,6 +17,11 @@ import { replayableMessages } from './replayable-messages.js';
  * assistant message holding the id. A request where it does not is refused,
  * whatever the conversation said.
  *
+ * Ids are compared as they are serialised in the request, and an id that is
+ * not a string is refused before anything is built, as on every provider.
+ *
+ * @throws PrismError code `unknown_message_type`
+ * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `reserved_message_attribute`
  * @throws PrismError code `malformed_tool_call_arguments`
  */
@@ -24,7 +30,9 @@ export function buildIdKeyedMessages(
   systemPrompts: readonly SystemMessage[],
   mapMessage: (message: Message) => JsonObject[],
 ): JsonObject[] {
+  refuseNonSystemPrompts(systemPrompts);
   refuseReservedAttributes(messages);
+  refuseInvalidToolCallIds(messages);
   const built: JsonObject[] = systemPrompts.flatMap(mapMessage);
   const standIns: { message: JsonObject; call: JsonObject; source: Message & { type: 'assistant' }; at: number }[] = [];
 
@@ -52,14 +60,18 @@ export function buildIdKeyedMessages(
 
 /** Whether a tool message answers `call` (sent in `message`) on an id-keyed wire. */
 function answeredOnWire(built: readonly JsonObject[], message: JsonObject, call: JsonObject): boolean {
+  // Ids as the request serialises them: distinct values that serialise alike
+  // (null and NaN, two equal objects) are one id on the wire.
+  const wire = (value: unknown): string | undefined => JSON.stringify(value);
+  const id = wire(call.id);
   const named = (candidate: JsonObject): boolean => Array.isArray(candidate.tool_calls)
-    && candidate.tool_calls.some((other) => other !== null && typeof other === 'object' && !Array.isArray(other) && other.id === call.id);
+    && candidate.tool_calls.some((other) => other !== null && typeof other === 'object' && !Array.isArray(other) && wire(other.id) === id);
   const calls = message.tool_calls as JsonObject[];
-  if (calls.filter((other) => other.id === call.id).length !== 1) return false;
+  if (id === undefined || calls.filter((other) => wire(other.id) === id).length !== 1) return false;
 
   for (let index = built.indexOf(message) + 1; index < built.length; index += 1) {
     const next = built[index]!;
-    if (next.role === 'tool' && next.tool_call_id === call.id) return true;
+    if (next.role === 'tool' && wire(next.tool_call_id) === id) return true;
     if (next.role === 'assistant' && named(next)) return false;
   }
 

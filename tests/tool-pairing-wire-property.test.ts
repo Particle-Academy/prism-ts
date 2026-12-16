@@ -13,14 +13,15 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // G-416 wire property: a second, independent check of tool-call pairing, on
 // OpenAI Responses and Anthropic.
 //
-// The oracle here never re-derives the mapper's pairing rule. It knows only
-// what the conversation means (which call each result answers: the call whose
-// id it names, by name and arguments) and reads the request that was SENT.
+// The oracle here never re-derives the mapper's pairing rule, and never reads
+// the generator's intent. It knows only what each result's own fields can
+// name (the calls with the id it names, narrowed by its result id to those
+// that id can be a key of) and reads the request that was SENT.
 //
 // OpenAI Responses:
 //   - no two function_calls, and no two outputs, share a call_id;
 //   - each output is sent under a function_call with the same name and
-//     arguments as the call its result answers, and a result answering no
+//     arguments as a call its result's fields name, and a result naming no
 //     call of the request is never sent under a function_call;
 //   - no call (by name and arguments) and no result is dropped.
 // Anthropic, judging a result by the id it names:
@@ -118,8 +119,8 @@ const INJECTIONS: JsonObject[] = [
 
 /** A drawn call. `args` is what it must be sent with once answered: {} for a call whose arguments are malformed. */
 interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; malformed: boolean; stored: boolean; storedCallId: string | null }
-/** A result as the conversation means it: its content, the id it names, and the call it answers (null for none). */
-interface Truth { content: string; toolCallId: string; call: Drawn | null }
+/** A result as sent: its content, and the id and result id it carries. Which call it answers is read from these fields alone. */
+interface Truth { content: string; toolCallId: string; resultId: string | null }
 
 describe('G-416 wire property: what is sent pairs every result with its own call', () => {
   const seed = setting('PRISM_WIRE_PROPERTY_SEED', DEFAULT_SEED);
@@ -231,12 +232,12 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           // Now and then, a call no result answers.
           if (!clean && rnd() < 0.15) return [];
           const content = `res ${i}.${step}.${k}`;
-          truth.push({ content, toolCallId: drawn.call.id, call: drawn });
           let rid: string | null;
           if (drawn.shape === 'resp') rid = rnd() < 0.7 ? drawn.call.resultId : null;
           else if (drawn.shape === 'itemid' && drawn.stored && items.length > 0) rid = rnd() < 0.5 ? drawn.storedCallId : null;
           else rid = null;
           if (!clean && rnd() < 0.15) rid = pick([...POOL, null]);
+          truth.push({ content, toolCallId: drawn.call.id, resultId: rid });
           return [new ToolResult(drawn.call.id, drawn.name, drawn.args, content, rid)];
         });
         if (!clean && rnd() < 0.25) {
@@ -245,8 +246,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           const content = `stray ${i}.${step}`;
           const target = rnd() < 0.5 ? pick(calls) : null;
           const toolCallId = target === null ? fresh('ghost_') : target.call.id;
-          truth.push({ content, toolCallId, call: target });
-          results.push(new ToolResult(toolCallId, target?.name ?? 'f', target?.args ?? {}, content, pick([...POOL, null, fresh('gr_')])));
+          const rid = pick([...POOL, null, fresh('gr_')]);
+          truth.push({ content, toolCallId, resultId: rid });
+          results.push(new ToolResult(toolCallId, target?.name ?? 'f', target?.args ?? {}, content, rid));
         }
         messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
         allCalls.push(...calls);
@@ -270,10 +272,17 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         stats.sent += 1;
         if (clean) stats.cleanSent += 1;
         if (storedMalformed) stats.storedMalformedSent += 1;
-        // Ground truth: a malformed call no result answers cannot be sent at
-        // all; sending the request means it went out with made-up arguments.
-        const unansweredMalformed = allCalls.filter((drawn) => drawn.malformed && !truth.some((t) => t.call === drawn));
-        if (unansweredMalformed.length > 0) fails.push(`${at} ${provider}: sent although a malformed call no result answers is in it`);
+        // The calls a result's own fields can name: those with the id it
+        // names, narrowed, when it carries a result id, to those that id can
+        // be a key of (the call's result id, its id, or the call_id of the
+        // stored item holding it). Never the generator's intent: a stray
+        // result id can make a result name another call than the one drawn.
+        const namedBy = (t: Truth): Drawn[] => {
+          const named = allCalls.filter((drawn) => drawn.call.id === t.toolCallId);
+          if (t.resultId === null) return named;
+          const narrowed = named.filter((drawn) => [drawn.call.resultId, drawn.call.id, drawn.stored ? drawn.storedCallId : null].includes(t.resultId));
+          return narrowed.length > 0 ? narrowed : named;
+        };
         if (provider === 'openai') {
           const input = out.body.input as JsonObject[];
           const calls = input.filter((item) => item.type === 'function_call');
@@ -287,14 +296,15 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             const answers = truth.find((t) => t.content === output.output);
             const call = calls.find((item) => item.call_id === output.call_id);
             if (answers === undefined) { fails.push(`${at} openai: an output no result produced`); continue; }
-            if (answers.call === null) {
-              if (call !== undefined) fails.push(`${at} openai: ${String(output.output)}, answering no call, sent under ${text(call)}`);
+            const named = namedBy(answers);
+            if (named.length === 0) {
+              if (call !== undefined) fails.push(`${at} openai: ${String(output.output)}, naming no call, sent under ${text(call)}`);
               continue;
             }
             if (call === undefined) { fails.push(`${at} openai: ${String(output.output)} sent under no function_call`); continue; }
-            if (!isCall(call.name, argsOf(call), answers.call)) fails.push(`${at} openai: ${String(output.output)} paired with a DIFFERENT call ${text(call)}`);
+            if (!named.some((drawn) => isCall(call.name, argsOf(call), drawn))) fails.push(`${at} openai: ${String(output.output)} paired with a call its fields do not name ${text(call)}`);
           }
-          for (const drawn of allCalls) if (!unansweredMalformed.includes(drawn) && !calls.some((item) => isCall(item.name, argsOf(item), drawn))) fails.push(`${at} openai: a call was dropped`);
+          for (const drawn of allCalls) if (!calls.some((item) => isCall(item.name, argsOf(item), drawn))) fails.push(`${at} openai: a call was dropped`);
           // Arguments sent as {} stand in for ones that could not be parsed: only
           // a function_call an output is sent under, after it, may carry them.
           for (const item of calls) if (argsOf(item) === '{}' && !outputs.some((output) => output.call_id === item.call_id && input.indexOf(output) > input.indexOf(item))) fails.push(`${at} openai: ${text(item)} sent with {} though no output answers it`);
@@ -317,7 +327,6 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (use === undefined || !named.some((drawn) => isCall(use.name, text(use.input), drawn))) fails.push(`${at} anthropic: ${String(result.content)} paired with ${text(use ?? null)}, not a call with the id it names`);
           }
           for (const drawn of allCalls) {
-            if (unansweredMalformed.includes(drawn)) continue;
             if (!uses.some((block) => block.id === drawn.call.id && isCall(block.name, text(block.input), drawn))) fails.push(`${at} anthropic: a call was dropped`);
           }
           for (const t of truth) if (!results.some((result) => result.content === t.content)) fails.push(`${at} anthropic: a result was dropped`);

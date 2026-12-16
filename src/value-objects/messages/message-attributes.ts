@@ -1,5 +1,5 @@
 import { PrismError } from '../../errors.js';
-import type { Message } from './index.js';
+import type { Message, SystemMessage } from './index.js';
 
 /**
  * The fields a message's additional attributes may never set: the ones every
@@ -22,6 +22,20 @@ const RESERVED = new Set([
   'input',
   'output',
 ]);
+
+/**
+ * Refuses anything but a system message in the system-prompt slot. That slot
+ * is mapped ahead of the conversation and outside its checks, so a user,
+ * assistant or tool-result message there (only reachable past the types)
+ * could carry attributes or tool calls no pairing check ever saw.
+ *
+ * @throws PrismError code `unknown_message_type`
+ */
+export function refuseNonSystemPrompts(systemPrompts: readonly SystemMessage[]): void {
+  for (const prompt of systemPrompts as readonly { type?: unknown }[]) {
+    if (prompt?.type !== 'system') throw PrismError.unknownMessageType(`${typeof prompt?.type === 'string' ? `a ${prompt.type}` : 'a non-system'} message among the system prompts; pass it in the message list`);
+  }
+}
 
 /**
  * Refuses a message whose additional attributes set a reserved field, before
