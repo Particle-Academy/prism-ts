@@ -44,7 +44,7 @@ export function replayableMessages(messages: readonly Message[]): Message[] {
     const toolCalls = message.toolCalls.map((call) => (answered.has(call) ? call.withoutMalformedArguments() : call));
 
     if (toolCalls.some((call, position) => call !== message.toolCalls[position])) {
-      replayable[index] = new AssistantMessage(message.content, toolCalls, message.additionalContent, message.toolApprovalRequests);
+      replayable[index] = message.carryOptionsTo(new AssistantMessage(message.content, toolCalls, message.additionalContent, message.toolApprovalRequests));
     }
   }
 

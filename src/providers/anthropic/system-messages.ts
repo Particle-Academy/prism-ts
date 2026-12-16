@@ -1,0 +1,29 @@
+/**
+ * The Anthropic models that take a system message in the message list (a
+ * mid-conversation system message). Any other model answers one with a 400
+ * (`role 'system' is not supported on this model`), so a system message in
+ * the list is refused locally for it, as it always was.
+ *
+ * Exact model ids only: a dated, prefixed or unknown id is not assumed to take
+ * one, since a wrong yes costs a failed request and a wrong no only keeps the
+ * refusal this port has always made. Claude Sonnet 5 is left out on purpose:
+ * Anthropic's documentation omits it. So is Claude Opus 4.8, which does take
+ * one: models numbered 4 are retired in this ecosystem.
+ */
+const ACCEPTS_SYSTEM_MESSAGES: ReadonlySet<string> = new Set([
+  'claude-opus-5',
+  'claude-opus-5-5',
+  'claude-sonnet-5-5',
+  'claude-haiku-5-5',
+  'claude-fable-5',
+  'claude-fable-5-1',
+  'claude-fable-5-2',
+  'claude-mythos-5',
+  'claude-mythos-5-1',
+  'claude-mythos-5-2',
+]);
+
+/** Whether `model` takes a system message in the message list on Anthropic. */
+export function anthropicAcceptsSystemMessages(model: string): boolean {
+  return ACCEPTS_SYSTEM_MESSAGES.has(model);
+}

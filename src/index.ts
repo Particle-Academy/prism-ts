@@ -3,7 +3,7 @@ export { Prism } from './prism.js';
 export { PrismError, PrismUrlRefused } from './errors.js';
 export type { PrismErrorCode, PrismErrorOptions, UrlRefusalCode } from './errors.js';
 
-export { FinishReason, StructuredMode, ToolChoice, finishReasonFromValue, toolChoiceFromName } from './enums.js';
+export { CacheStability, FinishReason, StructuredMode, ToolChoice, finishReasonFromValue, toolChoiceFromName } from './enums.js';
 
 export { Tool } from './tool.js';
 export type { ToolHandler } from './tool.js';

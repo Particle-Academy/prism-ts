@@ -9,6 +9,26 @@ import { replayableMessages } from '../../../value-objects/messages/replayable-m
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
+import { CacheStability } from '../../../enums.js';
+import type { CacheMarkOrigin } from '../cache-control.js';
+import { UNCACHEABLE_TYPES, cacheControlOf, markFinalBlock } from '../cache-control.js';
+
+/** How a request's messages are mapped beyond the messages themselves. */
+export interface MessageMapOptions {
+  /**
+   * Whether the model takes a system message in the message list. Without it a
+   * system message there is refused, as it always was.
+   */
+  readonly systemInMessages?: boolean;
+  /** The request's `tool_result_cache_type`: a mark on the last tool result, as in the reference. */
+  readonly toolResultCacheType?: JsonValue | undefined;
+}
+
+/** The messages mapped, and the marks placed on them that may be dropped. */
+export interface MappedMessages {
+  readonly items: JsonObject[];
+  readonly origins: Map<JsonObject, CacheMarkOrigin>;
+}
 
 /**
  * Map messages onto Anthropic's `messages` array.
@@ -32,23 +52,50 @@ import { ToolCall } from '../../../value-objects/tool-call.js';
  * @throws PrismError code `reserved_message_attribute`
  * @throws PrismError code `unreplayable_stored_content`
  */
-export function mapMessages(messages: readonly Message[]): JsonValue[] {
+export function mapMessages(messages: readonly Message[], options: MessageMapOptions = {}): JsonValue[] {
+  return mapMessagesWithMarks(messages, options).items;
+}
+
+/**
+ * {@link mapMessages}, with the cache marks the messages ask for placed and the
+ * derived ones named, for the request's breakpoint check.
+ *
+ * @throws PrismError code `unknown_message_type`
+ * @throws PrismError code `misplaced_system_message`
+ * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `reserved_message_attribute`
+ * @throws PrismError code `unreplayable_stored_content`
+ */
+export function mapMessagesWithMarks(messages: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
   refuseReservedAttributes(messages);
   refuseInvalidToolCallIds(messages);
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
+  // The blocks each message put in the request, by its position.
+  const contributed = new Map<number, JsonValue[]>();
+  // Every system item this map built; any other is refused.
+  const systemItems = new Set<JsonObject>();
 
   // Every tool_use sent with input {} in place of input that could not be
   // sent, with the call (or stored input) it stands in for.
   const standIns = new Map<JsonObject, ToolCall>();
 
   for (const [index, message] of replayable.entries()) {
+    const before = items.length;
     switch (message.type) {
-      case 'system':
-        // Reaching here means a system message was passed as a MESSAGE rather
-        // than a system prompt. Anthropic has no system role, and silently
-        // demoting it to a user turn would change what the model was told.
-        throw PrismError.unknownMessageType('a system message in the message list; pass it as a system prompt');
+      case 'system': {
+        // A system message in the list is sent as a mid-conversation system
+        // message only where the model takes one; elsewhere it is refused, as
+        // it always was. Demoting it to a user turn would change what the
+        // model was told. An empty one says nothing and is left out, as an
+        // empty system prompt is.
+        if (options.systemInMessages !== true) throw PrismError.unknownMessageType('a system message in the message list; pass it as a system prompt');
+        if (message.content === '') break;
+        const item: JsonObject = { role: 'system', content: [{ type: 'text', text: message.content }] };
+        systemItems.add(item);
+        items.push(item);
+        break;
+      }
       case 'user':
         items.push({
           role: 'user',
@@ -64,17 +111,152 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
         mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns);
         break;
       case 'tool_result':
-        mapToolResultMessage(message, items);
+        contributed.set(index, mapToolResultMessage(message, items));
         break;
       default:
         throw PrismError.unknownMessageType(describeMessage(message));
     }
+    const added = items[before];
+    if (message.type !== 'tool_result' && items.length > before && added !== undefined && Array.isArray(added.content)) contributed.set(index, added.content);
   }
 
   refuseDuplicateIds(items);
   refuseUnansweredStandIns(items, standIns);
+  refuseMisplacedSystemMessages(items, systemItems);
 
-  return items;
+  return { items, origins: placeMarks(messages, items, contributed, options) };
+}
+
+/**
+ * The placement rule for a system message in the message list, checked on the
+ * request BUILT: it follows a user message (or an assistant turn ending in
+ * server tool use), and is the last message or is followed by an assistant
+ * turn. Anthropic answers any other placement with a 400. A system item this
+ * map did not build from a system message (none can be built today: every
+ * field that sets a role is refused before mapping) is refused too, as is any
+ * role but the three this map sends.
+ *
+ * @throws PrismError code `misplaced_system_message`
+ * @throws PrismError code `unknown_message_type`
+ */
+function refuseMisplacedSystemMessages(items: readonly JsonObject[], systemItems: ReadonlySet<JsonObject>): void {
+  for (const [at, item] of items.entries()) {
+    if (item.role !== 'system') {
+      if (item.role !== 'user' && item.role !== 'assistant') throw PrismError.unknownMessageType('a message with a role this provider is not sent');
+      continue;
+    }
+    if (!systemItems.has(item)) throw PrismError.unknownMessageType('a system message that was not given as one');
+    const previous = items[at - 1];
+    const next = items[at + 1];
+    const follows = previous !== undefined && (previous.role === 'user' || endsInServerToolUse(previous));
+    if (!follows || (next !== undefined && next.role !== 'assistant')) throw PrismError.misplacedSystemMessage();
+  }
+}
+
+function endsInServerToolUse(item: JsonObject): boolean {
+  if (item.role !== 'assistant' || !Array.isArray(item.content)) return false;
+  const last = item.content.at(-1);
+
+  return isJsonObject(last) && last.type === 'server_tool_use';
+}
+
+/**
+ * The cache marks a request's messages ask for, placed on the request built,
+ * after every pairing check has run on it (the checks find blocks by
+ * identity, and a marked block is a copy):
+ *
+ *   - a message's own `cacheType` (and `cacheTtl`), on its final block that can
+ *     carry one; a tool result's on its last result, as in the reference;
+ *   - `tool_result_cache_type`, on the last block of the last user turn that
+ *     opens with a tool result, as in the reference;
+ *   - one DERIVED mark from the messages' cache hints: on the last stable
+ *     message before the first volatile one, unless the block already carries
+ *     a mark. It is placed alongside the caller's own marks rather than
+ *     skipped, and is dropped first when the request has too many.
+ *
+ * A system message in the list carries no mark here.
+ *
+ * Returns the derived marks placed.
+ */
+function placeMarks(
+  messages: readonly Message[],
+  items: readonly JsonObject[],
+  contributed: ReadonlyMap<number, JsonValue[]>,
+  options: MessageMapOptions,
+): Map<JsonObject, CacheMarkOrigin> {
+  const origins = new Map<JsonObject, CacheMarkOrigin>();
+  const contentOf = (blocks: readonly JsonValue[]): JsonValue[] | undefined => {
+    const item = items.find((candidate) => Array.isArray(candidate.content) && blocks.some((block) => (candidate.content as JsonValue[]).includes(block)));
+    return item === undefined ? undefined : item.content as JsonValue[];
+  };
+  // Marking replaces a block with a copy, so a later mark on the same message
+  // looks for the copy.
+  const marked = new Map<JsonValue, JsonObject>();
+  const latest = (block: JsonValue): JsonValue => {
+    let now = block;
+    for (let next = marked.get(now); next !== undefined; next = marked.get(now)) now = next;
+    return now;
+  };
+  const current = (blocks: readonly JsonValue[]): JsonValue[] => blocks.map(latest);
+  const mark = (blocks: readonly JsonValue[], control: JsonObject): JsonObject | null => {
+    const now = current(blocks);
+    const content = contentOf(now);
+    if (content === undefined) return null;
+    const copy = markFinalBlock(content, control, now);
+    const replaced = now.find((block) => !content.includes(block));
+    if (copy !== null && replaced !== undefined) marked.set(replaced, copy);
+    return copy;
+  };
+
+  for (const [index, message] of messages.entries()) {
+    if (message.type === 'system') continue;
+    const blocks = contributed.get(index);
+    const control = cacheControlOf(message);
+    if (blocks !== undefined && control !== null) mark(message.type === 'tool_result' ? blocks.slice(-1) : blocks, control);
+  }
+
+  const toolResultType = options.toolResultCacheType;
+  if (toolResultType !== undefined && toolResultType !== null) {
+    const last = [...items].reverse().find((item) => item.role === 'user' && Array.isArray(item.content) && isJsonObject(item.content[0]) && item.content[0].type === 'tool_result');
+    const content = last?.content as JsonValue[] | undefined;
+    const final = content?.at(-1);
+    if (content !== undefined && isJsonObject(final)) {
+      const copy: JsonObject = { ...final, cache_control: { type: toolResultType } };
+      content[content.length - 1] = copy;
+      marked.set(final, copy);
+    }
+  }
+
+  const derived = derivedBreakpoint(messages, contributed);
+  if (derived !== null) {
+    const blocks = current(contributed.get(derived.index) ?? []);
+    const target = [...blocks].reverse().find((block) => isJsonObject(block) && !UNCACHEABLE_TYPES.includes(String(block.type)));
+    if (isJsonObject(target) && !('cache_control' in target)) {
+      const copy = mark(contributed.get(derived.index) ?? [], derived.control);
+      if (copy !== null) origins.set(copy, 'derived');
+    }
+  }
+
+  return origins;
+}
+
+/**
+ * The one breakpoint the messages' cache hints derive, as in the reference: on
+ * the last STABLE message that put content in the request before the first
+ * VOLATILE one. Nothing when a volatile message comes first, since there is no
+ * stable prefix to cache. A system message in the list is never the target.
+ */
+function derivedBreakpoint(messages: readonly Message[], contributed: ReadonlyMap<number, JsonValue[]>): { index: number; control: JsonObject } | null {
+  let found: number | null = null;
+  for (const [index, message] of messages.entries()) {
+    const stability = message.cacheStability();
+    if (stability === CacheStability.Volatile) break;
+    if (stability === CacheStability.Stable && message.type !== 'system' && (contributed.get(index)?.length ?? 0) > 0) found = index;
+  }
+  if (found === null) return null;
+  const ttl = messages[found]!.cacheTtl();
+
+  return { index: found, control: ttl === null ? { type: 'ephemeral' } : { type: 'ephemeral', ttl } };
 }
 
 /**
@@ -153,15 +335,25 @@ function sameInput(stored: JsonValue | undefined, input: JsonObject): boolean {
 /**
  * The top-level `system` field, or null when there is nothing to say.
  *
- * Several system prompts join with a blank line between them. Anthropic accepts
- * an array of blocks here too, but a joined string is what the reference sends
- * and the bytes are the contract.
+ * Several system prompts join with a blank line between them, the bytes this
+ * port has always sent. When any prompt asks for a cache mark (`cacheType`,
+ * `cacheTtl`) they go as an array of text blocks instead, one per prompt, as
+ * in the reference, so that the mark sits on that prompt's block and the
+ * prompts after it stay outside the cached prefix. Empty prompts are left out
+ * either way: an empty text block is refused by Anthropic.
  */
-export function mapSystem(systemPrompts: readonly SystemMessage[]): string | null {
+export function mapSystem(systemPrompts: readonly SystemMessage[]): string | JsonObject[] | null {
   refuseNonSystemPrompts(systemPrompts);
-  const parts = systemPrompts.map((prompt) => prompt.content).filter((content) => content !== '');
+  const prompts = systemPrompts.filter((prompt) => prompt.content !== '');
 
-  return parts.length > 0 ? parts.join('\n\n') : null;
+  if (prompts.length === 0) return null;
+
+  if (!prompts.some((prompt) => cacheControlOf(prompt) !== null)) return prompts.map((prompt) => prompt.content).join('\n\n');
+
+  return prompts.map((prompt) => {
+    const control = cacheControlOf(prompt);
+    return control === null ? { type: 'text', text: prompt.content } : { type: 'text', text: prompt.content, cache_control: control };
+  });
 }
 
 function mapAssistantMessage(
@@ -184,6 +376,7 @@ function mapAssistantMessage(
     // only if the request built answers it.
     const stored = replayContentBlocks(replay);
     refuseAmbiguousStoredContent(stored);
+    refuseRoleKeys(stored);
     const content: JsonValue[] = stored.map((block) => {
       const sent = replayableToolUse(block);
       if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
@@ -225,6 +418,7 @@ function mapAssistantMessage(
     const thinking = message.additionalContent.thinking_blocks;
     if (!thinking.every((block) => isJsonObject(block) && (block.type === 'thinking' || block.type === 'redacted_thinking'))) throw PrismError.unreplayableStoredContent();
     refuseAmbiguousStoredContent(thinking.filter(isJsonObject));
+    refuseRoleKeys(thinking.filter(isJsonObject));
     content.push(...thinking);
   } else if (typeof thinking === 'string' && typeof signature === 'string') {
     content.push({ type: 'thinking', thinking, signature });
@@ -265,7 +459,7 @@ function mapAssistantMessage(
  * Appended to the previous turn when that turn is already a user turn, because
  * Anthropic requires roles to alternate and two user turns in a row is a 400.
  */
-function mapToolResultMessage(message: ToolResultMessage, items: JsonObject[]): void {
+function mapToolResultMessage(message: ToolResultMessage, items: JsonObject[]): JsonValue[] {
   const blocks: JsonValue[] = message.toolResults.map((toolResult) => ({
     type: 'tool_result',
     tool_use_id: toolResult.toolCallId,
@@ -273,7 +467,7 @@ function mapToolResultMessage(message: ToolResultMessage, items: JsonObject[]): 
   }));
 
   if (blocks.length === 0) {
-    return;
+    return blocks;
   }
 
   const previous = items[items.length - 1];
@@ -281,10 +475,24 @@ function mapToolResultMessage(message: ToolResultMessage, items: JsonObject[]): 
   if (previous !== undefined && previous.role === 'user' && Array.isArray(previous.content)) {
     previous.content = [...previous.content, ...blocks];
 
-    return;
+    return blocks;
   }
 
   items.push({ role: 'user', content: blocks });
+
+  return blocks;
+}
+
+/**
+ * A stored Anthropic block never carries a `role`: roles belong to messages,
+ * and a block holding one is no block Anthropic sent. Refused, so that stored
+ * content cannot read as a message (a system one included) to anything
+ * reading the request.
+ *
+ * @throws PrismError code `unreplayable_stored_content`
+ */
+function refuseRoleKeys(blocks: readonly JsonObject[]): void {
+  if (blocks.some((block) => Object.hasOwn(block, 'role'))) throw PrismError.unreplayableStoredContent();
 }
 
 /** A tool's return value as text. Objects are canonicalised, not inspected. */
