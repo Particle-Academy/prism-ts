@@ -1406,3 +1406,206 @@ describe('the bfa737d audit: an answer belongs to its own turn', () => {
     });
   }
 });
+
+describe('the 02a47ed audit: a call is answered only by what the wire carries', () => {
+  // Anthropic, Mistral and OpenAI Chat Completions pair a result with its call
+  // by id alone (tool_use_id, tool_call_id): no result id is sent, so none may
+  // decide which call is answered. OpenAI Responses pairs on call_id, which
+  // is the result id when there is one. A stored tool_use or function_call
+  // with malformed arguments is sent with {} only when a result answers it on
+  // that wire, and refused otherwise. Every refusal sends nothing.
+  type Route = 'openai' | 'anthropic' | 'mistral' | 'chat_completions';
+  const CHAT_BODY = { id: 'chatcmpl-1', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+  const BAD = '{bad';
+
+  async function send(route: Route, messages: Message[]): Promise<{ code: string | null; requests: number; body: JsonObject }> {
+    const sent: HttpRequest[] = [];
+    const transport: HttpTransport = (request) => {
+      sent.push(request);
+      const body = (route === 'chat_completions' ? CHAT_BODY : RESPONSES[route]) as JsonObject;
+      return Promise.resolve({ status: 200, headers: {}, body, rawBody: JSON.stringify(body) });
+    };
+    const pending = route === 'chat_completions'
+      ? Prism.text().using('openai', 'm', { apiKey: 'sk-test', url: 'https://llm.example.test/v1', apiFormat: 'chat_completions', transport })
+      : Prism.text().using(route, 'm', { transport });
+    try {
+      await pending.withMessages(messages).asText();
+    } catch (error) {
+      return { code: error instanceof PrismError ? error.code : String(error), requests: sent.length, body: {} };
+    }
+    return { code: null, requests: sent.length, body: JSON.parse(String(sent[0]?.body)) as JsonObject };
+  }
+
+  /** The arguments of every call sent, in order, as each wire carries them. */
+  const sentArguments = (route: Route, body: JsonObject): unknown[] => {
+    if (route === 'openai') return (body.input as JsonObject[]).filter((item) => item.type === 'function_call').map((item) => item.arguments);
+    if (route === 'anthropic') {
+      return (body.messages as JsonObject[]).flatMap((message) => (Array.isArray(message.content) ? message.content as JsonObject[] : []))
+        .filter((block) => block.type === 'tool_use').map((block) => block.input);
+    }
+    return (body.messages as JsonObject[]).filter((message) => Array.isArray(message.tool_calls))
+      .flatMap((message) => (message.tool_calls as JsonObject[]).map((call) => (call.function as JsonObject).arguments));
+  };
+
+  const call = (id: string, args: string | JsonObject, resultId: string | null = null): ToolCall => new ToolCall(id, 'f', args, resultId);
+  const result = (id: string, content: string, resultId: string | null = null): ToolResult => new ToolResult(id, 'f', {}, content, resultId);
+  const refuses = async (route: Route, messages: Message[], code: string): Promise<void> => {
+    const outcome = await send(route, messages);
+
+    expect(outcome.code).toBe(code);
+    expect(outcome.requests).toBe(0);
+  };
+
+  for (const route of ['mistral', 'chat_completions'] as const) {
+    it(`${route}: G1, a result id naming an older turn's call does not answer it past a nearer call with the same id`, async () => {
+      await refuses(route, [
+        new UserMessage('q'), new AssistantMessage('', [call('a', BAD, 'r1')]),
+        new UserMessage('q'), new AssistantMessage('', [call('a', { q: 2 }, 'r2')]),
+        new ToolResultMessage([result('a', 'o', 'r1')]), new UserMessage('end'),
+      ], 'malformed_tool_call_arguments');
+    });
+
+    it(`${route}: G2, two calls of one turn sharing an id are not told apart by result ids`, async () => {
+      await refuses(route, [
+        new UserMessage('q'), new AssistantMessage('', [call('a', BAD, 'r1'), call('a', { q: 2 }, 'r2')]),
+        new ToolResultMessage([result('a', 'o', 'r1')]), new UserMessage('end'),
+      ], 'malformed_tool_call_arguments');
+    });
+
+    it(`${route}: G3, a result id does not reach past a nearer call with the same id and no result id`, async () => {
+      await refuses(route, [
+        new UserMessage('q'), new AssistantMessage('', [call('a', BAD, 'r1')]),
+        new UserMessage('q'), new AssistantMessage('', [call('a', { q: 2 })]),
+        new ToolResultMessage([result('a', 'o', 'r1')]), new UserMessage('end'),
+      ], 'malformed_tool_call_arguments');
+    });
+
+    it(`${route}: C4, two calls of one turn with empty ids, one malformed, both answered, are refused`, async () => {
+      await refuses(route, [
+        new UserMessage('q'), new AssistantMessage('', [call('', BAD), call('', { q: 2 })]),
+        new ToolResultMessage([result('', 'o1'), result('', 'o2')]), new UserMessage('end'),
+      ], 'malformed_tool_call_arguments');
+    });
+
+    it(`${route}: X3, a late result naming an id a nearer turn also holds does not answer the older malformed call`, async () => {
+      await refuses(route, [
+        new UserMessage('q'), new AssistantMessage('', [call('a', BAD)]),
+        new UserMessage('q'), new AssistantMessage('', [call('a', { q: 2 })]),
+        new ToolResultMessage([result('a', 'o', 'rX')]), new UserMessage('end'),
+      ], 'malformed_tool_call_arguments');
+    });
+
+    it(`${route}: result ids change nothing; a malformed call answered by id in its turn is sent with {} beside a well-formed one`, async () => {
+      const { code, body } = await send(route, [
+        new UserMessage('q'), new AssistantMessage('', [call('a', BAD, 'r1'), call('b', { q: 2 }, 'r2')]),
+        new ToolResultMessage([result('b', 'ob', 'rZ'), result('a', 'oa', 'r2')]), new UserMessage('end'),
+      ]);
+
+      expect(code).toBeNull();
+      expect(sentArguments(route, body)).toEqual(['{}', '{"q":2}']);
+    });
+  }
+
+  for (const route of ['anthropic', 'chat_completions', 'mistral'] as const) {
+    it(`${route}: K1, a single malformed call answered by a result whose result id disagrees is sent with {}`, async () => {
+      const { code, body } = await send(route, [
+        new UserMessage('q'), new AssistantMessage('', [call('a', BAD, 'r1')]),
+        new ToolResultMessage([result('a', 'o', 'rX')]), new UserMessage('end'),
+      ]);
+
+      expect(code).toBeNull();
+      expect(sentArguments(route, body)).toEqual([route === 'anthropic' ? {} : '{}']);
+    });
+  }
+
+  it('openai: K1, a result whose result id is not the call_id its call is sent under is refused as unresolved', async () => {
+    await refuses('openai', [
+      new UserMessage('q'), new AssistantMessage('', [call('a', BAD, 'r1')]),
+      new ToolResultMessage([result('a', 'o', 'rX')]), new UserMessage('end'),
+    ], 'unresolved_tool_result');
+  });
+
+  it('openai: X1, a result with no result id naming two calls with empty ids is refused as unresolved', async () => {
+    await refuses('openai', [
+      new UserMessage('q'), new AssistantMessage('', [call('', { q: 1 }, 'r1'), call('', { q: 2 }, 'r2')]),
+      new ToolResultMessage([result('', 'o')]), new UserMessage('end'),
+    ], 'unresolved_tool_result');
+  });
+
+  it('openai: a malformed call whose output comes before it is not answered, and is refused', async () => {
+    await refuses('openai', [
+      new UserMessage('q'), new ToolResultMessage([result('a', 'o')]),
+      new AssistantMessage('', [call('a', BAD)]), new UserMessage('end'),
+    ], 'malformed_tool_call_arguments');
+  });
+
+  it('anthropic: A1, a stored tool_use with malformed input that no tool_result answers is refused', async () => {
+    await refuses('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
+      new UserMessage('end'),
+    ], 'malformed_tool_call_arguments');
+  });
+
+  it('anthropic: a stored tool_use with malformed input answered only BEFORE it is refused', async () => {
+    await refuses('anthropic', [
+      new UserMessage('q'), new ToolResultMessage([result('toolu_x', 'o')]),
+      new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
+      new UserMessage('end'),
+    ], 'malformed_tool_call_arguments');
+  });
+
+  it('anthropic: A2, a stored tool_use with malformed input that a tool_result answers is sent with {}', async () => {
+    const { code, body } = await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
+      new ToolResultMessage([result('toolu_x', 'out')]), new UserMessage('end'),
+    ]);
+
+    expect(code).toBeNull();
+    expect(sentArguments('anthropic', body)).toEqual([{}]);
+  });
+
+  it('openai: A3, a stored function_call with malformed arguments that no output answers is refused', async () => {
+    await refuses('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_x', name: 'f', arguments: BAD }] }),
+      new UserMessage('end'),
+    ], 'malformed_tool_call_arguments');
+  });
+
+  it('openai: a stored malformed function_call decoy beside the call it does not hold is refused, though the call is answered', async () => {
+    await refuses('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [call('fc_1', { q: 1 }, 'call_1')], { output_items: [
+        { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{"q":1}' },
+        { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'f', arguments: BAD },
+      ] }),
+      new ToolResultMessage([result('fc_1', 'o', 'call_1')]), new UserMessage('end'),
+    ], 'malformed_tool_call_arguments');
+  });
+
+  it('openai: a stored malformed function_call holds the malformed call it stores, which is sent once with {}', async () => {
+    const { code, body } = await send('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [call('fc_1', BAD, 'call_1')], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: BAD }] }),
+      new ToolResultMessage([result('fc_1', 'out', 'call_1')]), new UserMessage('end'),
+    ]);
+
+    expect(code).toBeNull();
+    expect(sentArguments('openai', body)).toEqual(['{}']);
+  });
+
+  it('openai: a stored malformed function_call never holds a well-formed call (nor the reverse), so the two share a call_id and are refused', async () => {
+    for (const [stored, args] of [[BAD, { q: 1 }], ['{"q":1}', BAD]] as const) {
+      const { code, requests } = await send('openai', [
+        new UserMessage('q'),
+        new AssistantMessage('t', [call('fc_1', args, 'call_1')], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: stored }] }),
+        new ToolResultMessage([result('fc_1', 'out', 'call_1')]), new UserMessage('end'),
+      ]);
+
+      expect(['duplicate_tool_call_id', 'unresolved_tool_result']).toContain(code);
+      expect(requests).toBe(0);
+    }
+  });
+});

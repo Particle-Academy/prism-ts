@@ -6,7 +6,6 @@ import type { ToolCall } from '../../../value-objects/tool-call.js';
 import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-result.js';
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
-import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
@@ -28,6 +27,7 @@ import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
  * @throws PrismError code `unknown_message_type`
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `duplicate_tool_call_id`
+ * @throws PrismError code `malformed_tool_call_arguments`
  */
 export function mapMessages(
   messages: readonly Message[],
@@ -39,7 +39,7 @@ export function mapMessages(
   const emitted: Emitted[] = [];
   const outputs: { item: JsonObject; toolResult: ToolResult }[] = [];
 
-  for (const message of [...systemPrompts, ...replayableMessages(messages)]) {
+  for (const message of [...systemPrompts, ...messages]) {
     switch (message.type) {
       case 'system':
         items.push({ role: 'system', content: message.content });
@@ -69,8 +69,30 @@ export function mapMessages(
 
   for (const { item, toolResult } of outputs) item.call_id = resolveResultCallId(toolResult, emitted);
   refuseDuplicateCallIds(items);
+  replayMalformedOnlyWhenAnswered(items, emitted, outputs.map(({ item }) => item));
 
   return items;
+}
+
+/**
+ * A function_call whose arguments could not be parsed (a call's, or a stored
+ * item's) cannot go back as written. Once a function_call_output is sent
+ * under its call_id after it, the error is on record and it is sent with no
+ * arguments; otherwise it is refused. What answers it is decided on the wire: the
+ * call_id its output is sent under, never a field the request does not carry.
+ *
+ * @throws PrismError code `malformed_tool_call_arguments`
+ */
+function replayMalformedOnlyWhenAnswered(items: readonly JsonValue[], emitted: readonly Emitted[], outputs: readonly JsonObject[]): void {
+  for (const entry of emitted) {
+    if (entry.malformed === null) continue;
+    // An output answers a function_call only when it follows it.
+    const at = items.indexOf(entry.item);
+    if (outputs.some((output) => output.call_id === entry.wire && items.indexOf(output) > at)) continue;
+    // Reading the arguments throws the precise refusal (not JSON, not an object, ...).
+    entry.malformed.parsedArguments();
+    throw PrismError.malformedToolCallArguments(entry.malformed.name);
+  }
 }
 
 /**
@@ -118,9 +140,18 @@ function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
 
 /**
  * A function_call the request carries: whether it holds one of the request's
- * calls, the id of that call (null when it holds none), and its call_id.
+ * calls, the id of that call (null when it holds none), its call_id, and, when
+ * its arguments could not be parsed (and are sent as {} only if answered), the
+ * tool name.
  */
-interface Emitted { holds: boolean; callId: string | null; wire: JsonValue }
+interface Emitted { item: JsonObject; holds: boolean; callId: string | null; wire: JsonValue; malformed: ToolCall | null }
+
+/** The call these arguments make when they could not be parsed, else null. */
+function malformedCall(name: unknown, args: unknown): ToolCall | null {
+  const call = new ToolCallValue('', typeof name === 'string' ? name : '', ToolCallValue.storableArguments(args));
+
+  return call.hasMalformedArguments() ? call : null;
+}
 
 /**
  * The call_id a tool result is sent with, checked against the function_calls
@@ -167,8 +198,11 @@ function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]
  * own arguments are read as the mapper sends them, so an unanswered call with
  * unusable arguments still fails with `malformed_tool_call_arguments`.
  */
-function isSameCall(item: JsonObject, toolCall: ToolCall): boolean {
+function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: boolean): boolean {
   if (item.name !== toolCall.name) return false;
+  // Arguments that cannot be parsed match only arguments that cannot either:
+  // both go out as {} once answered, or are refused.
+  if (toolCall.hasMalformedArguments() || storedMalformed) return toolCall.hasMalformedArguments() && storedMalformed;
   const expected = canonicalJson(toolCall.parsedArguments());
   try {
     if (typeof item.arguments !== 'string') return false;
@@ -181,10 +215,11 @@ function isSameCall(item: JsonObject, toolCall: ToolCall): boolean {
 function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[]): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
-    // The same replay every other path sends for unusable arguments. An item
-    // id that is not a non-empty string is no item id (a compatible server
-    // may omit or null them), so it is left out, as for a call this package
-    // sends itself.
+    // Arguments that cannot be parsed go out as {} (once answered: see
+    // replayMalformedOnlyWhenAnswered()). An item id that is not a non-empty
+    // string is no item id (a compatible server may omit or null them), so it
+    // is left out, as for a call this package sends itself.
+    const malformedStored = new Map<JsonObject, ToolCall>();
     const replayed = replayableItems(replay).map((item) => {
       if (item.type !== 'function_call') return item;
       // A function_call is sent and answered under its call_id, so a stored
@@ -192,10 +227,13 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
       // or paired as stored: refused rather than guessed at.
       if (typeof item.call_id !== 'string') throw PrismError.invalidToolCallId();
       const { id, ...rest } = item;
-      return {
+      const malformed = malformedCall(item.name, item.arguments);
+      const out: JsonObject = {
         ...(typeof id === 'string' && id !== '' ? item : rest),
-        arguments: new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText(),
+        arguments: malformed === null ? new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText() : '{}',
       };
+      if (malformed !== null) malformedStored.set(out, malformed);
+      return out;
     });
     items.push(...replayed);
     // The items are replayed as stored, but they need not hold every call of
@@ -218,19 +256,20 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     const held = new Map<number, JsonObject>();
     const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
       // Only an item with a usable call_id can stand for a call on the wire.
-      const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall));
+      const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall, malformedStored.has(item)));
       if (found === -1) return;
       held.set(at, unclaimed.splice(found, 1)[0]!);
     };
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, toolCall, (item) => item.call_id === toolCall.resultId); });
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, toolCall, (item) => item.call_id === toolCall.id); });
     message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, toolCall, (item) => item.id === toolCall.id); });
-    for (const item of unclaimed) emitted.push({ holds: false, callId: null, wire: item.call_id ?? null });
-    for (const [at, item] of held) emitted.push({ holds: true, callId: message.toolCalls[at]!.id, wire: item.call_id ?? null });
+    for (const item of unclaimed) emitted.push({ item, holds: false, callId: null, wire: item.call_id ?? null, malformed: malformedStored.get(item) ?? null });
+    for (const [at, item] of held) emitted.push({ item, holds: true, callId: message.toolCalls[at]!.id, wire: item.call_id ?? null, malformed: malformedStored.get(item) ?? null });
     for (const [at, toolCall] of message.toolCalls.entries()) {
       if (held.has(at)) continue;
-      items.push(functionCallItem(toolCall));
-      emitted.push({ holds: true, callId: toolCall.id, wire: callIdOf(toolCall) });
+      const item = functionCallItem(toolCall);
+      items.push(item);
+      emitted.push({ item, holds: true, callId: toolCall.id, wire: callIdOf(toolCall), malformed: toolCall.hasMalformedArguments() ? toolCall : null });
     }
     return;
   }
@@ -247,8 +286,9 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
       }
 
       for (const toolCall of toolCalls) {
-        items.push(functionCallItem(toolCall));
-        emitted.push({ holds: true, callId: toolCall.id, wire: callIdOf(toolCall) });
+        const item = functionCallItem(toolCall);
+        items.push(item);
+        emitted.push({ item, holds: true, callId: toolCall.id, wire: callIdOf(toolCall), malformed: toolCall.hasMalformedArguments() ? toolCall : null });
       }
     }
   }
@@ -276,7 +316,9 @@ function functionCallItem(toolCall: ToolCall): JsonObject {
     call_id: callIdOf(toolCall),
     type: 'function_call',
     name: toolCall.name,
-    arguments: canonicalJson(toolCall.parsedArguments()),
+    // Arguments that cannot be parsed go out as {} once answered; otherwise
+    // the request is refused (replayMalformedOnlyWhenAnswered()).
+    arguments: toolCall.hasMalformedArguments() ? '{}' : canonicalJson(toolCall.parsedArguments()),
   };
 }
 

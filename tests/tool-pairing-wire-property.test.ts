@@ -31,7 +31,11 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 //   - no call (by id, name and input) and no result is dropped.
 // Both: a malformed call (arguments that cannot be parsed) that no result
 // answers is never sent, so never with made-up arguments; once answered it is
-// sent with {}.
+// sent with {}. The same holds for STORED function_call items and tool_use
+// blocks with malformed arguments (a call's own, or a decoy's): read only
+// from the wire, every function_call or tool_use sent with {} (no valid
+// argument drawn here is {}) has an output or tool_result sent under its
+// call_id or id, after it.
 // Both: a well-formed conversation (fresh, distinct ids; result ids that
 // agree with their calls; no decoys or stray results) is never refused, and
 // nothing is sent before a refusal.
@@ -47,12 +51,14 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // Adopted from the 0111cb5 audit's fuzz, which found two calls sharing an
 // id swapping their outputs.
 //
-// A second property covers Mistral and OpenAI Chat Completions, which carry
-// no result ids and do not refuse ids repeating across turns: ids distinct
-// within a turn but repeating across turns, results answered in their own
-// turn or not at all, and malformed arguments. A malformed call no result
-// answers must be refused as malformed; anything else must be sent, each turn
-// as itself.
+// A second property covers Mistral and OpenAI Chat Completions, which pair by
+// id alone, carry no result ids and do not refuse repeated ids: ids repeating
+// across turns AND within a turn, result ids (right, wrong or absent, which
+// must change nothing), results answered in their own turn or not at all, and
+// malformed arguments. A malformed call is answered on that wire only when its
+// turn holds no other call with its id and a result there names it; any other
+// malformed call must be refused as malformed; anything else must be sent,
+// each turn as itself.
 //
 // CI runs a fixed range. PRISM_WIRE_PROPERTY_SEED sets the seed and
 // PRISM_WIRE_PROPERTY_EXAMPLES how many conversations, for fresh runs.
@@ -116,7 +122,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
     const pick = <T>(items: readonly T[]): T => items[Math.floor(rnd() * items.length)]!;
-    const stats = { sent: 0, refused: 0, cleanSent: 0 };
+    const stats = { sent: 0, refused: 0, cleanSent: 0, storedMalformedSent: 0, storedMalformedRefused: 0 };
     const fails: string[] = [];
 
     for (let i = 0; i < examples; i += 1) {
@@ -126,6 +132,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       const messages: Message[] = [];
       const truth: Truth[] = [];
       const allCalls: Drawn[] = [];
+      // Whether stored content holds malformed arguments (a call's or a decoy's).
+      let storedMalformed = false;
       for (let step = 0; step < 1 + Math.floor(rnd() * 2); step += 1) {
         messages.push(new UserMessage(`q${step}`));
         const n = 1 + Math.floor(rnd() * 3);
@@ -134,12 +142,13 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           const shape = pick(['resp', 'stream', 'itemid'] as const);
           const id = clean ? fresh(shape === 'resp' ? 'fc_' : 'call_') : pick(POOL);
           const rid = shape === 'resp' ? (clean ? fresh('call_') : pick([...POOL, null])) : null;
-          const args = rnd() < 0.2 && calls.length > 0 ? calls[0]!.args : { q: `${step}.${k}.${Math.floor(rnd() * 3)}` };
+          // Never {} (a malformed call's stand-in): the wire checks below rely on it.
+          const args = rnd() < 0.2 && calls.length > 0 && !calls[0]!.malformed ? calls[0]!.args : { q: `${step}.${k}.${Math.floor(rnd() * 3)}` };
           const name = rnd() < 0.2 && calls.length > 0 ? calls[0]!.name : pick(['f', 'g']);
           // Now and then, arguments that cannot be parsed: such a call is sent
           // with {} once answered, and must be refused while unanswered.
           const malformed = !clean && rnd() < 0.15;
-          const stored = rnd() < 0.5 && !malformed;
+          const stored = rnd() < 0.5;
           calls.push({ call: new ToolCall(id, name, malformed ? '{bad' : args, rid), shape, name, args: malformed ? {} : args, malformed, stored, storedCallId: shape === 'itemid' ? (clean ? fresh('call_') : pick(POOL)) : null });
         }
         const items: JsonObject[] = [];
@@ -148,14 +157,19 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           items.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 't' }] });
           for (const drawn of calls) {
             if (!drawn.stored) continue;
-            const text = JSON.stringify(drawn.args);
+            // A malformed call is stored with the same malformed arguments.
+            const text = drawn.malformed ? '{bad' : JSON.stringify(drawn.args);
+            if (drawn.malformed) storedMalformed = true;
             if (drawn.shape === 'resp') items.push({ type: 'function_call', id: drawn.call.id, call_id: drawn.call.resultId, name: drawn.name, arguments: text });
             else if (drawn.shape === 'stream') items.push({ type: 'function_call', id: clean ? fresh('fc_') : pick(POOL), call_id: drawn.call.id, name: drawn.name, arguments: text });
             else items.push({ type: 'function_call', id: drawn.call.id, call_id: drawn.storedCallId, name: drawn.name, arguments: text });
           }
           if (!clean && rnd() < 0.3) {
             const target = pick(calls);
-            items.push({ type: 'function_call', id: pick(POOL), call_id: pick([...POOL, target.call.resultId ?? target.call.id]), name: target.name, arguments: '{"d":1}' });
+            // A decoy, sometimes with malformed arguments of its own.
+            const bad = rnd() < 0.3;
+            if (bad) storedMalformed = true;
+            items.push({ type: 'function_call', id: pick(POOL), call_id: pick([...POOL, target.call.resultId ?? target.call.id]), name: target.name, arguments: bad ? '{bad' : '{"d":1}' });
           }
           if (rnd() < 0.5) items.sort(() => rnd() - 0.5);
         }
@@ -167,17 +181,26 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           const blocks: JsonObject[] = [];
           if (rnd() < 0.4) blocks.push({ type: 'thinking', thinking: 'Thinking.', signature: 'sig' });
           blocks.push({ type: 'text', text: 't' });
-          for (const drawn of calls) if (rnd() < 0.5 && !drawn.malformed) blocks.push({ type: 'tool_use', id: drawn.call.id, name: drawn.name, input: drawn.args });
+          for (const drawn of calls) {
+            if (rnd() >= 0.5) continue;
+            if (drawn.malformed) storedMalformed = true;
+            blocks.push({ type: 'tool_use', id: drawn.call.id, name: drawn.name, input: drawn.malformed ? '{bad' : drawn.args });
+          }
           if (!clean && rnd() < 0.5) {
             // A decoy: a call's id with other input or another name, or a
             // call's name and input under another id.
             const target = pick(calls);
-            const kind = pick(['input', 'name', 'id'] as const);
+            // A decoy's input is malformed now and then, too.
+            const kind = pick(['input', 'name', 'id', 'malformed'] as const);
+            const input = target.malformed ? { d: 2 } : target.args;
+            if (kind === 'malformed') storedMalformed = true;
             blocks.push(kind === 'input'
               ? { type: 'tool_use', id: target.call.id, name: target.name, input: { d: 1 } }
               : kind === 'name'
-                ? { type: 'tool_use', id: target.call.id, name: 'other', input: target.args }
-                : { type: 'tool_use', id: pick([...POOL, fresh('toolu_')]), name: target.name, input: target.args });
+                ? { type: 'tool_use', id: target.call.id, name: 'other', input }
+                : kind === 'id'
+                  ? { type: 'tool_use', id: pick([...POOL, fresh('toolu_')]), name: target.name, input }
+                  : { type: 'tool_use', id: pick([...POOL, target.call.id, fresh('toolu_')]), name: pick([target.name, 'other']), input: '{bad' });
           }
           if (rnd() < 0.25) blocks.splice(Math.floor(rnd() * (blocks.length + 1)), 0, { type: 'fallback' });
           if (rnd() < 0.5) blocks.sort(() => rnd() - 0.5);
@@ -217,12 +240,14 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         const out = await send(provider, messages);
         if ('refused' in out) {
           stats.refused += 1;
+          if (storedMalformed && out.refused === 'malformed_tool_call_arguments') stats.storedMalformedRefused += 1;
           if (out.requests > 0) fails.push(`${at} ${provider}: refused after sending`);
           if (clean) fails.push(`${at} ${provider}: a well-formed conversation was refused with ${out.refused}`);
           continue;
         }
         stats.sent += 1;
         if (clean) stats.cleanSent += 1;
+        if (storedMalformed) stats.storedMalformedSent += 1;
         // Ground truth: a malformed call no result answers cannot be sent at
         // all; sending the request means it went out with made-up arguments.
         const unansweredMalformed = allCalls.filter((drawn) => drawn.malformed && !truth.some((t) => t.call === drawn));
@@ -248,6 +273,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (!isCall(call.name, argsOf(call), answers.call)) fails.push(`${at} openai: ${String(output.output)} paired with a DIFFERENT call ${text(call)}`);
           }
           for (const drawn of allCalls) if (!unansweredMalformed.includes(drawn) && !calls.some((item) => isCall(item.name, argsOf(item), drawn))) fails.push(`${at} openai: a call was dropped`);
+          // Arguments sent as {} stand in for ones that could not be parsed: only
+          // a function_call an output is sent under, after it, may carry them.
+          for (const item of calls) if (argsOf(item) === '{}' && !outputs.some((output) => output.call_id === item.call_id && input.indexOf(output) > input.indexOf(item))) fails.push(`${at} openai: ${text(item)} sent with {} though no output answers it`);
           for (const t of truth) if (!outputs.some((output) => output.output === t.content)) fails.push(`${at} openai: a result was dropped`);
         } else {
           const blocks = (out.body.messages as JsonObject[]).flatMap((message) => (Array.isArray(message.content) ? message.content as JsonObject[] : []));
@@ -271,6 +299,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (!uses.some((block) => block.id === drawn.call.id && isCall(block.name, text(block.input), drawn))) fails.push(`${at} anthropic: a call was dropped`);
           }
           for (const t of truth) if (!results.some((result) => result.content === t.content)) fails.push(`${at} anthropic: a result was dropped`);
+          for (const use of uses) if (text(use.input) === '{}' && !results.some((result) => result.tool_use_id === use.id && blocks.indexOf(result) > blocks.indexOf(use))) fails.push(`${at} anthropic: ${text(use)} sent with {} though no tool_result answers it`);
         }
       }
     }
@@ -281,17 +310,24 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       expect(stats.sent, 'conversations sent').toBeGreaterThan(examples / 4);
       expect(stats.refused, 'conversations refused').toBeGreaterThan(0);
       expect(stats.cleanSent, 'well-formed conversations sent').toBeGreaterThan(examples / 4);
+      // Stored malformed arguments are reached both ways.
+      expect(stats.storedMalformedSent, 'conversations with stored malformed arguments, sent').toBeGreaterThan(0);
+      expect(stats.storedMalformedRefused, 'conversations with stored malformed arguments, refused as malformed').toBeGreaterThan(0);
     }
   }, 120_000);
 
-  // Mistral and OpenAI Chat Completions carry no result ids and do not refuse
-  // ids that repeat across turns: a server may number each turn's calls from
-  // call_0, or omit ids (parsed as ''). Here ids are distinct within a turn and
-  // repeat across turns, every result is answered in its own turn or not at
-  // all, and some arguments are malformed. Ground truth alone decides: a
-  // malformed call no result answers must be refused as malformed; anything
-  // else must be sent, each turn's calls as themselves (a malformed answered
-  // one with {}), and each result under the id of the call it answers.
+  // Mistral and OpenAI Chat Completions pair by id alone and do not refuse
+  // repeated ids: a server may number each turn's calls from call_0, or omit
+  // ids (parsed as ''). Here ids repeat across turns and, now and then, within
+  // a turn; calls and results carry result ids (right, wrong or none), which
+  // those wires do not carry and which must change nothing; every result is
+  // answered in its own turn or not at all; and some arguments are malformed.
+  // Ground truth decides: a malformed call is answered on the wire only when
+  // a result in its turn names its id and no other call of the turn has it
+  // (otherwise the wire cannot say which call the result answers). Any other
+  // malformed call must be refused as malformed; everything else must be
+  // sent, each turn's calls as themselves (a malformed answered one with {}),
+  // and each result under the id it names.
   it(`holds for ${examples} turn-by-turn conversations from seed ${seed}, on mistral and chat completions`, async () => {
     let state = (seed ^ 0x9e3779b9) >>> 0;
     const rnd = (): number => {
@@ -302,33 +338,54 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
     const TURN_IDS = ['call_0', 'call_1', 'call_2', ''];
+    const RESULT_IDS = [null, null, 'r_0', 'r_1', 'call_0', 'call_1', ''];
     const fails: string[] = [];
-    const stats = { sent: 0, refused: 0, malformedAnsweredSent: 0 };
+    const stats = { sent: 0, refused: 0, malformedAnsweredSent: 0, repeatedInTurnSent: 0, ambiguousMalformedRefused: 0, resultIdsSent: 0 };
 
     for (let i = 0; i < examples; i += 1) {
       const messages: Message[] = [new UserMessage('q')];
       const turns: { calls: [string, string, string][]; results: [string, string][] }[] = [];
-      let unansweredMalformed = false;
+      let mustRefuse = false;
+      let ambiguousMalformed = false;
       let malformedAnswered = false;
+      let repeatedInTurn = false;
+      let resultIds = false;
       for (let step = 0; step < 1 + Math.floor(rnd() * 3); step += 1) {
-        const ids = [...TURN_IDS].sort(() => rnd() - 0.5).slice(0, 1 + Math.floor(rnd() * 3));
+        // Distinct within the turn, or (now and then) drawn with repeats.
+        const count = 1 + Math.floor(rnd() * 3);
+        const ids = rnd() < 0.3
+          ? Array.from({ length: count }, () => TURN_IDS[Math.floor(rnd() * TURN_IDS.length)]!)
+          : [...TURN_IDS].sort(() => rnd() - 0.5).slice(0, count);
+        if (new Set(ids).size < ids.length) repeatedInTurn = true;
         const turn: { calls: [string, string, string][]; results: [string, string][] } = { calls: [], results: [] };
         const calls: ToolCall[] = [];
         const results: ToolResult[] = [];
+        const drawn: { id: string; malformed: boolean; answered: boolean }[] = [];
         for (const [k, id] of ids.entries()) {
           const malformed = rnd() < 0.25;
           const args = { q: `${i}.${step}.${k}` };
           const name = rnd() < 0.5 ? 'f' : 'g';
-          calls.push(new ToolCall(id, name, malformed ? '{bad' : args));
+          const callResultId = RESULT_IDS[Math.floor(rnd() * RESULT_IDS.length)]!;
+          if (callResultId !== null) resultIds = true;
+          calls.push(new ToolCall(id, name, malformed ? '{bad' : args, callResultId === '' ? null : callResultId));
           const answered = rnd() < 0.85;
-          if (malformed && !answered) unansweredMalformed = true;
-          if (malformed && answered) malformedAnswered = true;
+          drawn.push({ id, malformed, answered });
           turn.calls.push([id, name, JSON.stringify(malformed ? {} : args)]);
           if (answered) {
             const content = `res ${i}.${step}.${k}`;
-            results.push(new ToolResult(id, name, malformed ? {} : args, content));
+            const resultId = RESULT_IDS[Math.floor(rnd() * RESULT_IDS.length)]!;
+            if (resultId !== null) resultIds = true;
+            results.push(new ToolResult(id, name, malformed ? {} : args, content, resultId === '' ? null : resultId));
             turn.results.push([id, content]);
           }
+        }
+        for (const call of drawn) {
+          if (!call.malformed) continue;
+          const shared = drawn.filter((other) => other.id === call.id).length > 1;
+          const named = drawn.some((other) => other.id === call.id && other.answered);
+          if (shared || !named) mustRefuse = true;
+          if (shared && named) ambiguousMalformed = true;
+          if (!shared && named) malformedAnswered = true;
         }
         messages.push(new AssistantMessage('', calls));
         if (results.length > 0) messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
@@ -342,12 +399,15 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         if ('refused' in out) {
           stats.refused += 1;
           if (out.requests > 0) fails.push(`${at} ${provider}: refused after sending`);
-          if (!unansweredMalformed || out.refused !== 'malformed_tool_call_arguments') fails.push(`${at} ${provider}: refused with ${out.refused}, though every malformed call is answered in its turn`);
+          if (!mustRefuse || out.refused !== 'malformed_tool_call_arguments') fails.push(`${at} ${provider}: refused with ${out.refused}, though every malformed call is answered on the wire`);
+          else if (ambiguousMalformed) stats.ambiguousMalformedRefused += 1;
           continue;
         }
         stats.sent += 1;
         if (malformedAnswered) stats.malformedAnsweredSent += 1;
-        if (unansweredMalformed) { fails.push(`${at} ${provider}: sent although a malformed call no result answers is in it`); continue; }
+        if (repeatedInTurn) stats.repeatedInTurnSent += 1;
+        if (resultIds) stats.resultIdsSent += 1;
+        if (mustRefuse) { fails.push(`${at} ${provider}: sent although a malformed call the wire does not show answered is in it`); continue; }
         // Read the sent turns: each assistant message with tool calls, and the
         // tool messages up to the next assistant message.
         const sentTurns: { calls: [string, string, string][]; results: [string, string][] }[] = [];
@@ -375,6 +435,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
     if (examples >= DEFAULT_EXAMPLES) {
       expect(stats.refused, 'conversations refused').toBeGreaterThan(0);
       expect(stats.malformedAnsweredSent, 'conversations with an answered malformed call, really sent').toBeGreaterThan(examples / 10);
+      expect(stats.repeatedInTurnSent, 'conversations with an id repeated within a turn, sent').toBeGreaterThan(0);
+      expect(stats.ambiguousMalformedRefused, 'a malformed call sharing its id in its turn, refused').toBeGreaterThan(0);
+      expect(stats.resultIdsSent, 'conversations with result ids, sent').toBeGreaterThan(examples / 4);
     }
   }, 120_000);
 });

@@ -32,8 +32,20 @@ import { ToolCall } from '../../../value-objects/tool-call.js';
 export function mapMessages(messages: readonly Message[]): JsonValue[] {
   refuseInvalidToolCallIds(messages);
   const items: JsonObject[] = [];
+  const replayable = replayableMessages(messages);
+  // The ids the tool results after each message name: what a stored tool_use
+  // there is answered by on the wire, where a tool_result carries only its
+  // tool_use_id. (Two tool_use blocks with one id are refused below, so the
+  // nearest such block is the only one.)
+  const answeredAfter: Set<string>[] = [];
+  const named = new Set<string>();
+  for (let index = replayable.length - 1; index >= 0; index -= 1) {
+    answeredAfter[index] = new Set(named);
+    const message = replayable[index];
+    if (message?.type === 'tool_result') for (const result of message.toolResults) named.add(result.toolCallId);
+  }
 
-  for (const message of replayableMessages(messages)) {
+  for (const [index, message] of replayable.entries()) {
     switch (message.type) {
       case 'system':
         // Reaching here means a system message was passed as a MESSAGE rather
@@ -52,7 +64,7 @@ export function mapMessages(messages: readonly Message[]): JsonValue[] {
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items);
+        mapAssistantMessage(message, items, answeredAfter[index] ?? new Set());
         break;
       case 'tool_result':
         mapToolResultMessage(message, items);
@@ -86,13 +98,24 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
   }
 }
 
-function replayableToolUse(block: JsonObject): JsonObject {
+/**
+ * A replayed stored tool_use as it can be sent. Its input, when it could not be
+ * sent back as written, is replayed as {} only once a tool result answers it
+ * on the wire (a later tool_result naming its id), as an answered call with
+ * unusable arguments is; unanswered, it is refused, as such a call is.
+ *
+ * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `malformed_tool_call_arguments`
+ */
+function replayableToolUse(block: JsonObject, answered: ReadonlySet<string>): JsonObject {
   if (block.type !== 'tool_use') return block;
   // A replayed tool_use is answered under its id, so one whose id is not a
   // non-empty string could be neither sent nor paired as stored.
   if (typeof block.id !== 'string' || block.id === '') throw PrismError.invalidToolCallId();
   const stored = new ToolCall('', '', ToolCall.storableArguments(block.input));
-  return stored.hasMalformedArguments() ? { ...block, input: {} } : block;
+  if (!stored.hasMalformedArguments()) return block;
+  if (!answered.has(block.id)) throw PrismError.malformedToolCallArguments(typeof block.name === 'string' ? block.name : '');
+  return { ...block, input: {} };
 }
 
 /** Whether a stored tool_use input is this call's input, canonically. Input that cannot be encoded never matches. */
@@ -117,14 +140,14 @@ export function mapSystem(systemPrompts: readonly SystemMessage[]): string | nul
   return parts.length > 0 ? parts.join('\n\n') : null;
 }
 
-function mapAssistantMessage(message: AssistantMessage, items: JsonObject[]): void {
+function mapAssistantMessage(message: AssistantMessage, items: JsonObject[], answered: ReadonlySet<string>): void {
   const replay = message.additionalContent.content_blocks;
   if (Array.isArray(replay)) {
     // A stored tool_use input that could not be sent as written (one a call's
-    // arguments would refuse) is replayed as {}, the same replay every other
-    // path sends for an answered call with unusable arguments, and as OpenAI
-    // replays a stored function_call.
-    const content: JsonValue[] = replayContentBlocks(replay).map(replayableToolUse);
+    // arguments would refuse) is replayed as {} once answered on the wire, the
+    // same replay every other path sends for an answered call with unusable
+    // arguments; unanswered, it is refused.
+    const content: JsonValue[] = replayContentBlocks(replay).map((block) => replayableToolUse(block, answered));
     // The blocks are replayed as stored, but they need not hold the turn's
     // tool calls: parse-response stores them without tool_use, and blocks
     // ahead of a fallback block are not replayed. Every call not already a

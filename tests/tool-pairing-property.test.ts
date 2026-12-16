@@ -94,7 +94,7 @@ interface Delivered { key: string; content: string }
 interface Shape {
   steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean;
   partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; decoy: boolean;
-  malformed: boolean; malformedUncertain: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; ghostPassThrough: boolean; late: boolean; identical: boolean;
+  malformed: boolean; malformedUncertain: boolean; malformedIdShared: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; ghostPassThrough: boolean; late: boolean; identical: boolean;
   anthropicCollides: boolean; openaiCollides: boolean; openaiUnresolved: boolean;
 }
 
@@ -137,7 +137,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   const shape: Shape = {
     steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false,
     partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, decoy: false,
-    malformed: false, malformedUncertain: false, droppedResultId: false, wrongResultId: false, ghost: false, ghostPassThrough: false, late: false, identical: false,
+    malformed: false, malformedUncertain: false, malformedIdShared: false, droppedResultId: false, wrongResultId: false, ghost: false, ghostPassThrough: false, late: false, identical: false,
     anthropicCollides: false, openaiCollides: false, openaiUnresolved: false,
   };
   const expected: Expected[] = [];
@@ -389,6 +389,15 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       if (own.length !== 1 || sent === undefined || sent.key !== own[0]!.wire) throw new Error(`seed ${seed}: the oracle pairs ${JSON.stringify(answer.content)} with ${JSON.stringify(sent?.key)}, not with its own call`);
     }
   }
+  // Ground truth for a malformed call on the providers that pair by id alone
+  // (Anthropic, Mistral): its own result always names it, so it is answered
+  // whenever no other call of the conversation has its id, however late the
+  // result and whatever result ids say (they are not on those wires). Only a
+  // malformed call sharing its id may be refused as malformed there.
+  const callIds = messages.flatMap((message) => (message.type === 'assistant' ? message.toolCalls.map((call) => call.id) : []));
+  shape.malformedIdShared = messages.some((message) => message.type === 'assistant'
+    && message.toolCalls.some((call) => call.hasMalformedArguments() && callIds.filter((id) => id === call.id).length > 1));
+
   return { messages, shape, expected, anthropicWant, openaiWant, openaiResults, anthropicResults };
 }
 
@@ -497,8 +506,9 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
         let problems: string[];
         if (refused !== null || body === null) {
           // A malformed call may be refused as such wherever its answer is not
-          // certain; nothing may be sent first.
-          const acceptable = refused !== null && (want.has(refused) || (shape.malformedUncertain && refused === 'malformed_tool_call_arguments'));
+          // certain on that provider's wire; nothing may be sent first.
+          const uncertain = provider === 'openai' ? shape.malformedUncertain : shape.malformedIdShared;
+          const acceptable = refused !== null && (want.has(refused) || (uncertain && refused === 'malformed_tool_call_arguments'));
           problems = acceptable && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), expected ${want.size === 0 ? 'no refusal' : [...want].join(' or ')}`];
           if (problems.length === 0) refusedRight += 1;
         } else if (want.size > 0) {
