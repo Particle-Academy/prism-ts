@@ -7,6 +7,7 @@ import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-re
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
 import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
+import { refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
 /**
@@ -26,6 +27,7 @@ import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
  *
  * @throws PrismError code `unknown_message_type`
  * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `reserved_message_attribute`
  * @throws PrismError code `duplicate_tool_call_id`
  * @throws PrismError code `malformed_tool_call_arguments`
  */
@@ -33,6 +35,7 @@ export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
+  refuseReservedAttributes(messages);
   refuseInvalidToolCallIds(messages);
   refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];

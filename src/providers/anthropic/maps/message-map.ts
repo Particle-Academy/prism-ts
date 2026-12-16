@@ -7,6 +7,7 @@ import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
+import { refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
 
 /**
@@ -28,8 +29,10 @@ import { ToolCall } from '../../../value-objects/tool-call.js';
  *
  * @throws PrismError code `unknown_message_type`
  * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `reserved_message_attribute`
  */
 export function mapMessages(messages: readonly Message[]): JsonValue[] {
+  refuseReservedAttributes(messages);
   refuseInvalidToolCallIds(messages);
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);

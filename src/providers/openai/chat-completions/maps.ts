@@ -6,7 +6,7 @@ import { isTruthyByReferenceRules } from '../../../internal/filters.js';
 import type { Tool } from '../../../tool.js';
 import type { Image } from '../../../value-objects/media/image.js';
 import type { AssistantMessage, Message, SystemMessage, UserMessage } from '../../../value-objects/messages/index.js';
-import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
+import { buildIdKeyedMessages } from '../../../value-objects/messages/id-keyed-request.js';
 import { dataUri } from '../../support/media.js';
 
 /**
@@ -22,9 +22,15 @@ import { dataUri } from '../../support/media.js';
  * one was edited last.
  */
 
-/** System prompts first, then the conversation, as the reference merges them. */
+/**
+ * System prompts first, then the conversation, as the reference merges them.
+ * The pairing is checked on the messages built (see buildIdKeyedMessages()).
+ *
+ * @throws PrismError code `reserved_message_attribute`
+ * @throws PrismError code `malformed_tool_call_arguments`
+ */
 export function mapChatMessages(messages: readonly Message[], systemPrompts: readonly SystemMessage[]): JsonObject[] {
-  return [...systemPrompts, ...replayableMessages(messages)].flatMap(mapMessage);
+  return buildIdKeyedMessages(messages, systemPrompts, mapMessage);
 }
 
 function mapMessage(message: Message): JsonObject[] {

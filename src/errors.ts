@@ -39,6 +39,8 @@ export type PrismErrorCode =
   | 'unresolved_tool_result'
   /** A tool call's or tool result's id, or result id, is not a string (a result id may also be null), or is empty where an id is required. */
   | 'invalid_tool_call_id'
+  /** A message's additional attributes set a field the request's structure rests on (role, content, tool-call fields). */
+  | 'reserved_message_attribute'
   /** A strict tool schema violates a provider's required root properties. */
   | 'invalid_tool_schema'
   /** A value in the message list is not a message this port knows how to map. */
@@ -262,6 +264,13 @@ export class PrismError extends Error {
     return new PrismError(
       'invalid_tool_call_id',
       'A tool call or tool result in this request has an id that is not a string, or is empty where an id is required, so it could not be paired.',
+    );
+  }
+
+  static reservedMessageAttribute(): PrismError {
+    return new PrismError(
+      'reserved_message_attribute',
+      "A message's additional attributes set its role, content or a tool-call field, which would rewrite the request's structure, so it was not sent.",
     );
   }
 
