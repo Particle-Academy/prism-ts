@@ -41,6 +41,8 @@ export type PrismErrorCode =
   | 'invalid_tool_call_id'
   /** A message's additional attributes set a field the request's structure rests on (role, content, tool-call fields). */
   | 'reserved_message_attribute'
+  /** Replayed stored provider content could be read as something other than what was checked (a key shadowing another, or a block that does not belong where it is). */
+  | 'unreplayable_stored_content'
   /** A strict tool schema violates a provider's required root properties. */
   | 'invalid_tool_schema'
   /** A value in the message list is not a message this port knows how to map. */
@@ -271,6 +273,13 @@ export class PrismError extends Error {
     return new PrismError(
       'reserved_message_attribute',
       "A message's additional attributes set its role, content or a tool-call field, which would rewrite the request's structure, so it was not sent.",
+    );
+  }
+
+  static unreplayableStoredContent(): PrismError {
+    return new PrismError(
+      'unreplayable_stored_content',
+      'Stored provider content in this request could be read as something other than what was checked (a key differing from another only in case or form, or a block that does not belong where it is), so it was not sent.',
     );
   }
 

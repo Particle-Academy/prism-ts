@@ -7,7 +7,7 @@ import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
+import { refuseAmbiguousKeys, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
 
 /**
@@ -30,6 +30,7 @@ import { ToolCall } from '../../../value-objects/tool-call.js';
  * @throws PrismError code `unknown_message_type`
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `reserved_message_attribute`
+ * @throws PrismError code `unreplayable_stored_content`
  */
 export function mapMessages(messages: readonly Message[]): JsonValue[] {
   refuseReservedAttributes(messages);
@@ -181,7 +182,9 @@ function mapAssistantMessage(
     // arguments would refuse) is replayed as {}, the same replay every other
     // path sends for an answered call with unusable arguments, and is sent
     // only if the request built answers it.
-    const content: JsonValue[] = replayContentBlocks(replay).map((block) => {
+    const stored = replayContentBlocks(replay);
+    refuseAmbiguousKeys(stored);
+    const content: JsonValue[] = stored.map((block) => {
       const sent = replayableToolUse(block);
       if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
       return sent;
@@ -216,7 +219,13 @@ function mapAssistantMessage(
   // it on a tool-use turn with thinking on, and refuses a thinking block that
   // has no signature, so without both it is left out (G-57).
   if (Array.isArray(message.additionalContent.thinking_blocks)) {
-    content.push(...message.additionalContent.thinking_blocks);
+    // Replayed as stored, so only what may be there: thinking and
+    // redacted_thinking blocks. Anything else (a tool_use, a tool_result)
+    // would reach the provider without any check.
+    const thinking = message.additionalContent.thinking_blocks;
+    if (!thinking.every((block) => isJsonObject(block) && (block.type === 'thinking' || block.type === 'redacted_thinking'))) throw PrismError.unreplayableStoredContent();
+    refuseAmbiguousKeys(thinking.filter(isJsonObject));
+    content.push(...thinking);
   } else if (typeof thinking === 'string' && typeof signature === 'string') {
     content.push({ type: 'thinking', thinking, signature });
   }

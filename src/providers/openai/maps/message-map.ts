@@ -7,7 +7,7 @@ import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-re
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
+import { refuseAmbiguousKeys, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
 /**
@@ -28,6 +28,7 @@ import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
  * @throws PrismError code `unknown_message_type`
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `reserved_message_attribute`
+ * @throws PrismError code `unreplayable_stored_content`
  * @throws PrismError code `duplicate_tool_call_id`
  * @throws PrismError code `malformed_tool_call_arguments`
  */
@@ -224,7 +225,9 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     // string is no item id (a compatible server may omit or null them), so it
     // is left out, as for a call this package sends itself.
     const malformedStored = new Map<JsonObject, ToolCall>();
-    const replayed = replayableItems(replay).map((item) => {
+    const stored = replayableItems(replay);
+    refuseAmbiguousKeys(stored);
+    const replayed = stored.map((item) => {
       if (item.type !== 'function_call') return item;
       // A function_call is sent and answered under its call_id, so a stored
       // one without a well-formed string call_id (absent, null, a number, a

@@ -1,4 +1,5 @@
 import { PrismError } from '../../errors.js';
+import type { JsonObject } from '../../json.js';
 import type { Message, SystemMessage } from './index.js';
 
 /**
@@ -57,5 +58,33 @@ export function refuseReservedAttributes(messages: readonly Message[]): void {
   for (const message of messages) {
     if (message.type !== 'user') continue;
     if (Object.keys(message.additionalAttributes).some((key) => RESERVED.has(folded(key)))) throw PrismError.reservedMessageAttribute();
+  }
+}
+
+/** The keys a replayed block or item is paired and typed by, on any provider. */
+const STRUCTURAL = new Set(['id', 'call_id', 'type', 'input', 'arguments', 'name', 'tool_use_id', 'content', 'output', 'role']);
+
+/**
+ * Refuses replayed stored blocks or items (Anthropic content and thinking
+ * blocks, OpenAI output items) that a lenient decoder could read differently
+ * from what the checks here read: two keys of one object that fold alike
+ * (NFKC, lower case; `id` and `ID`, where a case-insensitive decoder takes the
+ * last), or a key that folds to a structural key without being it (`ID`,
+ * `CALL_ID`, `Type`). Checked on the top-level keys of each block or item,
+ * which is where every id, type and input that pairing reads lives. Nested
+ * values (a tool's input, a reasoning summary, a message's text parts) are
+ * data: no pairing check reads them, so a shadowed key there changes nothing
+ * the checks decided.
+ *
+ * @throws PrismError code `unreplayable_stored_content`
+ */
+export function refuseAmbiguousKeys(objects: readonly JsonObject[]): void {
+  for (const object of objects) {
+    const seen = new Set<string>();
+    for (const key of Object.keys(object)) {
+      const form = folded(key);
+      if (seen.has(form) || (STRUCTURAL.has(form) && key !== form)) throw PrismError.unreplayableStoredContent();
+      seen.add(form);
+    }
   }
 }
