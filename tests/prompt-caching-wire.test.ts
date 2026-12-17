@@ -721,13 +721,21 @@ describe('G-391.2 cache marks in tool output are data', () => {
     expect(reports).toEqual([toolOutput(1, 'srvtoolu_1', 'web_search_tool_result')]);
   });
 
-  it('walks tool output nested 100k levels deep without exhausting the stack, and strips the mark at the bottom', () => {
+  it('refuses tool output nested 100k levels deep with invalid_tool_output, as PHP refuses past 480, without exhausting the stack', () => {
     let deep: JsonObject = { type: 'web_search_result', url: 'u', cache_control: { type: 'ephemeral' } };
     for (let level = 0; level < 100_000; level += 1) deep = { type: 'wrapper', content: [deep] };
-    // Deep outside tool output too: every block of the messages is walked for marks.
+    const request = Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k' })
+      .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: searched([deep]) }), new UserMessage('n')])
+      .toRequest();
+    expect(() => buildAnthropicRequestBody(request, undefined, () => undefined)).toThrow(expect.objectContaining({ code: 'invalid_tool_output' }));
+  });
+
+  it('walks content outside tool output nested 100k levels deep without exhausting the stack, and strips the tool output\'s mark', () => {
+    // Every block of the messages is walked for marks, however deep.
     let other: JsonObject = { leaf: 'x' };
     for (let level = 0; level < 100_000; level += 1) other = { nested: [other] };
-    const stored = [...searched([deep]), { type: 'container_upload', file_id: 'f', extra: other }];
+    const shallow: JsonObject = { type: 'web_search_result', url: 'u', cache_control: { type: 'ephemeral' } };
+    const stored = [...searched([shallow]), { type: 'container_upload', file_id: 'f', extra: other }];
     const reports: DroppedCacheMark[][] = [];
     const request = Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k' })
       .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: stored }), new UserMessage('n')])

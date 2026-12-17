@@ -1,3 +1,4 @@
+import { PrismError } from './errors.js';
 import type { JsonValue } from './json.js';
 import type { Message } from './value-objects/messages/index.js';
 import { ToolResultMessage } from './value-objects/messages/tool-result-message.js';
@@ -85,29 +86,49 @@ export function toolOutputLine(count: number, type: string, id: string): string 
   return `Prism: dropped ${count} tool_output cache breakpoint(s) from ${jsonString(type)} ${jsonString(id)} (tool output is data and never places a breakpoint).`;
 }
 
+/** Emits a Prism process warning; silent where there is no `process` (a browser). */
+function warn(line: string): void {
+  const emit = (globalThis as { process?: { emitWarning?: (message: string, options: { type: string; code: string }) => void } }).process?.emitWarning;
+  emit?.(line, { type: 'PrismWarning', code: CACHE_MARK_DROPPED_WARNING });
+}
+
 /**
- * The report used when the consumer set none: process warnings. A tool
- * result's marks are one line for the tool result, PHP's (toolOutputLine());
- * a breakpoint budget's, one per origin, location and reason with a count.
- * Never one per mark: how many marks a tool's output carries is the tool's
- * choice, and must not be how many lines it writes. Silent where there is no
- * `process` (a browser), as the other warnings of this package are.
+ * The log line for a tool result's (or replayed block's) stripped marks, as a
+ * process warning: written wherever they are stripped, whether or not the
+ * consumer set a hook, as particle-academy/prism writes its log. None for none.
+ */
+export function logToolOutputMarks(count: number, type: string, id: string): void {
+  if (count > 0) warn(toolOutputLine(count, type, id));
+}
+
+/**
+ * The report used when the consumer set none: process warnings for the
+ * breakpoints a budget dropped, one per origin, location and reason with a
+ * count. Tool output's marks are not written here: their line is written
+ * where they are stripped (logToolOutputMarks()), once per tool result.
  */
 export const warnDroppedCacheMarks: CacheMarkReport = (dropped) => {
-  const emit = (globalThis as { process?: { emitWarning?: (message: string, options: { type: string; code: string }) => void } }).process?.emitWarning;
-  const lines = new Map<string, { count: number; line: (count: number) => string }>();
+  const counts = new Map<string, number>();
   for (const mark of dropped) {
-    const group = mark.origin === 'tool_output'
-      ? { key: `tool_output\u0000${mark.type}\u0000${mark.id}`, line: (count: number): string => toolOutputLine(count, mark.type, mark.id) }
-      : { key: `origin=${mark.origin} location=${mark.location} reason=${mark.reason}`, line: (count: number): string => `Prism cache marks dropped: origin=${mark.origin} location=${mark.location} reason=${mark.reason} count=${count}` };
-    const seen = lines.get(group.key);
-    if (seen === undefined) lines.set(group.key, { count: 1, line: group.line });
-    else seen.count += 1;
+    if (mark.origin === 'tool_output') continue;
+    const key = `origin=${mark.origin} location=${mark.location} reason=${mark.reason}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  for (const { count, line } of lines.values()) {
-    emit?.(line(count), { type: 'PrismWarning', code: CACHE_MARK_DROPPED_WARNING });
-  }
+  for (const [key, count] of counts) warn(`Prism cache marks dropped: ${key} count=${count}`);
 };
+
+/**
+ * How deep tool output may nest, in containers: 480 go, 481 are refused, as
+ * particle-academy/prism refuses them (ToolOutputMarks::MAX_DEPTH).
+ */
+export const MAX_TOOL_OUTPUT_DEPTH = 480;
+
+/**
+ * How far values shared by several references may expand tool output beyond
+ * what was walked, in values. A value referenced from two places is sent
+ * twice; a few levels of that is exponential, and could not be encoded.
+ */
+export const MAX_TOOL_OUTPUT_EXPANSION = 1_000_000;
 
 /**
  * What JSON would send for `value`, one level: a `toJSON` result (asked for
@@ -122,53 +143,135 @@ function asJson(value: unknown, key: string): unknown {
   return value;
 }
 
+const isContainer = (value: unknown): value is object => typeof value === 'object' && value !== null;
+
+/** A container being copied: its entries, read once, and what is known of it so far. */
+interface Frame {
+  readonly raw: object;
+  readonly node: object;
+  readonly entries: ReadonlyArray<readonly [string, unknown]>;
+  readonly out: unknown[] | Record<string, unknown>;
+  readonly key: string;
+  readonly depth: number;
+  at: number;
+  /** Containers from this one down its deepest branch, itself included. */
+  height: number;
+  /** cache_control keys removed below it, once per place each is sent. */
+  marks: number;
+  /** Values JSON would send for it, itself included. */
+  size: number;
+}
+
+/** A container already copied in this walk. */
+interface Copied { readonly copy: unknown; readonly height: number; readonly marks: number; readonly size: number }
+
+function frameOf(raw: object, node: object, key: string, depth: number): Frame {
+  const entries: Array<readonly [string, unknown]> = [];
+  if (Array.isArray(node)) {
+    const length = node.length;
+    for (let index = 0; index < length; index += 1) entries.push([String(index), node[index] as unknown]);
+
+    return { raw, node, entries, out: new Array<unknown>(length).fill(null), key, depth, at: 0, height: 1, marks: 0, size: 1 };
+  }
+
+  return { raw, node, entries: Object.entries(node), out: {}, key, depth, at: 0, height: 1, marks: 0, size: 1 };
+}
+
+function place(frame: Frame, key: string, value: unknown): void {
+  if (Array.isArray(frame.out)) frame.out[Number(key)] = value;
+  // Defined, not assigned: a key named `__proto__` stays a key.
+  else Object.defineProperty(frame.out, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 /**
  * A plain copy of `value`, as JSON would send it, without any `cache_control`
- * key at any depth; `removed.count` grows by one for each key removed (a null
- * one too, as particle-academy/prism counts it).
+ * key at any depth; `removed.count` grows by one for each key removed in each
+ * place it is sent (a null one too, as particle-academy/prism counts it).
  *
  * ONE pass, and it always copies: every value is read exactly once, here, and
  * the copy is what is sent. A check that read the output and an encode that
  * read it again could be told two different things (a getter, a proxy); the
- * copy has no getters left. The original is never written to. Iterative:
- * output nested deep, or made wide, must not exhaust the stack.
+ * copy has no getters left. The original is never written to.
+ *
+ * A container reached again in the same walk (shared by two references) is
+ * not walked again: every reference gets its one stripped copy, its marks
+ * counted for each. Nothing is kept between walks, so every read copies
+ * afresh. Iterative, linear in the containers and entries walked.
+ *
+ * @throws PrismError code `invalid_tool_output` when the output refers to
+ *   itself, nests deeper than MAX_TOOL_OUTPUT_DEPTH, or would expand, through
+ *   shared values, past MAX_TOOL_OUTPUT_EXPANSION values more than were walked.
  */
 export function withoutCacheMarks(value: unknown, removed: { count: number }): JsonValue {
-  const root: { value: unknown } = { value: null };
-  const stack: Array<[unknown, string, (copy: unknown) => void]> = [[value, '', (copy) => { root.value = copy; }]];
-  while (stack.length > 0) {
-    const [raw, key, place] = stack.pop()!;
-    const current = asJson(raw, key);
-    if (Array.isArray(current)) {
-      const length = current.length;
-      const items: unknown[] = new Array<unknown>(length).fill(null);
-      place(items);
-      for (let index = 0; index < length; index += 1) {
-        const item: unknown = current[index];
-        stack.push([item, String(index), (copy) => { items[index] = copy; }]);
+  const rootNode = asJson(value, '');
+  if (!isContainer(rootNode)) return rootNode as JsonValue;
+
+  const copied = new Map<object, Copied>();
+  const onPath = new Set<object>();
+  let walked = 0;
+  const parents: Frame[] = [];
+  const raw = isContainer(value) ? value : rootNode;
+  onPath.add(raw);
+  onPath.add(rootNode);
+  let frame = frameOf(raw, rootNode, '', 1);
+
+  for (;;) {
+    if (frame.at < frame.entries.length) {
+      const [key, child] = frame.entries[frame.at]!;
+      frame.at += 1;
+      walked += 1;
+      if (!Array.isArray(frame.out) && key === 'cache_control') {
+        frame.marks += 1;
+        continue;
       }
-    } else if (typeof current === 'object' && current !== null) {
-      const copy: Record<string, unknown> = {};
-      place(copy);
-      for (const [name, child] of Object.entries(current)) {
-        if (name === 'cache_control') {
-          removed.count += 1;
+      if (isContainer(child)) {
+        const known = copied.get(child);
+        if (known !== undefined) {
+          if (frame.depth + known.height > MAX_TOOL_OUTPUT_DEPTH) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
+          place(frame, key, known.copy);
+          frame.height = Math.max(frame.height, known.height + 1);
+          frame.marks += known.marks;
+          frame.size += known.size;
           continue;
         }
-        // Defined, not assigned: a key named `__proto__` stays a key.
-        Object.defineProperty(copy, name, { value: null, enumerable: true, writable: true, configurable: true });
-        stack.push([child, name, (made) => { copy[name] = made; }]);
+        if (onPath.has(child)) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
       }
-    } else {
-      place(current);
+      const node = asJson(child, key);
+      if (!isContainer(node)) {
+        place(frame, key, node);
+        frame.size += 1;
+        continue;
+      }
+      if (onPath.has(node) || frame.depth + 1 > MAX_TOOL_OUTPUT_DEPTH) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
+      parents.push(frame);
+      const childRaw = isContainer(child) ? child : node;
+      onPath.add(childRaw);
+      onPath.add(node);
+      frame = frameOf(childRaw, node, key, frame.depth + 1);
+      continue;
     }
-  }
 
-  return root.value as JsonValue;
+    const done: Copied = { copy: frame.out, height: frame.height, marks: frame.marks, size: frame.size };
+    onPath.delete(frame.raw);
+    onPath.delete(frame.node);
+    copied.set(frame.raw, done);
+    if (done.size > walked + MAX_TOOL_OUTPUT_EXPANSION) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
+    const parent = parents.pop();
+    if (parent === undefined) {
+      removed.count += done.marks;
+
+      return done.copy as JsonValue;
+    }
+    place(parent, frame.key, done.copy);
+    parent.height = Math.max(parent.height, done.height + 1);
+    parent.marks += done.marks;
+    parent.size += done.size;
+    frame = parent;
+  }
 }
 
-/** Tool results already reported, so a conversation read many times reports each once. */
-const reported = new WeakSet<object>();
+/** Tool results whose line was written, so a conversation read many times writes each once. */
+const logged = new WeakSet<object>();
 
 /**
  * The messages with every `cache_control` taken out of each tool result,
@@ -188,10 +291,13 @@ const reported = new WeakSet<object>();
  * goes as it is. A tool result message keeps its options and hint (its own
  * `cacheType` is the caller's, placed through the cache API).
  *
- * `report`, when given, hears each tool result's marks once, however often a
- * conversation holding it is read; PHP keys its log the same way.
+ * `dropped` is complete for these messages, every time. With `log`, each
+ * tool result's line is written once, however often a conversation holding
+ * it is read (logToolOutputMarks()); PHP keys its log the same way.
+ *
+ * @throws PrismError code `invalid_tool_output` (see withoutCacheMarks())
  */
-export function withoutToolOutputMarks(messages: readonly Message[], report?: CacheMarkReport): { messages: readonly Message[]; dropped: readonly StrippedToolOutputMark[] } {
+export function withoutToolOutputMarks(messages: readonly Message[], log = false): { messages: readonly Message[]; dropped: readonly StrippedToolOutputMark[] } {
   const dropped: StrippedToolOutputMark[] = [];
   const result = messages.map((message) => {
     if (message.type !== 'tool_result') return message;
@@ -203,15 +309,14 @@ export function withoutToolOutputMarks(messages: readonly Message[], report?: Ca
       const toolCallId = toolResult.toolCallId;
       const output: unknown = toolResult.result;
       const removed = { count: 0 };
-      const copied = typeof output === 'object' && output !== null ? withoutCacheMarks(output, removed) : output;
+      const copied = withoutCacheMarks(output, removed);
       toolResults.push(new ToolResult(toolCallId, toolResult.toolName, toolResult.args, copied as ToolResultValue, toolResult.toolCallResultId, toolResult.artifacts));
       if (removed.count === 0) continue;
       const id = String(toolCallId);
-      const marks = Array.from({ length: removed.count }, (): StrippedToolOutputMark => ({ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id }));
-      for (const mark of marks) dropped.push(mark);
-      if (report !== undefined && !reported.has(toolResult)) {
-        reported.add(toolResult);
-        report(marks);
+      for (let mark = 0; mark < removed.count; mark += 1) dropped.push({ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id });
+      if (log && !logged.has(toolResult)) {
+        logged.add(toolResult);
+        logToolOutputMarks(removed.count, 'tool_result', id);
       }
     }
     const fresh = new ToolResultMessage(toolResults, message.toolApprovalResponses);

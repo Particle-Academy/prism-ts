@@ -3,7 +3,7 @@ import { getByPath } from '../json.js';
 import { ToolChoice } from '../enums.js';
 import type { Tool } from '../tool.js';
 import type { Message } from '../value-objects/messages/index.js';
-import { warnDroppedCacheMarks, withoutToolOutputMarks } from '../cache-marks.js';
+import { withoutToolOutputMarks } from '../cache-marks.js';
 import type { CacheMarkReport, DroppedCacheMark } from '../cache-marks.js';
 import type { SystemMessage } from '../value-objects/messages/index.js';
 import type { ProviderTool } from '../value-objects/provider-tool.js';
@@ -46,7 +46,10 @@ export class TextRequest {
 
   #messages: readonly Message[];
 
-  #report: CacheMarkReport = warnDroppedCacheMarks;
+  /** This send's report, heard once, with every mark the send's body drops. */
+  #report: CacheMarkReport | null = null;
+
+  #reported = false;
 
   readonly #maxSteps: number;
 
@@ -112,26 +115,41 @@ export class TextRequest {
    * `cache_control` marks its output carried (G-391.2). Tool output is data on
    * every provider, so the strip happens here, where all of them read, rather
    * than in each provider's mapping; see droppedCacheMarks() for what went.
+   *
+   * Each tool result's log line is written the first time any read strips it
+   * (once, however often it is read or sent). The report set with
+   * reportCacheMarksTo() hears this request's complete list, on its first
+   * read after being set: the read its body is built from.
+   *
+   * @throws PrismError code `invalid_tool_output` when a tool's output refers
+   *   to itself, nests deeper than 480 levels, or cannot be expanded to send.
    */
   messages(): readonly Message[] {
-    return this.#prepare(this.#report).messages;
+    const prepared = this.#prepare(true);
+    if (this.#report !== null && !this.#reported) {
+      this.#reported = true;
+      if (prepared.dropped.length > 0) this.#report(prepared.dropped);
+    }
+
+    return prepared.messages;
   }
 
   /**
-   * The marks messages() takes out of tool output, as `tool_output` drops.
-   * Reading them reports nothing.
+   * The marks messages() takes out of tool output, as `tool_output` drops:
+   * complete, every time. Reading them reports and logs nothing.
    */
   droppedCacheMarks(): readonly DroppedCacheMark[] {
-    return this.#prepare(undefined).dropped;
+    return this.#prepare(false).dropped;
   }
 
   /**
-   * Where the marks stripped from tool output are reported, as messages()
-   * reads them for sending: each tool result once, however often it is read.
-   * Process warnings until set; a pending request sets its provider's report.
+   * Where this request's tool output drops are reported, complete, on the
+   * next read of messages() (the read a provider builds its body from). A
+   * pending request sets its provider's report on the request it sends.
    */
   reportCacheMarksTo(report: CacheMarkReport): this {
     this.#report = report;
+    this.#reported = false;
 
     return this;
   }
@@ -140,8 +158,8 @@ export class TextRequest {
   // tool output inside it is still an object someone else may hold, and a mark
   // written into it after the build must be stripped too. Reading is where the
   // wire body comes from, so it is where the strip has to happen.
-  #prepare(report: CacheMarkReport | undefined): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
-    const prepared = withoutToolOutputMarks(this.#messages, report);
+  #prepare(log: boolean): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
+    const prepared = withoutToolOutputMarks(this.#messages, log);
 
     // Frozen too, so what providers read cannot be added to in place.
     return { messages: Object.isFrozen(prepared.messages) ? prepared.messages : Object.freeze([...prepared.messages]), dropped: prepared.dropped };

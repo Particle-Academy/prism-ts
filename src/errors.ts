@@ -39,6 +39,8 @@ export type PrismErrorCode =
   | 'unresolved_tool_result'
   /** A tool call's or tool result's id, or result id, is not a string (a result id may also be null), or is empty where an id is required. */
   | 'invalid_tool_call_id'
+  /** A tool's output refers to itself, nests deeper than 480 levels, or would expand through shared values past what can be sent. */
+  | 'invalid_tool_output'
   /** A message's additional attributes set a field the request's structure rests on (role, content, tool-call fields). */
   | 'reserved_message_attribute'
   /** Replayed stored provider content could be read as something other than what was checked (a key shadowing another, a type that is not one plain lower-case name, or a block that does not belong where it is). */
@@ -277,6 +279,11 @@ export class PrismError extends Error {
       'invalid_tool_call_id',
       'A tool call or tool result in this request has an id that is not a string, or is empty where an id is required, so it could not be paired.',
     );
+  }
+
+  static invalidToolOutput(maxDepth: number): PrismError {
+    // PHP's message, for the cases it refuses (ToolOutputMarks::strip()).
+    return new PrismError('invalid_tool_output', `Prism: tool output nests deeper than ${maxDepth} levels, or refers to itself, so it cannot be sent.`);
   }
 
   static reservedMessageAttribute(): PrismError {
