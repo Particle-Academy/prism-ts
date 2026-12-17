@@ -281,8 +281,9 @@ On Anthropic:
   entry), which send a tool's result as returned, never pass one on; a
   provider registered later reads the same messages. On Anthropic a
   `cache_control` inside a replayed `*_tool_result` block is stripped too.
-  None is counted against the four or refused, and the caller's messages are
-  not modified. A mark on the tool result itself is kept only when you placed
+  The strip runs on every read, so a mark written into tool output after
+  the request was built is stripped as well. None is counted against the
+  four or refused, and the caller's messages are not modified. A mark on the tool result itself is kept only when you placed
   it through the cache API (`cacheType` on a tool result message, or
   `tool_result_cache_type`, on Anthropic).
 - Every mark dropped or stripped is reported before the request is sent: to

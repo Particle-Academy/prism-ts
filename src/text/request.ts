@@ -46,9 +46,6 @@ export class TextRequest {
 
   #messages: readonly Message[];
 
-  /** The messages as providers read them (tool output without cache marks), computed once per message list. */
-  #prepared: { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } | null = null;
-
   readonly #maxSteps: number;
 
   readonly #maxTokens: number | null;
@@ -123,14 +120,15 @@ export class TextRequest {
     return this.#prepare().dropped;
   }
 
+  // Stripped on every read, never cached: the list is a frozen copy, but the
+  // tool output inside it is still an object someone else may hold, and a mark
+  // written into it after the build must be stripped too. Reading is where the
+  // wire body comes from, so it is where the strip has to happen.
   #prepare(): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
-    if (this.#prepared === null) {
-      const prepared = withoutToolOutputMarks(this.#messages);
-      // Frozen too, so what providers read cannot be added to in place.
-      this.#prepared = { messages: Object.isFrozen(prepared.messages) ? prepared.messages : Object.freeze([...prepared.messages]), dropped: prepared.dropped };
-    }
+    const prepared = withoutToolOutputMarks(this.#messages);
 
-    return this.#prepared;
+    // Frozen too, so what providers read cannot be added to in place.
+    return { messages: Object.isFrozen(prepared.messages) ? prepared.messages : Object.freeze([...prepared.messages]), dropped: prepared.dropped };
   }
 
   maxSteps(): number {
@@ -187,14 +185,12 @@ export class TextRequest {
 
   addMessage(message: Message): this {
     this.#messages = Object.freeze([...this.#messages, message]);
-    this.#prepared = null;
 
     return this;
   }
 
   setMessages(messages: readonly Message[]): this {
     this.#messages = Object.freeze([...messages]);
-    this.#prepared = null;
 
     return this;
   }
