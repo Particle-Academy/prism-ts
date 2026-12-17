@@ -230,9 +230,18 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
   }
 }
 
-/** A tool-result block: a client tool's (`tool_result`) or a server or MCP tool's (`*_tool_result`). */
+/**
+ * A tool result, known by its position rather than by its type's name: a
+ * block holding a top-level `tool_use_id` (it answers a call, whatever its
+ * type), or one whose type is `tool_result` or ends in `_tool_result`.
+ * Everything in one is tool output, so a stored block cannot pass a mark
+ * through by naming its type something new.
+ */
 function isToolResultBlock(block: JsonValue): block is JsonObject {
-  return isJsonObject(block) && typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
+  if (!isJsonObject(block)) return false;
+  if (Object.prototype.hasOwnProperty.call(block, 'tool_use_id')) return true;
+
+  return typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
 }
 
 /**

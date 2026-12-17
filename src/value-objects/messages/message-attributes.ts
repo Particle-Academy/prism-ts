@@ -62,7 +62,7 @@ export function refuseReservedAttributes(messages: readonly Message[]): void {
 }
 
 /** The keys a replayed block or item is paired and typed by, on any provider. */
-const STRUCTURAL = new Set(['id', 'call_id', 'type', 'input', 'arguments', 'name', 'tool_use_id', 'content', 'output', 'role']);
+const STRUCTURAL = new Set(['id', 'call_id', 'type', 'input', 'arguments', 'name', 'tool_use_id', 'content', 'output', 'role', 'cache_control']);
 
 /** The structural keys, for the shared fixture's check (tests/fixtures/stored-content-keys.json). */
 export const STRUCTURAL_KEYS: ReadonlySet<string> = STRUCTURAL;

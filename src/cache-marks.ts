@@ -201,6 +201,23 @@ function asJson(value: unknown, key: string): unknown {
 
 const isContainer = (value: unknown): value is object => typeof value === 'object' && value !== null;
 
+/**
+ * Whether `key` is the mark key in any ASCII case (`Cache_Control` too): a
+ * decoder that matches keys without regard to case reads any of them as the
+ * mark. A-Z alone is lower-cased, as the stored-key rule lowers it; a key
+ * holding anything else is data.
+ */
+function isMarkKey(key: string): boolean {
+  if (key.length !== 13) return false;
+  let lowered = '';
+  for (let at = 0; at < key.length; at += 1) {
+    const code = key.charCodeAt(at);
+    lowered += String.fromCharCode(code >= 0x41 && code <= 0x5a ? code + 0x20 : code);
+  }
+
+  return lowered === 'cache_control';
+}
+
 /** A value JSON leaves out of an object, and writes as null in an array. */
 const isUnsendable = (value: unknown): boolean => value === undefined || typeof value === 'function' || typeof value === 'symbol';
 
@@ -300,8 +317,12 @@ function scalar(value: unknown): unknown {
  * and its values counted for each. Nothing is kept between walks, so every
  * read copies afresh. Iterative, linear in the containers and entries walked.
  *
+ * The key in any ASCII case (`Cache_Control`, `CACHE_CONTROL`) is a mark too,
+ * removed and counted like it.
+ *
  * With `keepRootMark`, a `cache_control` on `value` itself is kept as it is,
- * neither walked nor counted (a mark the cache API placed on the block).
+ * neither walked nor counted (a mark the cache API placed on the block); only
+ * that exact key, never another case of it.
  *
  * @throws PrismError code `invalid_tool_output` when the output refers to
  *   itself or nests deeper than MAX_TOOL_OUTPUT_DEPTH, when it would be more
@@ -327,8 +348,8 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }, ke
       const [key, child] = frame.entries[frame.at]!;
       frame.at += 1;
       const inObject = !Array.isArray(frame.out);
-      if (inObject && key === 'cache_control') {
-        if (keepRootMark && parents.length === 0) place(frame, key, child);
+      if (inObject && isMarkKey(key)) {
+        if (keepRootMark && parents.length === 0 && key === 'cache_control') place(frame, key, child);
         else frame.marks += 1;
         continue;
       }

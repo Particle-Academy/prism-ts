@@ -56,6 +56,10 @@ export class TextRequest {
   #held: DroppedCacheMark[] | null = null;
   /** Everything this request's call has reported. */
   #delivered: readonly DroppedCacheMark[] = [];
+  /** Whether a call has started (reportCacheMarksTo()): its first read is then its only one. */
+  #callStarted = false;
+  /** The call's one read of the messages, shared by the body, the report and every later read. */
+  #callRead: { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } | null = null;
 
   readonly #maxTokens: number | null;
 
@@ -189,6 +193,8 @@ export class TextRequest {
     this.#reported = false;
     this.#held = null;
     this.#delivered = [];
+    this.#callStarted = true;
+    this.#callRead = null;
 
     return this;
   }
@@ -197,11 +203,21 @@ export class TextRequest {
   // tool output inside it is still an object someone else may hold, and a mark
   // written into it after the build must be stripped too. Reading is where the
   // wire body comes from, so it is where the strip has to happen.
+  //
+  // Within a call (once reportCacheMarksTo() has run), the first read that
+  // logs is the call's only one: the body, the report and any later read
+  // share it, so each tool result's output is read once per call and the
+  // report names exactly what the body was built without. The copy shared is
+  // plain, so nothing written into the output after it can reach the wire.
   #prepare(log: boolean): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
+    if (this.#callRead !== null) return this.#callRead;
     const prepared = withoutToolOutputMarks(this.#messages, log);
 
     // Frozen too, so what providers read cannot be added to in place.
-    return { messages: Object.isFrozen(prepared.messages) ? prepared.messages : Object.freeze([...prepared.messages]), dropped: prepared.dropped };
+    const read = { messages: Object.isFrozen(prepared.messages) ? prepared.messages : Object.freeze([...prepared.messages]), dropped: prepared.dropped };
+    if (log && this.#callStarted) this.#callRead = read;
+
+    return read;
   }
 
   maxSteps(): number {
@@ -258,12 +274,14 @@ export class TextRequest {
 
   addMessage(message: Message): this {
     this.#messages = Object.freeze([...this.#messages, message]);
+    this.#callRead = null;
 
     return this;
   }
 
   setMessages(messages: readonly Message[]): this {
     this.#messages = Object.freeze([...messages]);
+    this.#callRead = null;
 
     return this;
   }
