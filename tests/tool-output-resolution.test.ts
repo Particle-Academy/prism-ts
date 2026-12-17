@@ -1,0 +1,166 @@
+import { describe, expect, it, vi } from 'vitest';
+import { AssistantMessage, Prism, ToolCall, ToolResult, ToolResultMessage, UserMessage } from '../src/index.js';
+import type { HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, ToolResultValue } from '../src/index.js';
+import { withoutCacheMarks } from '../src/cache-marks.js';
+
+// What the walk returns is what the encoder sends: the walk asks for a toJSON
+// result as JSON.stringify asks (once, with its key), walks what it gives, and
+// returns only plain arrays, objects and scalars, so the encoder has nothing
+// left to resolve. An array is refused by its length before anything is
+// allocated for it, so a sparse one cannot take the process down.
+
+const CHAT_OK = { id: 'c', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+const ANTHROPIC_OK = { id: 'msg_1', type: 'message', role: 'assistant', model: 'm', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } };
+const TOO_LARGE = { code: 'invalid_tool_output', message: 'Prism: tool output would be more than 1000000 JSON values, so it cannot be sent.' };
+const MARK = { type: 'ephemeral' };
+const phpLine = (count: number, type: string, id: string): string => `Prism: dropped ${count} tool_output cache breakpoint(s) from "${type}" "${id}" (tool output is data and never places a breakpoint).`;
+
+async function sendOutput(output: unknown, mode: 'text' | 'stream'): Promise<{ error: unknown; requests: HttpRequest[] }> {
+  const requests: HttpRequest[] = [];
+  const transport: HttpTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, body: CHAT_OK, rawBody: JSON.stringify(CHAT_OK) });
+  };
+  const streamTransport: HttpStreamTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { /* an empty stream */ })() });
+  };
+  const pending = Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport, streamTransport })
+    .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, output as ToolResultValue)])]);
+  try {
+    if (mode === 'text') await pending.asText();
+    else for await (const _event of pending.asStream()) { /* drained */ }
+  } catch (error) {
+    return { error, requests };
+  }
+  return { error: null, requests };
+}
+
+function sparse(length: number): unknown[] {
+  const array: unknown[] = [];
+  array.length = length;
+  return array;
+}
+
+describe.each(['text', 'stream'] as const)('an array longer than the value limit (%s)', (mode) => {
+  for (const [name, length] of [['2^32-1', 2 ** 32 - 1], ['2,000,000', 2_000_000], ['1,000,000 at the root', 1_000_000]] as const) {
+    it(`is refused by its length, ${name}, before anything is allocated or sent`, async () => {
+      const before = process.memoryUsage().heapUsed;
+      const sent = await sendOutput(name.endsWith('root') ? sparse(length) : { rows: sparse(length) }, mode);
+
+      expect(sent.error).toMatchObject(TOO_LARGE);
+      expect(sent.requests).toHaveLength(0);
+      expect(process.memoryUsage().heapUsed - before).toBeLessThan(64 * 1024 * 1024);
+    });
+  }
+
+  it('is sent at 999,999 entries in all (the root counted too)', () => {
+    expect(() => withoutCacheMarks(sparse(999_999), { count: 0 })).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The walked value is the encoded value, less the marks.
+// ---------------------------------------------------------------------------
+
+/** A seeded generator, so a failure is reproducible. */
+function rng(seed: number): () => number {
+  let state = seed >>> 0 || 1;
+  return () => {
+    state ^= state << 13; state >>>= 0;
+    state ^= state >>> 17;
+    state ^= state << 5; state >>>= 0;
+    return state / 2 ** 32;
+  };
+}
+
+function generated(next: () => number, depth: number): unknown {
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+  if (depth > 5 || next() < 0.3) return pick([null, true, false, 0, 7, -3, 1.5, 's', '', 'cache_control', undefined]);
+  const shape = pick(['object', 'array', 'toJSON', 'toJSON-of-toJSON', 'marked', 'own-toJSON', 'date', 'boxed', 'keyed']);
+  const children = (): unknown[] => Array.from({ length: Math.floor(next() * 4) }, () => generated(next, depth + 1));
+  switch (shape) {
+    case 'array': return children();
+    case 'toJSON': { const inner = generated(next, depth + 1); return { toJSON: () => inner }; }
+    // The encoder asks the outer one only; the object it returns is walked
+    // for its entries, and its own toJSON is a function, left out.
+    case 'toJSON-of-toJSON': { const inner = generated(next, depth + 1); return { toJSON: () => ({ toJSON: () => inner, cache_control: MARK, kept: 1 }) }; }
+    case 'own-toJSON': return Object.assign(Object.create({ toJSON(this: { v: unknown }) { return { v: this.v, cache_control: MARK }; } }) as object, { v: generated(next, depth + 1) });
+    case 'date': return new Date(Math.floor(next() * 1e12));
+    case 'boxed': return pick([new Number(3), new String('x'), new Boolean(false)]);
+    case 'keyed': { const seen: string[] = []; return { toJSON: (key: string) => { seen.push(key); return { key }; } }; }
+    default: {
+      const value: Record<string, unknown> = {};
+      children().forEach((child, index) => { value[`k${index}`] = child; });
+      if (shape === 'marked') value.cache_control = pick([MARK, null, { toJSON: () => MARK }]);
+      return value;
+    }
+  }
+}
+
+function withoutMarks(plain: unknown): unknown {
+  if (Array.isArray(plain)) return plain.map(withoutMarks);
+  if (plain !== null && typeof plain === 'object') return Object.fromEntries(Object.entries(plain).filter(([key]) => key !== 'cache_control').map(([key, item]) => [key, withoutMarks(item)]));
+  return plain;
+}
+
+function onlyPlain(value: unknown): boolean {
+  if (Array.isArray(value)) return Object.getPrototypeOf(value) === Array.prototype && value.every(onlyPlain);
+  if (value !== null && typeof value === 'object') {
+    return Object.getPrototypeOf(value) === Object.prototype && !('toJSON' in value) && Object.values(value).every(onlyPlain);
+  }
+  return value === null || ['string', 'number', 'boolean'].includes(typeof value);
+}
+
+describe('the walk returns what the encoder sends', () => {
+  it.each(Array.from({ length: 300 }, (_unused, seed) => seed + 1))('seed %i', (seed) => {
+    const value = { output: generated(rng(seed), 0) };
+    const encoded = JSON.parse(JSON.stringify(value)) as unknown;
+
+    const walked = withoutCacheMarks(value, { count: 0 });
+
+    expect(onlyPlain(walked)).toBe(true);
+    expect(JSON.parse(JSON.stringify(walked))).toEqual(withoutMarks(encoded));
+  });
+
+  it('asks a toJSON once, with the key the encoder would pass', () => {
+    const keys: string[] = [];
+    const held = { toJSON: (key: string) => { keys.push(key); return { cache_control: MARK, v: 1 }; } };
+
+    expect(withoutCacheMarks({ a: held, b: [held] }, { count: 0 })).toEqual({ a: { v: 1 }, b: [{ v: 1 }] });
+    expect(keys).toEqual(['a']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A replayed block's marks are logged once, however often it is sent.
+// ---------------------------------------------------------------------------
+
+describe('a replayed server tool result', () => {
+  it('is logged once across three sends, and its marks never reach the wire', async () => {
+    const stored = new AssistantMessage('found', [], {
+      content_blocks: [
+        { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: {} },
+        { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [{ type: 'text', text: 'x', cache_control: MARK }] },
+      ],
+    });
+    const requests: HttpRequest[] = [];
+    const transport: HttpTransport = (request) => {
+      requests.push(request);
+      return Promise.resolve({ status: 200, headers: {}, body: ANTHROPIC_OK as JsonObject, rawBody: JSON.stringify(ANTHROPIC_OK) });
+    };
+    const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    try {
+      for (let send = 0; send < 3; send += 1) {
+        await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport }).withMessages([new UserMessage('q'), stored, new UserMessage('n')]).asText();
+      }
+      const lines = warned.mock.calls.filter((call) => JSON.stringify(call[1]).includes('PRISM_CACHE_MARK_DROPPED')).map((call) => String(call[0]));
+
+      expect(requests).toHaveLength(3);
+      expect(requests.map((request) => String(request.body).includes('cache_control'))).toEqual([false, false, false]);
+      expect(lines).toEqual([phpLine(1, 'web_search_tool_result', 'srvtoolu_1')]);
+    } finally {
+      warned.mockRestore();
+    }
+  });
+});
