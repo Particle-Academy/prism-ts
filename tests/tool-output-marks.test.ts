@@ -341,6 +341,55 @@ describe('the tool_output line, from the shared vectors', () => {
   }
 });
 
+// The line is read by people and by log tooling, so nothing in it may move
+// the cursor, reorder what is shown, or end a log record. One spelled-out set,
+// the same in all three languages, each member written as \uXXXX.
+const ESCAPED_RANGES: Array<[string, number[]]> = [
+  ['C0', range(0x00, 0x1f)],
+  ['DEL', [0x7f]],
+  ['C1', range(0x80, 0x9f)],
+  ['line and paragraph separators', [0x2028, 0x2029]],
+  ['bidi marks', [0x200e, 0x200f]],
+  ['bidi embeddings and overrides', range(0x202a, 0x202e)],
+  ['bidi isolates', range(0x2066, 0x2069)],
+  ['byte order mark', [0xfeff]],
+];
+
+function range(from: number, to: number): number[] {
+  return Array.from({ length: to - from + 1 }, (_, index) => from + index);
+}
+
+const SHORT_ESCAPES = new Set([0x08, 0x09, 0x0a, 0x0c, 0x0d]);
+
+describe.each(ESCAPED_RANGES)('the tool_output line escapes %s', (_name, codepoints) => {
+  it('as \\uXXXX, in the id it writes, on the wire path', async () => {
+    for (const codepoint of codepoints) {
+      const id = `call${String.fromCharCode(codepoint)}x`;
+      const warnings = await warningsDuring(async () => {
+        const { transport } = transportTo(CHAT_OK);
+        await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport })
+          .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall(id, 'lookup', {})]), new ToolResultMessage([new ToolResult(id, 'lookup', {}, marksAtDepths(1))])]).asText();
+      });
+      expect(warnings).toHaveLength(1);
+      const line = warnings[0]!;
+      expect(line.includes(String.fromCharCode(codepoint)), `U+${codepoint.toString(16)} raw`).toBe(false);
+      if (!SHORT_ESCAPES.has(codepoint)) {
+        expect(line, `U+${codepoint.toString(16)}`).toContain(`"call\\u${codepoint.toString(16).padStart(4, '0')}x"`);
+      }
+    }
+  });
+
+  it('as \\uXXXX, in the type it writes', () => {
+    for (const codepoint of codepoints) {
+      const line = toolOutputLine(1, `t${String.fromCharCode(codepoint)}`, 'id');
+      expect(line.includes(String.fromCharCode(codepoint)), `U+${codepoint.toString(16)} raw`).toBe(false);
+      if (!SHORT_ESCAPES.has(codepoint)) {
+        expect(line, `U+${codepoint.toString(16)}`).toContain(`"t\\u${codepoint.toString(16).padStart(4, '0')}"`);
+      }
+    }
+  });
+});
+
 describe('a tool result is reported once', () => {
   it('however often its request is read and sent, and in a second request holding the same tool result', async () => {
     const toolResult = new ToolResult('call_7', 'search', {}, marksAtDepths(2));
