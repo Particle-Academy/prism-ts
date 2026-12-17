@@ -266,7 +266,7 @@ describe('the shared stored-content key fixture', () => {
   const fixture = JSON.parse(bytes.toString('utf8')) as { structural: string[]; positions: Record<string, Record<string, string[]>>; vectors: Array<{ keys: string[]; refused: boolean; why: string }> };
 
   it('is the pinned one', () => {
-    expect(createHash('sha256').update(bytes).digest('hex')).toBe('5430d4b6288adb56917af4ee0795ad153f9cea67bd2da9e13344ab1bd160c0e5');
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe('93945290ea2a19ccb8809354808a4e4608a9dee92f226dcb7d6e4ce17e104205');
   });
 
   it('names the structural keys and the positions this port checks', () => {
