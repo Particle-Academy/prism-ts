@@ -28,7 +28,7 @@ export class ModerationPendingRequest {
 
   /** APPENDS, so several calls moderate several inputs in one request. */
   withInput(...inputs: readonly string[]): this {
-    this.#inputs.push(...inputs);
+    for (const input of inputs) this.#inputs.push(input);
 
     return this;
   }

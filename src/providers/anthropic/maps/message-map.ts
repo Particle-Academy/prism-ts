@@ -484,7 +484,8 @@ function mapAssistantMessage(
     if (!thinking.every((block) => isJsonObject(block) && (block.type === 'thinking' || block.type === 'redacted_thinking'))) throw PrismError.unreplayableStoredContent();
     refuseAmbiguousStoredContent(thinking.filter(isJsonObject));
     refuseRoleKeys(thinking.filter(isJsonObject));
-    content.push(...thinking);
+    // One at a time: spreading stored blocks (any number) into one call throws past ~150k.
+    for (const block of thinking) content.push(block);
   } else if (typeof thinking === 'string' && typeof signature === 'string') {
     content.push({ type: 'thinking', thinking, signature });
   }

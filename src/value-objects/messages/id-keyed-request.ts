@@ -38,7 +38,8 @@ export function buildIdKeyedMessages(
 
   for (const [index, message] of replayableMessages(messages).entries()) {
     const mapped = mapMessage(message);
-    built.push(...mapped);
+    // One at a time: a tool result message maps to one item per result.
+    for (const item of mapped) built.push(item);
     const source = messages[index];
     if (source?.type !== 'assistant') continue;
     const sent = mapped[0]?.tool_calls;
