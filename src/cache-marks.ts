@@ -66,33 +66,38 @@ const REPLACEMENT = String.fromCharCode(0xfffd);
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 /**
- * `value` as PHP's json_encode writes it with JSON_UNESCAPED_SLASHES |
- * JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE: slashes and Unicode
- * as they are, control characters escaped, U+2028 and U+2029 escaped, and an
- * invalid unit (a lone surrogate) as U+FFFD. Nothing a model or a tool chose
- * can break the line it is written into.
+ * `value` as a JSON string for the log line, as particle-academy/prism's
+ * ToolOutputMarks::quote() writes it: an invalid unit (a lone surrogate) as
+ * U+FFFD, `"` and the backslash escaped, every LOG_ESCAPED codepoint as a
+ * lowercase \uXXXX (no short forms: a tab is \u0009), and everything else
+ * (slashes, other Unicode) as it is. Nothing a model or a tool chose can
+ * break, forge or reorder the line it is written into.
  */
 function jsonString(value: string): string {
-  let out = '';
-  for (const char of JSON.stringify(value.replace(LONE_SURROGATE, REPLACEMENT))) {
+  let out = '"';
+  for (const char of value.replace(LONE_SURROGATE, REPLACEMENT)) {
     const codepoint = char.codePointAt(0)!;
-    out += LOG_ESCAPED.has(codepoint) ? `\\u${codepoint.toString(16).padStart(4, '0')}` : char;
+    if (char === '"' || char === '\\') out += `\\${char}`;
+    else if (LOG_ESCAPED.has(codepoint)) out += `\\u${codepoint.toString(16).padStart(4, '0')}`;
+    else out += char;
   }
 
-  return out;
+  return `${out}"`;
 }
 
 /**
- * Codepoints the line never writes raw, because each can move the cursor,
- * reorder what a reader sees, or end a log record: C0 (which JSON already
- * escapes), DEL, C1, the line and paragraph separators, the bidi marks,
- * embeddings, overrides and isolates, and the byte order mark. Spelled out
- * codepoint by codepoint, identically in every language's port.
+ * Codepoints the line writes as a lowercase \uXXXX, because each can move the
+ * cursor, reorder what a reader sees, or end a log record: C0, DEL, C1 (with
+ * NEL and the 8-bit CSI), the Arabic letter mark, the LRM/RLM marks, the line
+ * and paragraph separators, the bidi embeddings and overrides, the bidi
+ * isolates and the byte order mark. particle-academy/prism's
+ * ToolOutputMarks::LOG_ESCAPED, spelled out the same in every port.
  */
 const LOG_ESCAPED: ReadonlySet<number> = new Set([
   ...codepoints(0x0000, 0x001f),
   0x007f,
   ...codepoints(0x0080, 0x009f),
+  0x061c,
   0x200e, 0x200f,
   0x2028, 0x2029,
   ...codepoints(0x202a, 0x202e),
@@ -150,15 +155,17 @@ export const warnDroppedCacheMarks: CacheMarkReport = (dropped) => {
 export const MAX_TOOL_OUTPUT_DEPTH = 480;
 
 /**
- * How far values shared by several references may expand tool output beyond
- * what was walked, in values. A value referenced from two places is sent
- * twice; a few levels of that is exponential, and could not be encoded.
+ * How many values (containers and scalars, a shared one counted once per
+ * place it appears) tool output may hold as JSON; more is refused before
+ * anything is sent, as particle-academy/prism refuses it
+ * (ToolOutputMarks::MAX_NODES). Output small in memory can be huge as JSON
+ * when it holds the same value many times over.
  */
-export const MAX_TOOL_OUTPUT_EXPANSION = 1_000_000;
+export const MAX_TOOL_OUTPUT_VALUES = 1_000_000;
 
 /**
  * What JSON would send for `value`, one level: a `toJSON` result (asked for
- * once), a boxed primitive's value, or the value itself.
+ * once, as JSON.stringify asks), a boxed primitive's value, or the value itself.
  */
 function asJson(value: unknown, key: string): unknown {
   if (typeof value !== 'object' || value === null) return value;
@@ -171,6 +178,9 @@ function asJson(value: unknown, key: string): unknown {
 
 const isContainer = (value: unknown): value is object => typeof value === 'object' && value !== null;
 
+/** A value JSON leaves out of an object, and writes as null in an array. */
+const isUnsendable = (value: unknown): boolean => value === undefined || typeof value === 'function' || typeof value === 'symbol';
+
 /** A container being copied: its entries, read once, and what is known of it so far. */
 interface Frame {
   readonly raw: object;
@@ -179,34 +189,48 @@ interface Frame {
   readonly out: unknown[] | Record<string, unknown>;
   readonly key: string;
   readonly depth: number;
+  /** The output's value count when this container was counted. */
+  readonly counted: number;
   at: number;
   /** Containers from this one down its deepest branch, itself included. */
   height: number;
   /** cache_control keys removed below it, once per place each is sent. */
   marks: number;
-  /** Values JSON would send for it, itself included. */
-  size: number;
 }
 
 /** A container already copied in this walk. */
 interface Copied { readonly copy: unknown; readonly height: number; readonly marks: number; readonly size: number }
 
-function frameOf(raw: object, node: object, key: string, depth: number): Frame {
+function frameOf(raw: object, node: object, key: string, depth: number, counted: number): Frame {
   const entries: Array<readonly [string, unknown]> = [];
   if (Array.isArray(node)) {
     const length = node.length;
     for (let index = 0; index < length; index += 1) entries.push([String(index), node[index] as unknown]);
 
-    return { raw, node, entries, out: new Array<unknown>(length).fill(null), key, depth, at: 0, height: 1, marks: 0, size: 1 };
+    return { raw, node, entries, out: new Array<unknown>(length).fill(null), key, depth, counted, at: 0, height: 1, marks: 0 };
   }
 
-  return { raw, node, entries: Object.entries(node), out: {}, key, depth, at: 0, height: 1, marks: 0, size: 1 };
+  return { raw, node, entries: Object.entries(node), out: {}, key, depth, counted, at: 0, height: 1, marks: 0 };
 }
 
 function place(frame: Frame, key: string, value: unknown): void {
   if (Array.isArray(frame.out)) frame.out[Number(key)] = value;
   // Defined, not assigned: a key named `__proto__` stays a key.
   else Object.defineProperty(frame.out, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** `values`, refused past MAX_TOOL_OUTPUT_VALUES. */
+function counted(values: number): number {
+  if (values > MAX_TOOL_OUTPUT_VALUES) throw PrismError.toolOutputTooLarge(MAX_TOOL_OUTPUT_VALUES);
+
+  return values;
+}
+
+/** A scalar as JSON sends it; a number JSON cannot write is refused, as PHP refuses it. */
+function scalar(value: unknown): unknown {
+  if (typeof value === 'number' && !Number.isFinite(value)) throw PrismError.toolOutputNotFinite();
+
+  return value;
 }
 
 /**
@@ -221,51 +245,64 @@ function place(frame: Frame, key: string, value: unknown): void {
  *
  * A container reached again in the same walk (shared by two references) is
  * not walked again: every reference gets its one stripped copy, its marks
- * counted for each. Nothing is kept between walks, so every read copies
- * afresh. Iterative, linear in the containers and entries walked.
+ * and its values counted for each. Nothing is kept between walks, so every
+ * read copies afresh. Iterative, linear in the containers and entries walked.
+ *
+ * With `keepRootMark`, a `cache_control` on `value` itself is kept as it is,
+ * neither walked nor counted (a mark the cache API placed on the block).
  *
  * @throws PrismError code `invalid_tool_output` when the output refers to
- *   itself, nests deeper than MAX_TOOL_OUTPUT_DEPTH, or would expand, through
- *   shared values, past MAX_TOOL_OUTPUT_EXPANSION values more than were walked.
+ *   itself or nests deeper than MAX_TOOL_OUTPUT_DEPTH, when it would be more
+ *   than MAX_TOOL_OUTPUT_VALUES JSON values, or when it holds a number JSON
+ *   cannot write (Infinity, NaN); each with particle-academy/prism's message.
  */
-export function withoutCacheMarks(value: unknown, removed: { count: number }): JsonValue {
+export function withoutCacheMarks(value: unknown, removed: { count: number }, keepRootMark = false): JsonValue {
   const rootNode = asJson(value, '');
-  if (!isContainer(rootNode)) return rootNode as JsonValue;
+  if (!isContainer(rootNode)) return scalar(rootNode) as JsonValue;
 
   const copied = new Map<object, Copied>();
   const onPath = new Set<object>();
-  let walked = 0;
+  // Values JSON would write, a shared one once per place, as PHP counts them.
+  let values = 1;
   const parents: Frame[] = [];
   const raw = isContainer(value) ? value : rootNode;
   onPath.add(raw);
   onPath.add(rootNode);
-  let frame = frameOf(raw, rootNode, '', 1);
+  let frame = frameOf(raw, rootNode, '', 1, values);
 
   for (;;) {
     if (frame.at < frame.entries.length) {
       const [key, child] = frame.entries[frame.at]!;
       frame.at += 1;
-      walked += 1;
-      if (!Array.isArray(frame.out) && key === 'cache_control') {
-        frame.marks += 1;
+      const inObject = !Array.isArray(frame.out);
+      if (inObject && key === 'cache_control') {
+        if (keepRootMark && parents.length === 0) place(frame, key, child);
+        else frame.marks += 1;
         continue;
       }
       if (isContainer(child)) {
         const known = copied.get(child);
         if (known !== undefined) {
           if (frame.depth + known.height > MAX_TOOL_OUTPUT_DEPTH) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
+          values = counted(values + known.size);
           place(frame, key, known.copy);
           frame.height = Math.max(frame.height, known.height + 1);
           frame.marks += known.marks;
-          frame.size += known.size;
           continue;
         }
         if (onPath.has(child)) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
       }
       const node = asJson(child, key);
+      if (isUnsendable(node)) {
+        // Left out of an object, as JSON leaves it; null in an array.
+        if (inObject) continue;
+        values = counted(values + 1);
+        place(frame, key, null);
+        continue;
+      }
+      values = counted(values + 1);
       if (!isContainer(node)) {
-        place(frame, key, node);
-        frame.size += 1;
+        place(frame, key, scalar(node));
         continue;
       }
       if (onPath.has(node) || frame.depth + 1 > MAX_TOOL_OUTPUT_DEPTH) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
@@ -273,15 +310,14 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }): J
       const childRaw = isContainer(child) ? child : node;
       onPath.add(childRaw);
       onPath.add(node);
-      frame = frameOf(childRaw, node, key, frame.depth + 1);
+      frame = frameOf(childRaw, node, key, frame.depth + 1, values);
       continue;
     }
 
-    const done: Copied = { copy: frame.out, height: frame.height, marks: frame.marks, size: frame.size };
+    const done: Copied = { copy: frame.out, height: frame.height, marks: frame.marks, size: values - frame.counted + 1 };
     onPath.delete(frame.raw);
     onPath.delete(frame.node);
     copied.set(frame.raw, done);
-    if (done.size > walked + MAX_TOOL_OUTPUT_EXPANSION) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
     const parent = parents.pop();
     if (parent === undefined) {
       removed.count += done.marks;
@@ -291,7 +327,6 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }): J
     place(parent, frame.key, done.copy);
     parent.height = Math.max(parent.height, done.height + 1);
     parent.marks += done.marks;
-    parent.size += done.size;
     frame = parent;
   }
 }

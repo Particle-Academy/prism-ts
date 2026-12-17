@@ -348,6 +348,7 @@ const ESCAPED_RANGES: Array<[string, number[]]> = [
   ['C0', range(0x00, 0x1f)],
   ['DEL', [0x7f]],
   ['C1', range(0x80, 0x9f)],
+  ['Arabic letter mark', [0x061c]],
   ['line and paragraph separators', [0x2028, 0x2029]],
   ['bidi marks', [0x200e, 0x200f]],
   ['bidi embeddings and overrides', range(0x202a, 0x202e)],
@@ -359,13 +360,21 @@ function range(from: number, to: number): number[] {
   return Array.from({ length: to - from + 1 }, (_, index) => from + index);
 }
 
-// The one form each is written in. The five JSON short forms are what PHP's
-// json_encode writes today; the regenerated shared fixture decides them.
-const SHORT_ESCAPES = new Map<number, string>([[0x08, '\\b'], [0x09, '\\t'], [0x0a, '\\n'], [0x0c, '\\f'], [0x0d, '\\r']]);
-const escapedAs = (codepoint: number): string => SHORT_ESCAPES.get(codepoint) ?? `\\u${codepoint.toString(16).padStart(4, '0')}`;
+// The one form each is written in, as particle-academy/prism #213 writes it:
+// lowercase \uXXXX, with no short forms (a tab is \u0009, never \t).
+const escapedAs = (codepoint: number): string => `\\u${codepoint.toString(16).padStart(4, '0')}`;
 
-// particle-academy/prism's refusal, byte for byte, for a cycle, a depth and an expansion alike.
+// particle-academy/prism's refusals, byte for byte.
 const REFUSAL = { code: 'invalid_tool_output', message: 'Prism: tool output nests deeper than 480 levels, or refers to itself, so it cannot be sent.' };
+const TOO_LARGE = { code: 'invalid_tool_output', message: 'Prism: tool output would be more than 1000000 JSON values, so it cannot be sent.' };
+const NOT_FINITE = { code: 'invalid_tool_output', message: 'Prism: tool output holds INF or NAN, which JSON cannot send.' };
+
+describe('the tool_output line leaves the neighbours of the set as they are', () => {
+  it('writes quote and backslash escaped, and slashes, NBSP, ZWJ, NNBSP, U+206A, U+FFFE and accents raw', () => {
+    const raw = ['/', String.fromCharCode(0xa0), String.fromCharCode(0x200d), String.fromCharCode(0x202f), String.fromCharCode(0x206a), String.fromCharCode(0xfffe), String.fromCharCode(0xe9)].join('');
+    expect(toolOutputLine(1, 'tool_result', `a"b\\c${raw}`)).toBe(`Prism: dropped 1 tool_output cache breakpoint(s) from "tool_result" "a\\"b\\\\c${raw}" (tool output is data and never places a breakpoint).`);
+  });
+});
 
 describe.each(ESCAPED_RANGES)('the tool_output line escapes %s', (_name, codepoints) => {
   it('as \\uXXXX, in the id it writes, on the wire path', async () => {
@@ -711,7 +720,7 @@ describe.each(['text', 'stream'] as const)('tool output that cannot be sent (%s)
     const heap = process.memoryUsage().heapUsed;
     const sent = await sendOutput(node, mode);
 
-    expect(sent.error).toMatchObject(REFUSAL);
+    expect(sent.error).toMatchObject(TOO_LARGE);
     expect(sent.requests).toHaveLength(0);
     expect(Date.now() - started).toBeLessThan(2000);
     expect(process.memoryUsage().heapUsed - heap).toBeLessThan(64 * 1024 * 1024);
@@ -728,6 +737,47 @@ describe.each(['text', 'stream'] as const)('tool output that cannot be sent (%s)
     expect(String(sent.requests[0]!.body).split('"x":[1,2]').length - 1).toBe(3);
     expect(reports).toEqual([toolOutput(3)]);
     expect(shared).toHaveProperty('cache_control');
+  });
+
+  // Every value JSON writes counts (the top-level list, each container, each
+  // scalar), a shared one once per place: 1,000,000 go, 1,000,001 do not.
+  it('sends 1,000,000 JSON values: a list of 999,999 numbers', async () => {
+    const sent = await sendOutput(new Array<number>(999_999).fill(7), mode);
+
+    expect(sent.error).toBeNull();
+    expect(sent.requests).toHaveLength(1);
+  });
+
+  it('refuses 1,000,001 JSON values: a list of 1,000,000 numbers', async () => {
+    const sent = await sendOutput(new Array<number>(1_000_000).fill(7), mode);
+
+    expect(sent.error).toMatchObject(TOO_LARGE);
+    expect(sent.requests).toHaveLength(0);
+  });
+
+  it('sends 1,000,000 JSON values through a shared list: 999 places of 1,000 numbers', async () => {
+    const shared = new Array<number>(1000).fill(7);
+    const sent = await sendOutput(new Array<number[]>(999).fill(shared), mode);
+
+    expect(sent.error).toBeNull();
+    expect(sent.requests).toHaveLength(1);
+  });
+
+  it('refuses 1,000,001 JSON values through a shared list: 1,000 places of 999 numbers', async () => {
+    const shared = new Array<number>(999).fill(7);
+    const sent = await sendOutput(new Array<number[]>(1000).fill(shared), mode);
+
+    expect(sent.error).toMatchObject(TOO_LARGE);
+    expect(sent.requests).toHaveLength(0);
+  });
+
+  it('refuses a number JSON cannot write, as PHP refuses INF and NAN', async () => {
+    for (const output of [[Number.NaN], { a: { b: Number.POSITIVE_INFINITY } }, [Number.NEGATIVE_INFINITY], [new Number(Number.NaN)], Number.NaN]) {
+      const sent = await sendOutput(output, mode);
+
+      expect(sent.error, String(output)).toMatchObject(NOT_FINITE);
+      expect(sent.requests).toHaveLength(0);
+    }
   });
 });
 

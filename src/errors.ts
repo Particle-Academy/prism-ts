@@ -286,6 +286,16 @@ export class PrismError extends Error {
     return new PrismError('invalid_tool_output', `Prism: tool output nests deeper than ${maxDepth} levels, or refers to itself, so it cannot be sent.`);
   }
 
+  static toolOutputTooLarge(maxValues: number): PrismError {
+    // PHP's message (ToolOutputMarks::counted()).
+    return new PrismError('invalid_tool_output', `Prism: tool output would be more than ${maxValues} JSON values, so it cannot be sent.`);
+  }
+
+  static toolOutputNotFinite(): PrismError {
+    // PHP's message (ToolOutputMarks::jsonNode()).
+    return new PrismError('invalid_tool_output', 'Prism: tool output holds INF or NAN, which JSON cannot send.');
+  }
+
   static reservedMessageAttribute(): PrismError {
     return new PrismError(
       'reserved_message_attribute',

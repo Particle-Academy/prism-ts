@@ -43,6 +43,7 @@ export { Anthropic } from './providers/anthropic/anthropic.js';
 export type { AnthropicConfig } from './providers/anthropic/anthropic.js';
 export type { CacheMarkReport, CacheMarkOrigin, DroppedBreakpoint, DroppedCacheMark, StrippedToolOutputMark } from './providers/anthropic/cache-control.js';
 export { CACHE_MARK_DROPPED_WARNING, toolOutputLine } from './providers/anthropic/cache-control.js';
+export { MAX_TOOL_OUTPUT_DEPTH, MAX_TOOL_OUTPUT_VALUES } from './cache-marks.js';
 export { registerProvider, registeredProviders, resolveProvider } from './providers/registry.js';
 export type { ProviderFactory, RegisterProviderOptions } from './providers/registry.js';
 export { configureProviders } from './providers/compatible.js';

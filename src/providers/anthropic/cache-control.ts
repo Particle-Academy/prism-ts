@@ -243,7 +243,7 @@ function isToolResultBlock(block: JsonValue): block is JsonObject {
  * `origins`); one that arrived with stored content is stripped like the rest.
  *
  * Every tool-result block is replaced in its content by a copy, deep below
- * it, read once (withoutCacheMarks()), so what is checked is what is sent and
+ * it, read once in one walk (withoutCacheMarks()), so what is checked is what is sent and
  * a caller's stored block is never written to; a kept origin moves to the
  * copy. The marks are reported per block, naming its type and `tool_use_id`,
  * as particle-academy/prism names them.
@@ -257,15 +257,9 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
       if (!isToolResultBlock(block)) continue;
       const own = origins.has(block) && 'cache_control' in block;
       const removed = { count: 0 };
-      const copy: JsonObject = {};
-      for (const [key, child] of Object.entries(block)) {
-        if (key === 'cache_control') {
-          if (own) copy[key] = child;
-          else removed.count += 1;
-          continue;
-        }
-        Object.defineProperty(copy, key, { value: withoutCacheMarks(child, removed), enumerable: true, writable: true, configurable: true });
-      }
+      // The whole block in one walk, as PHP strips it: its values are counted
+      // against one limit, and a value it shares between keys is copied once.
+      const copy = withoutCacheMarks(block, removed, own) as JsonObject;
       content[at] = copy;
       const origin = origins.get(block);
       if (origin !== undefined) origins.set(copy, origin);
