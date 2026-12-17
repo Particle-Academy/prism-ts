@@ -211,26 +211,45 @@ interface Frame {
 /** A container already copied in this walk. */
 interface Copied { readonly copy: unknown; readonly height: number; readonly marks: number; readonly size: number }
 
-/**
- * Refused when an array's entries alone would take the count past the limit:
- * each entry is at least one value (a hole is sent as null), so an array is
- * judged by its length before anything is read or allocated for it. A sparse
- * array can claim a length of 2^32-1 while holding nothing.
- */
-function fitsLength(node: object, values: number): void {
-  if (Array.isArray(node)) counted(values + node.length);
-}
+/** The intrinsic `length` of a typed array, which neither a subclass nor an own property can answer for. */
+const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, 'length')!.get!;
 
-function frameOf(raw: object, node: object, key: string, depth: number, counted: number): Frame {
+/**
+ * A container's entries, judged by size before any is read or allocated:
+ * refused when its entries alone would take the count past the limit (each
+ * is at least one value; a hole is sent as null).
+ *
+ * An array's `length` is read ONCE, and that one answer sizes everything: a
+ * proxy cannot pass the check with one length and be copied with another. A
+ * sparse array can claim a length of 2^32-1 while holding nothing. A typed
+ * array is judged by its intrinsic length before its keys are listed (JSON
+ * writes it as an object of its indexes), and an object by its key count
+ * before a value is read. Each value is then read once, by the key listed,
+ * as JSON reads it.
+ */
+function frameOf(raw: object, node: object, key: string, depth: number, values: number): Frame {
   const entries: Array<readonly [string, unknown]> = [];
   if (Array.isArray(node)) {
-    const length = node.length;
+    const length: number = node.length;
+    counted(values + length);
     for (let index = 0; index < length; index += 1) entries.push([String(index), node[index] as unknown]);
 
-    return { raw, node, entries, out: new Array<unknown>(length).fill(null), key, depth, counted, at: 0, height: 1, marks: 0 };
+    return { raw, node, entries, out: new Array<unknown>(length).fill(null), key, depth, counted: values, at: 0, height: 1, marks: 0 };
   }
+  if (ArrayBuffer.isView(node)) {
+    let length = 0;
+    try {
+      length = typedArrayLength.call(node) as number;
+    } catch {
+      // A DataView: no indexes of its own.
+    }
+    counted(values + length);
+  }
+  const keys = Object.keys(node);
+  counted(values + keys.length);
+  for (const each of keys) entries.push([each, (node as Record<string, unknown>)[each]]);
 
-  return { raw, node, entries: Object.entries(node), out: {}, key, depth, counted, at: 0, height: 1, marks: 0 };
+  return { raw, node, entries, out: {}, key, depth, counted: values, at: 0, height: 1, marks: 0 };
 }
 
 function place(frame: Frame, key: string, value: unknown): void {
@@ -288,7 +307,6 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }, ke
   const raw = isContainer(value) ? value : rootNode;
   onPath.add(raw);
   onPath.add(rootNode);
-  fitsLength(rootNode, values);
   let frame = frameOf(raw, rootNode, '', 1, values);
 
   for (;;) {
@@ -327,7 +345,6 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }, ke
         continue;
       }
       if (onPath.has(node) || frame.depth + 1 > MAX_TOOL_OUTPUT_DEPTH) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
-      fitsLength(node, values);
       parents.push(frame);
       const childRaw = isContainer(child) ? child : node;
       onPath.add(childRaw);
