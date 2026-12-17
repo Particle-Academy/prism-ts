@@ -1,3 +1,5 @@
+import { phpTrim } from '../../internal/php-trim.js';
+
 /**
  * The Anthropic models that take a system message in the message list (a
  * mid-conversation system message). Any other model answers one with a 400
@@ -27,5 +29,5 @@ const ACCEPTS_SYSTEM_MESSAGES: ReadonlySet<string> = new Set([
 
 /** Whether `model` takes a system message in the message list on Anthropic. */
 export function anthropicAcceptsSystemMessages(model: string): boolean {
-  return ACCEPTS_SYSTEM_MESSAGES.has(model.replace(/^[ \n\r\t\v\0]+|[ \n\r\t\v\0]+$/g, '').replace(/-[0-9]{8}$/, ''));
+  return ACCEPTS_SYSTEM_MESSAGES.has(phpTrim(model).replace(/-[0-9]{8}$/, ''));
 }

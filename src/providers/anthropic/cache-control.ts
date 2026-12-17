@@ -1,6 +1,7 @@
 import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
+import { phpTrim } from '../../internal/php-trim.js';
 
 /** Anthropic's limit on `cache_control` breakpoints in one request, the top-level automatic one included. */
 export const MAX_CACHE_BREAKPOINTS = 4;
@@ -98,8 +99,6 @@ export function cacheControlOf(source: CarriesProviderOptions): JsonObject | nul
   return control;
 }
 
-/** The characters PHP's trim() removes, which the reference trims a hint TTL with. */
-const PHP_TRIM = /^[ \n\r\t\v\0]+|[ \n\r\t\v\0]+$/g;
 
 /** The reference's TTL grammar: digits, optional ASCII whitespace, an optional unit. */
 const TTL_GRAMMAR = /^([0-9]+)[ \t\n\v\f\r]*([smhd])?$/i;
@@ -116,7 +115,8 @@ const UNIT_SECONDS: Readonly<Record<string, number>> = { s: 1, m: 60, h: 3600, d
  */
 export function hintCacheControl(ttl: string | null): JsonObject {
   if (ttl === null) return { type: 'ephemeral' };
-  const match = TTL_GRAMMAR.exec(ttl.replace(PHP_TRIM, ''));
+  // Trimmed as PHP's trim() trims it, as the reference reads it.
+  const match = TTL_GRAMMAR.exec(phpTrim(ttl));
   const seconds = match === null ? 3600 : Math.max(60, Number(match[1]) * UNIT_SECONDS[(match[2] ?? 's').toLowerCase()]!);
 
   return seconds <= 300 ? { type: 'ephemeral' } : { type: 'ephemeral', ttl: '1h' };
