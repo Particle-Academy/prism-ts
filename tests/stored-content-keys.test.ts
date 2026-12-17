@@ -196,12 +196,15 @@ describe('refuseAmbiguousStoredContent', () => {
   it.each([
     [{ id: 'x', ID: 'y' }], [{ Id: 'x' }], [{ call_id: 'x', CALL_ID: 'y' }], [{ '\uff49d': 'x' }],
     [{ 'tool_u\u017fe_id': 'x' }], [{ '\u{1D42D}ype': 'tool_use' }], [{ a: 1, A: 2 }], [{ Role: 'assistant' }], [{ Output: 'x' }],
+    // The shared ASCII rule: any non-ASCII key, whatever a fold makes of it
+    // (a decoder ignoring case as Java does reads a dotless i as I).
+    [{ 'call_ıd': 'x' }], [{ 'call_İd': 'x' }], [{ 'café': 1 }],
     [{ Type: 'x' }], [{ Input: {} }], [{ Arguments: '{}' }], [{ Name: 'x' }], [{ Content: [] }], [{ Tool_Use_Id: 'x' }], [{ CALL_ID: 'x' }], [{ ID: 'x' }],
   ])('refuses %o', (object) => {
     expect(code({ type: 'text', ...object } as JsonObject)).toBe('unreplayable_stored_content');
   });
 
-  it.each([[{ id: 'x', type: 'tool_use', name: 'f', input: {}, cache_control: {} }], [{ type: 'thinking', thinking: 't', signature: 's' }], [{ Status: 'x' }], [{ 'call_\u0131d': 'x' }], [{ 'call_\u0130d': 'x' }]])(
+  it.each([[{ id: 'x', type: 'tool_use', name: 'f', input: {}, cache_control: {} }], [{ type: 'thinking', thinking: 't', signature: 's' }], [{ Status: 'x' }], [{ 'x-y.z': 'x' }]])(
     'accepts %o',
     (object) => {
       expect(code({ type: 'text', ...object } as JsonObject)).toBeNull();

@@ -111,12 +111,31 @@ function unambiguousType(type: unknown): boolean {
 }
 
 /**
+ * `key` with A-Z alone lower-cased; null when it holds a non-ASCII code point.
+ * The stored-content key rule shared by all three languages: no Unicode fold
+ * is guessed at, as there is no list of the folds decoders use (a decoder
+ * ignoring case as Java does reads a dotless-i `\u0131d` as `ID`). A
+ * character scan, no pattern over untrusted text.
+ */
+function asciiKey(key: string): string | null {
+  let form = '';
+  for (let at = 0; at < key.length; at += 1) {
+    const unit = key.charCodeAt(at);
+    if (unit > 0x7f) return null;
+    form += unit >= 0x41 && unit <= 0x5a ? String.fromCharCode(unit + 0x20) : key[at]!;
+  }
+
+  return form;
+}
+
+/**
  * Refuses replayed stored blocks or items (Anthropic content and thinking
  * blocks, OpenAI output items) that a lenient decoder could read differently
  * from what the checks here read:
- *   - two keys of one object that fold alike (NFKC, lower case; `id` and
- *     `ID`, where a case-insensitive decoder takes the last), or a key that
- *     folds to a structural key without being it (`ID`, `CALL_ID`, `Type`);
+ *   - a key holding any non-ASCII code point; two keys of one object equal
+ *     once A-Z alone is lower-cased (`id` and `ID`, where a case-insensitive
+ *     decoder takes the last); an ASCII key whose A-Z-lower-cased form is a
+ *     structural key without being it (`ID`, `CALL_ID`, `Type`);
  *   - a `type` that is not a plain lower-case name, or is a variant of a
  *     structural type (see unambiguousType());
  *   - on an OpenAI message item, a `role` other than `assistant`: stored
@@ -135,8 +154,8 @@ export function refuseAmbiguousStoredContent(objects: readonly JsonObject[]): vo
   for (const object of objects) {
     const seen = new Set<string>();
     for (const key of Object.keys(object)) {
-      const form = folded(key);
-      if (seen.has(form) || (STRUCTURAL.has(form) && key !== form)) throw PrismError.unreplayableStoredContent();
+      const form = asciiKey(key);
+      if (form === null || seen.has(form) || (STRUCTURAL.has(form) && key !== form)) throw PrismError.unreplayableStoredContent();
       seen.add(form);
     }
     if (!unambiguousType(object.type)) throw PrismError.unreplayableStoredContent();
