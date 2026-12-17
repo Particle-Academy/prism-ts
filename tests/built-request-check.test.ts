@@ -57,7 +57,8 @@ describe('the pairing is checked on the request built, whatever the conversation
       expect(await send(route, [
         new UserMessage('q'), new ToolResultMessage([new ToolResult('a', 'f', {}, 'early')]),
         new AssistantMessage('', [new ToolCall('a', 'f', BAD)]), new UserMessage('end'),
-      ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+      // On Responses the early result names no call, and is refused as such.
+      ])).toEqual({ code: route === 'openai' ? 'unresolved_tool_result' : 'malformed_tool_call_arguments', requests: 0 });
     });
 
     it(`${route}: a malformed call no result answers at all is refused, sending nothing`, async () => {
@@ -88,7 +89,8 @@ describe('the pairing is checked on the request built, whatever the conversation
       new UserMessage('q'), new ToolResultMessage([new ToolResult('toolu_x', 'f', {}, 'early')]),
       new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
       new UserMessage('end'),
-    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+      // The early result already sent the id the stored block repeats.
+    ])).toEqual({ code: 'duplicate_tool_call_id', requests: 0 });
   });
 });
 

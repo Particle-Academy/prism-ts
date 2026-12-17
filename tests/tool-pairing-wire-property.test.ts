@@ -26,10 +26,11 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 //   - no call (by name and arguments) and no result is dropped.
 // Anthropic, judging a result by the id it names:
 //   - no two tool_use blocks, and no two tool_results, share an id;
-//   - each tool_result goes out under the id its result names, and when a
-//     call of the request has that id, the tool_use sent under it has the
-//     name and input of such a call (never a stored decoy's);
-//   - no call (by id, name and input) and no result is dropped.
+//   - a tool_result whose result names no call of the request goes out under
+//     the id it names; any other goes out under a tool_use with the name and
+//     input of a call with the id it names (never a stored decoy's), whatever
+//     wire id that call was given;
+//   - no call (by name and input) and no result is dropped.
 // Both: a malformed call (arguments that cannot be parsed) that no result
 // answers is never sent, so never with made-up arguments; once answered it is
 // sent with {}. The same holds for STORED function_call items and tool_use
@@ -53,13 +54,14 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // id swapping their outputs.
 //
 // A second property covers Mistral and OpenAI Chat Completions, which pair by
-// id alone, carry no result ids and do not refuse repeated ids: ids repeating
-// across turns AND within a turn, result ids (right, wrong or absent, which
-// must change nothing), results answered in their own turn or not at all, and
-// malformed arguments. A malformed call is answered on that wire only when its
-// turn holds no other call with its id and a result there names it; any other
-// malformed call must be refused as malformed; anything else must be sent,
-// each turn as itself.
+// id alone and carry no result ids: ids repeating across turns AND within a
+// turn, result ids (right, wrong or absent, which must change nothing),
+// results answered in their own turn or not at all, and malformed arguments.
+// A repeated non-empty id goes out under a wire id of its own, and results
+// naming it answer its calls in its turn in order; an id with results there,
+// but fewer than its calls, is refused. A malformed call is answered on that
+// wire only when a result reaches it so; any other malformed call must be
+// refused; anything else must be sent, each turn as itself.
 //
 // Both properties also draw user messages whose additional attributes would
 // rewrite them into an assistant turn or a tool result (the 1e8f9f4 audit's
@@ -320,14 +322,16 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           for (const result of results) {
             const answers = truth.find((t) => t.content === result.content);
             if (answers === undefined) { fails.push(`${at} anthropic: a tool_result no result produced`); continue; }
-            if (result.tool_use_id !== answers.toolCallId) { fails.push(`${at} anthropic: ${String(result.content)} sent under another id than it names`); continue; }
             const named = allCalls.filter((drawn) => drawn.call.id === answers.toolCallId);
-            if (named.length === 0) continue;
+            if (named.length === 0) {
+              if (result.tool_use_id !== answers.toolCallId) fails.push(`${at} anthropic: ${String(result.content)}, naming no call, sent under another id than it names`);
+              continue;
+            }
             const use = uses.find((block) => block.id === result.tool_use_id);
             if (use === undefined || !named.some((drawn) => isCall(use.name, text(use.input), drawn))) fails.push(`${at} anthropic: ${String(result.content)} paired with ${text(use ?? null)}, not a call with the id it names`);
           }
           for (const drawn of allCalls) {
-            if (!uses.some((block) => block.id === drawn.call.id && isCall(block.name, text(block.input), drawn))) fails.push(`${at} anthropic: a call was dropped`);
+            if (!uses.some((block) => isCall(block.name, text(block.input), drawn))) fails.push(`${at} anthropic: a call was dropped`);
           }
           for (const t of truth) if (!results.some((result) => result.content === t.content)) fails.push(`${at} anthropic: a result was dropped`);
           for (const use of uses) if (text(use.input) === '{}' && !results.some((result) => result.tool_use_id === use.id && blocks.indexOf(result) > blocks.indexOf(use))) fails.push(`${at} anthropic: ${text(use)} sent with {} though no tool_result answers it`);
@@ -348,18 +352,19 @@ describe('G-416 wire property: what is sent pairs every result with its own call
     }
   }, 120_000);
 
-  // Mistral and OpenAI Chat Completions pair by id alone and do not refuse
-  // repeated ids: a server may number each turn's calls from call_0, or omit
-  // ids (parsed as ''). Here ids repeat across turns and, now and then, within
-  // a turn; calls and results carry result ids (right, wrong or none), which
-  // those wires do not carry and which must change nothing; every result is
-  // answered in its own turn or not at all; and some arguments are malformed.
-  // Ground truth decides: a malformed call is answered on the wire only when
-  // a result in its turn names its id and no other call of the turn has it
-  // (otherwise the wire cannot say which call the result answers). Any other
-  // malformed call must be refused as malformed; everything else must be
-  // sent, each turn's calls as themselves (a malformed answered one with {}),
-  // and each result under the id it names.
+  // Mistral and OpenAI Chat Completions pair by id alone: a server may number
+  // each turn's calls from call_0, or omit ids (parsed as ''). Here ids repeat
+  // across turns and, now and then, within a turn; calls and results carry
+  // result ids (right, wrong or none), which those wires do not carry and
+  // which must change nothing; every result is answered in its own turn or
+  // not at all; and some arguments are malformed. Ground truth decides: a
+  // non-empty id with results in its turn, but fewer than its calls there, is
+  // refused (which call each answers cannot be known); a malformed call with
+  // no result, or sharing the empty id with another call of its turn, is
+  // refused. Everything else must be sent: each turn's calls as themselves,
+  // in order (a malformed answered one with {}), every non-empty id sent once,
+  // and each result under the wire id of the call it reaches (the n-th result
+  // naming an id, the n-th call of its turn with that id).
   it(`holds for ${examples} turn-by-turn conversations from seed ${seed}, on mistral and chat completions`, async () => {
     let state = (seed ^ 0x9e3779b9) >>> 0;
     const rnd = (): number => {
@@ -376,7 +381,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
 
     for (let i = 0; i < examples; i += 1) {
       const messages: Message[] = [new UserMessage('q')];
-      const turns: { calls: [string, string, string][]; results: [string, string][] }[] = [];
+      const turns: { ids: string[]; calls: [string, string, string][]; results: [string, string][] }[] = [];
       let mustRefuse = false;
       let injected = false;
       let ambiguousMalformed = false;
@@ -390,7 +395,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           ? Array.from({ length: count }, () => TURN_IDS[Math.floor(rnd() * TURN_IDS.length)]!)
           : [...TURN_IDS].sort(() => rnd() - 0.5).slice(0, count);
         if (new Set(ids).size < ids.length) repeatedInTurn = true;
-        const turn: { calls: [string, string, string][]; results: [string, string][] } = { calls: [], results: [] };
+        const turn: { ids: string[]; calls: [string, string, string][]; results: [string, string][] } = { ids, calls: [], results: [] };
         const calls: ToolCall[] = [];
         const results: ToolResult[] = [];
         const drawn: { id: string; malformed: boolean; answered: boolean }[] = [];
@@ -409,19 +414,26 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             const resultId = RESULT_IDS[Math.floor(rnd() * RESULT_IDS.length)]!;
             if (resultId !== null) resultIds = true;
             results.push(new ToolResult(id, name, malformed ? {} : args, content, resultId === '' ? null : resultId));
-            turn.results.push([id, content]);
           }
+        }
+        for (const id of new Set(ids)) {
+          const k = drawn.filter((call) => call.id === id).length;
+          const r = drawn.filter((call) => call.id === id && call.answered).length;
+          if (id !== '' && r > 0 && r < k) { mustRefuse = true; if (drawn.some((call) => call.id === id && call.malformed)) ambiguousMalformed = true; }
         }
         for (const call of drawn) {
           if (!call.malformed) continue;
           const shared = drawn.filter((other) => other.id === call.id).length > 1;
           const named = drawn.some((other) => other.id === call.id && other.answered);
-          if (shared || !named) mustRefuse = true;
-          if (shared && named) ambiguousMalformed = true;
-          if (!shared && named) malformedAnswered = true;
+          const reached = call.id === '' ? named && !shared : drawn.filter((other) => other.id === call.id && other.answered).length === drawn.filter((other) => other.id === call.id).length;
+          if (!reached) mustRefuse = true;
+          if (shared && named && call.id === '') ambiguousMalformed = true;
+          if (reached) malformedAnswered = true;
         }
         messages.push(new AssistantMessage('', calls));
         if (results.length > 0) messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
+        // As sent: in the order the tool-result message carries them.
+        turn.results = results.map((result) => [result.toolCallId, String(result.result)]);
         // Now and then, attributes that would make this user message an
         // assistant turn holding a call's id (I1) or a tool result.
         const inject = rnd() < 0.05;
@@ -441,7 +453,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         if ('refused' in out) {
           stats.refused += 1;
           if (out.requests > 0) fails.push(`${at} ${provider}: refused after sending`);
-          if (!mustRefuse || out.refused !== 'malformed_tool_call_arguments') fails.push(`${at} ${provider}: refused with ${out.refused}, though every malformed call is answered on the wire`);
+          if (!mustRefuse || !['malformed_tool_call_arguments', 'duplicate_tool_call_id'].includes(out.refused)) fails.push(`${at} ${provider}: refused with ${out.refused}, though nothing in it must be`);
           else if (ambiguousMalformed) stats.ambiguousMalformedRefused += 1;
           continue;
         }
@@ -449,7 +461,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         if (malformedAnswered) stats.malformedAnsweredSent += 1;
         if (repeatedInTurn) stats.repeatedInTurnSent += 1;
         if (resultIds) stats.resultIdsSent += 1;
-        if (mustRefuse) { fails.push(`${at} ${provider}: sent although a malformed call the wire does not show answered is in it`); continue; }
+        if (mustRefuse) { fails.push(`${at} ${provider}: sent although it holds a malformed call no result reaches, or an id with fewer results than calls`); continue; }
         // Read the sent turns: each assistant message with tool calls, and the
         // tool messages up to the next assistant message.
         const sentTurns: { calls: [string, string, string][]; results: [string, string][] }[] = [];
@@ -463,12 +475,22 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             sentTurns.at(-1)?.results.push([String(message.tool_call_id), String(message.content)]);
           }
         }
-        const sorted = (rows: string[][]): string => rows.map((row) => JSON.stringify(row)).sort().join(' ');
         if (sentTurns.length !== turns.length) { fails.push(`${at} ${provider}: ${sentTurns.length} turns sent for ${turns.length}`); continue; }
+        const sentIds = sentTurns.flatMap((turn) => turn.calls.map(([id]) => id)).filter((id) => id !== '');
+        if (new Set(sentIds).size !== sentIds.length) fails.push(`${at} ${provider}: two calls sent under one id`);
         turns.forEach((turn, index) => {
           const got = sentTurns[index]!;
-          if (sorted(got.calls) !== sorted(turn.calls)) fails.push(`${at} ${provider}: turn ${index} calls ${sorted(got.calls)}, expected ${sorted(turn.calls)}`);
-          if (sorted(got.results) !== sorted(turn.results)) fails.push(`${at} ${provider}: turn ${index} results ${sorted(got.results)}, expected ${sorted(turn.results)}`);
+          const shape = (rows: [string, string, string][]): string => JSON.stringify(rows.map(([, name, args]) => [name, args]));
+          if (shape(got.calls) !== shape(turn.calls)) fails.push(`${at} ${provider}: turn ${index} calls ${shape(got.calls)}, expected ${shape(turn.calls)}`);
+          // The n-th result naming an id reaches the n-th call of the turn with it.
+          const taken = new Map<string, number>();
+          const expected = turn.results.map(([id, content]): [string, string] => {
+            const nth = taken.get(id) ?? 0;
+            taken.set(id, nth + 1);
+            const position = turn.ids.map((each, k) => (each === id ? k : -1)).filter((k) => k !== -1)[nth];
+            return [position === undefined || id === '' ? id : got.calls[position]![0], content];
+          });
+          if (JSON.stringify(got.results) !== JSON.stringify(expected)) fails.push(`${at} ${provider}: turn ${index} results ${JSON.stringify(got.results)}, expected ${JSON.stringify(expected)}`);
         });
       }
     }
