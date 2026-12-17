@@ -76,7 +76,9 @@ export class TextRequest {
     this.#providerKey = options.providerKey ?? null;
     this.#systemPrompts = options.systemPrompts ?? [];
     this.#prompt = options.prompt ?? null;
-    this.#messages = options.messages ?? [];
+    // A frozen copy: the caller's array cannot change this request after it
+    // is built, and the list handed out cannot be pushed onto (G-391.2).
+    this.#messages = Object.freeze([...(options.messages ?? [])]);
     this.#maxSteps = options.maxSteps ?? 1;
     this.#maxTokens = options.maxTokens ?? null;
     this.#temperature = options.temperature ?? null;
@@ -122,7 +124,11 @@ export class TextRequest {
   }
 
   #prepare(): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
-    this.#prepared ??= withoutToolOutputMarks(this.#messages);
+    if (this.#prepared === null) {
+      const prepared = withoutToolOutputMarks(this.#messages);
+      // Frozen too, so what providers read cannot be added to in place.
+      this.#prepared = { messages: Object.isFrozen(prepared.messages) ? prepared.messages : Object.freeze([...prepared.messages]), dropped: prepared.dropped };
+    }
 
     return this.#prepared;
   }
@@ -180,14 +186,14 @@ export class TextRequest {
   }
 
   addMessage(message: Message): this {
-    this.#messages = [...this.#messages, message];
+    this.#messages = Object.freeze([...this.#messages, message]);
     this.#prepared = null;
 
     return this;
   }
 
   setMessages(messages: readonly Message[]): this {
-    this.#messages = messages;
+    this.#messages = Object.freeze([...messages]);
     this.#prepared = null;
 
     return this;
