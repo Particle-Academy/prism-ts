@@ -296,7 +296,12 @@ On Anthropic:
   shared by several references is copied once per read, and every reference
   gets the stripped copy. A mark on the tool result itself is kept only when you placed
   it through the cache API (`cacheType` on a tool result message, or
-  `tool_result_cache_type`, on Anthropic).
+  `tool_result_cache_type`, on Anthropic). Replayed stored content
+  (Anthropic `content_blocks` and `thinking_blocks`, OpenAI `output_items`)
+  whose `type` is not one plain lower-case name, or that holds a key with a
+  non-ASCII code point, two keys equal once A-Z alone is lower-cased, or a
+  case variant of a structural key (`ID`, `Call_Id`), is refused with
+  `unreplayable_stored_content` before anything is sent.
 - Every mark dropped or stripped is reported before the request is sent: to
   the provider's `onCacheMarksDropped` hook when set (Anthropic, OpenAI,
   Mistral, and per call on a compatible provider; one entry per mark,
