@@ -291,6 +291,11 @@ export class PrismError extends Error {
     return new PrismError('invalid_tool_output', `Prism: tool output would be more than ${maxValues} JSON values, so it cannot be sent.`);
   }
 
+  static toolOutputLengthInvalid(): PrismError {
+    // No PHP counterpart: only a JavaScript proxy can claim such a length.
+    return new PrismError('invalid_tool_output', 'Prism: tool output holds a list whose length is not a whole number from 0 to 4294967295, so it cannot be sent.');
+  }
+
   static toolOutputNotFinite(): PrismError {
     // PHP's message (ToolOutputMarks::jsonNode()).
     return new PrismError('invalid_tool_output', 'Prism: tool output holds INF or NAN, which JSON cannot send.');

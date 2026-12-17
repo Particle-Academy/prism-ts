@@ -257,10 +257,25 @@ const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(U
  * before a value is read. Each value is then read once, by the key listed,
  * as JSON reads it.
  */
+/**
+ * A list's `length`, read ONCE and coerced ONCE (Number()), refused unless it
+ * is a whole number from 0 to 2^32-1, before anything is counted or
+ * allocated. A proxy can answer anything for `length`, an object whose
+ * valueOf() changes its answer on each coercion included, so the one number
+ * this returns is the only one any caller loops on or sizes by.
+ */
+export function listLength(list: { readonly length: unknown }): number {
+  const raw: unknown = list.length;
+  const length = typeof raw === 'number' ? raw : typeof raw === 'symbol' || typeof raw === 'bigint' ? Number.NaN : Number(raw);
+  if (!Number.isInteger(length) || length < 0 || length > 2 ** 32 - 1) throw PrismError.toolOutputLengthInvalid();
+
+  return length;
+}
+
 function frameOf(raw: object, node: object, key: string, depth: number, values: number): Frame {
   const entries: Array<readonly [string, unknown]> = [];
   if (Array.isArray(node)) {
-    const length: number = node.length;
+    const length = listLength(node);
     counted(values + length);
     for (let index = 0; index < length; index += 1) entries.push([String(index), node[index] as unknown]);
 
@@ -473,7 +488,7 @@ export function withoutToolOutputMarks(messages: readonly Message[], log = false
   const result = messages.map((message) => {
     if (message.type !== 'tool_result') return message;
     const read = message.toolResults;
-    const count = read.length;
+    const count = listLength(read);
     const toolResults: ToolResult[] = [];
     for (let at = 0; at < count; at += 1) {
       const toolResult = read[at]!;
