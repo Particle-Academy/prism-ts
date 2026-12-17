@@ -55,8 +55,9 @@ export class StructuredPendingRequest extends TextPendingRequest {
 
   async asStructured(callback?: StructuredResponseCallback): Promise<StructuredResponse> {
     const request = this.toRequest();
-    // Before anything is sent, on every provider: what came out of tool output.
-    this.provider().reportCacheMarksDropped(request.droppedCacheMarks());
+    // On every provider, what comes out of tool output is reported as the
+    // body is built, each tool result once.
+    request.reportCacheMarksTo((dropped) => { this.provider().reportCacheMarksDropped(dropped); });
     const response = await this.provider().structured(request);
 
     if (callback !== undefined) {

@@ -250,16 +250,18 @@ export class TextPendingRequest {
    */
   asStream(): AsyncGenerator<StreamEvent> {
     const request = this.toRequest();
-    // Before anything is sent, on every provider: what came out of tool output.
-    this.provider().reportCacheMarksDropped(request.droppedCacheMarks());
+    // On every provider, what comes out of tool output is reported as the
+    // body is built (a stream's on its first iteration), each tool result once.
+    request.reportCacheMarksTo((dropped) => { this.provider().reportCacheMarksDropped(dropped); });
 
     return this.provider().stream(request);
   }
 
   async asText(callback?: TextResponseCallback): Promise<TextResponse> {
     const request = this.toRequest();
-    // Before anything is sent, on every provider: what came out of tool output.
-    this.provider().reportCacheMarksDropped(request.droppedCacheMarks());
+    // On every provider, what comes out of tool output is reported as the
+    // body is built (a stream's on its first iteration), each tool result once.
+    request.reportCacheMarksTo((dropped) => { this.provider().reportCacheMarksDropped(dropped); });
     const response = await this.provider().text(request);
 
     if (callback !== undefined) {

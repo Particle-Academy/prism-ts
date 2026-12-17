@@ -3,8 +3,8 @@ import { getByPath } from '../json.js';
 import { ToolChoice } from '../enums.js';
 import type { Tool } from '../tool.js';
 import type { Message } from '../value-objects/messages/index.js';
-import { withoutToolOutputMarks } from '../cache-marks.js';
-import type { DroppedCacheMark } from '../cache-marks.js';
+import { warnDroppedCacheMarks, withoutToolOutputMarks } from '../cache-marks.js';
+import type { CacheMarkReport, DroppedCacheMark } from '../cache-marks.js';
 import type { SystemMessage } from '../value-objects/messages/index.js';
 import type { ProviderTool } from '../value-objects/provider-tool.js';
 
@@ -45,6 +45,8 @@ export class TextRequest {
   readonly #prompt: string | null;
 
   #messages: readonly Message[];
+
+  #report: CacheMarkReport = warnDroppedCacheMarks;
 
   readonly #maxSteps: number;
 
@@ -112,20 +114,34 @@ export class TextRequest {
    * than in each provider's mapping; see droppedCacheMarks() for what went.
    */
   messages(): readonly Message[] {
-    return this.#prepare().messages;
+    return this.#prepare(this.#report).messages;
   }
 
-  /** The marks messages() took out of tool output, as `tool_output` drops. */
+  /**
+   * The marks messages() takes out of tool output, as `tool_output` drops.
+   * Reading them reports nothing.
+   */
   droppedCacheMarks(): readonly DroppedCacheMark[] {
-    return this.#prepare().dropped;
+    return this.#prepare(undefined).dropped;
+  }
+
+  /**
+   * Where the marks stripped from tool output are reported, as messages()
+   * reads them for sending: each tool result once, however often it is read.
+   * Process warnings until set; a pending request sets its provider's report.
+   */
+  reportCacheMarksTo(report: CacheMarkReport): this {
+    this.#report = report;
+
+    return this;
   }
 
   // Stripped on every read, never cached: the list is a frozen copy, but the
   // tool output inside it is still an object someone else may hold, and a mark
   // written into it after the build must be stripped too. Reading is where the
   // wire body comes from, so it is where the strip has to happen.
-  #prepare(): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
-    const prepared = withoutToolOutputMarks(this.#messages);
+  #prepare(report: CacheMarkReport | undefined): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
+    const prepared = withoutToolOutputMarks(this.#messages, report);
 
     // Frozen too, so what providers read cannot be added to in place.
     return { messages: Object.isFrozen(prepared.messages) ? prepared.messages : Object.freeze([...prepared.messages]), dropped: prepared.dropped };

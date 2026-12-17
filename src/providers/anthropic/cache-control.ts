@@ -2,8 +2,8 @@ import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { phpTrim } from '../../internal/php-trim.js';
-import { holdsCacheMark, withoutCacheMarks } from '../../cache-marks.js';
-import type { CacheMarkOrigin, DroppedCacheMark } from '../../cache-marks.js';
+import { withoutCacheMarks } from '../../cache-marks.js';
+import type { CacheMarkOrigin, DroppedBreakpoint, DroppedCacheMark, StrippedToolOutputMark } from '../../cache-marks.js';
 
 /** Anthropic's limit on `cache_control` breakpoints in one request, the top-level automatic one included. */
 export const MAX_CACHE_BREAKPOINTS = 4;
@@ -19,8 +19,8 @@ type Rank = 'short' | 'long' | 'unknown';
 
 // The mark vocabulary is shared by every provider (tool output is data on all
 // of them); re-exported here for the Anthropic modules and earlier imports.
-export type { CacheMarkOrigin, CacheMarkReport, DroppedCacheMark } from '../../cache-marks.js';
-export { CACHE_MARK_DROPPED_WARNING, warnDroppedCacheMarks } from '../../cache-marks.js';
+export type { CacheMarkOrigin, CacheMarkReport, DroppedBreakpoint, DroppedCacheMark, StrippedToolOutputMark } from '../../cache-marks.js';
+export { CACHE_MARK_DROPPED_WARNING, toolOutputLine, warnDroppedCacheMarks } from '../../cache-marks.js';
 
 /** Anything carrying provider options: a message or a tool. */
 interface CarriesProviderOptions {
@@ -194,10 +194,10 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
   }
 
   const dropped: DroppedCacheMark[] = [...stripped];
-  const drop = (mark: Mark, reason: DroppedCacheMark['reason']): void => {
+  const drop = (mark: Mark, reason: DroppedBreakpoint['reason']): void => {
     marks.splice(marks.indexOf(mark), 1);
     delete mark.holder.cache_control;
-    dropped.push({ origin: mark.origin as DroppedCacheMark['origin'], location: locationOf(mark.place), reason });
+    dropped.push({ origin: mark.origin as DroppedBreakpoint['origin'], location: locationOf(mark.place), reason });
   };
   const droppable = (mark: Mark): boolean => mark.origin !== 'explicit';
 
@@ -242,36 +242,49 @@ function isToolResultBlock(block: JsonValue): block is JsonObject {
  * block's OWN mark is kept only when the cache API placed it (it is in
  * `origins`); one that arrived with stored content is stripped like the rest.
  *
- * The block is replaced in its content by a copy, deep below it, so a
- * caller's stored block is never written to; a kept origin moves to the copy.
+ * Every tool-result block is replaced in its content by a copy, deep below
+ * it, read once (withoutCacheMarks()), so what is checked is what is sent and
+ * a caller's stored block is never written to; a kept origin moves to the
+ * copy. The marks are reported per block, naming its type and `tool_use_id`,
+ * as particle-academy/prism names them.
  */
-function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
-  const stripped: DroppedCacheMark[] = [];
-  // Shared with every provider's tool-output strip: iterative, never spreads.
-  const holdsMark = holdsCacheMark;
-  const clean = (value: JsonValue, location: string): JsonValue => withoutCacheMarks(value, location, stripped);
-  for (const [index, item] of (Array.isArray(body.messages) ? body.messages : []).entries()) {
+function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMarkOrigin>): StrippedToolOutputMark[] {
+  const stripped: StrippedToolOutputMark[] = [];
+  for (const item of Array.isArray(body.messages) ? body.messages : []) {
     const content = isJsonObject(item) ? item.content : undefined;
     if (!Array.isArray(content)) continue;
     for (const [at, block] of content.entries()) {
       if (!isToolResultBlock(block)) continue;
-      const location = `messages.${index}.content.${at}`;
       const own = origins.has(block) && 'cache_control' in block;
-      const stripOwn = 'cache_control' in block && !own;
-      if (!stripOwn && !Object.entries(block).some(([key, child]) => key !== 'cache_control' && holdsMark(child))) continue;
+      const removed = { count: 0 };
       const copy: JsonObject = {};
       for (const [key, child] of Object.entries(block)) {
-        if (key === 'cache_control' && own) { copy[key] = child; continue; }
-        if (key === 'cache_control') { if (child !== null) stripped.push({ origin: 'tool_output', location, reason: 'tool_output' }); continue; }
-        copy[key] = clean(child, location);
+        if (key === 'cache_control') {
+          if (own) copy[key] = child;
+          else removed.count += 1;
+          continue;
+        }
+        Object.defineProperty(copy, key, { value: withoutCacheMarks(child, removed), enumerable: true, writable: true, configurable: true });
       }
       content[at] = copy;
       const origin = origins.get(block);
       if (origin !== undefined) origins.set(copy, origin);
+      const type = String(copy.type);
+      const id = idOf(copy.tool_use_id);
+      for (let mark = 0; mark < removed.count; mark += 1) stripped.push({ origin: 'tool_output', reason: 'tool_output', type, id });
     }
   }
 
   return stripped;
+}
+
+/** A block's `tool_use_id` as PHP's `(string)` writes a scalar one; anything else is empty. */
+function idOf(id: JsonValue | undefined): string {
+  if (typeof id === 'string') return id;
+  if (typeof id === 'number') return String(id);
+  if (typeof id === 'boolean') return id ? '1' : '';
+
+  return '';
 }
 
 /** The first pair (a short mark, a later long one) in render order, or null. */

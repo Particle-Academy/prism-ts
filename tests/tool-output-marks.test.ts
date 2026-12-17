@@ -11,6 +11,7 @@ import {
   configureProviders,
   registeredProviders,
   resolveProvider,
+  toolOutputLine,
 } from '../src/index.js';
 import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
 
@@ -293,11 +294,40 @@ describe('the tool_output line, from the shared vectors', () => {
     expect(VECTORS.slice(0, 4).map((vector) => vector.name)).toEqual(['plain tool result', 'replayed server tool result', 'odd id', 'no mark removed']);
   });
 
+  // An id that is not well-formed (a lone surrogate) is refused before
+  // anything is sent, on every id-keyed wire; its line is still written, as
+  // the request is read, which is where PHP writes it. A block type that is not
+  // one plain lower-case name is refused as stored content before the strip,
+  // so it has no line on the wire path: its line is checked as written.
+  const refusedId = (id: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(id);
+  const refusedType = (type: string): boolean => !/^[a-z_]+$/.test(type);
+
   for (const vector of VECTORS) {
     it(`writes PHP's line for: ${vector.name}`, async () => {
       const replayed = vector.type !== 'tool_result';
       const output = vector.count === 0 ? [{ type: 'text', text: 'clean' }] : marksAtDepths(vector.count);
+      let refused: unknown = null;
       const warnings = await warningsDuring(async () => {
+        try {
+          await sendVector(replayed, vector, output);
+        } catch (error) {
+          refused = error;
+        }
+      });
+
+      if (refusedType(vector.type)) {
+        expect(refused).toMatchObject({ code: 'unreplayable_stored_content' });
+        expect(warnings).toEqual([]);
+        expect(toolOutputLine(vector.count, vector.type, vector.id)).toBe(lineOf(vector.line_hex!));
+
+        return;
+      }
+      expect(refused === null ? null : (refused as { code?: string }).code).toBe(refusedId(vector.id) ? 'invalid_tool_call_id' : null);
+      expect(warnings).toEqual(vector.line_hex === null ? [] : [lineOf(vector.line_hex)]);
+    });
+  }
+
+  async function sendVector(replayed: boolean, vector: LineVector, output: JsonValue[]): Promise<void> {
         if (replayed) {
           const { transport } = transportTo(ANTHROPIC_OK);
           const stored = [{ type: 'server_tool_use', id: vector.id, name: 'web_search', input: {} }, { type: vector.type, tool_use_id: vector.id, content: output }];
@@ -308,10 +338,6 @@ describe('the tool_output line, from the shared vectors', () => {
           await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport })
             .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall(vector.id, 'lookup', {})]), new ToolResultMessage([new ToolResult(vector.id, 'lookup', {}, output)])]).asText();
         }
-      });
-
-      expect(warnings).toEqual(vector.line_hex === null ? [] : [lineOf(vector.line_hex)]);
-    });
   }
 });
 
@@ -508,14 +534,19 @@ describe.each(ROUTES)('a stream, on $name', (route) => {
 // \u2029), as PHP escapes them; see "odd id" and "paragraph separator" above.
 describe('a lone surrogate in an id', () => {
   it('is written as U+FFFD, high or low, as PHP writes an invalid byte', async () => {
-    const { transport } = transportTo(CHAT_OK);
+    const { transport, requests } = transportTo(CHAT_OK);
+    const refused: unknown[] = [];
     const warnings = await warningsDuring(async () => {
       for (const id of ['a\uD800b', 'a\uDCFFb', 'a\uD800']) {
         await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport })
-          .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall(id, 'lookup', {})]), new ToolResultMessage([new ToolResult(id, 'lookup', {}, marksAtDepths(1))])]).asText();
+          .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall(id, 'lookup', {})]), new ToolResultMessage([new ToolResult(id, 'lookup', {}, marksAtDepths(1))])]).asText()
+          .catch((error: unknown) => { refused.push(error); });
       }
     });
 
+    // Refused before anything is sent: an id that is not well-formed cannot be paired.
+    expect(requests).toHaveLength(0);
+    expect(refused.map((error) => (error as { code?: string }).code)).toEqual(['invalid_tool_call_id', 'invalid_tool_call_id', 'invalid_tool_call_id']);
     expect(warnings).toEqual([phpLine(1, 'tool_result', 'a\uFFFDb'), phpLine(1, 'tool_result', 'a\uFFFDb'), phpLine(1, 'tool_result', 'a\uFFFD')]);
   });
 });

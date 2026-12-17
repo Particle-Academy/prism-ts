@@ -281,20 +281,28 @@ On Anthropic:
   entry), which send a tool's result as returned, never pass one on; a
   provider registered later reads the same messages. On Anthropic a
   `cache_control` inside a replayed `*_tool_result` block is stripped too.
-  The strip runs on every read, so a mark written into tool output after
-  the request was built is stripped as well. None is counted against the
+  The strip runs on every read, and reads each value once into the plain
+  copy that is sent, so a mark written into tool output after the request
+  was built, or output that reads differently a second time, gets none
+  through. A null `cache_control` goes too. A tool's string output is text
+  and is sent as it is, whatever JSON it holds. None is counted against the
   four or refused, and the caller's messages are not modified. A mark on the tool result itself is kept only when you placed
   it through the cache API (`cacheType` on a tool result message, or
   `tool_result_cache_type`, on Anthropic).
 - Every mark dropped or stripped is reported before the request is sent: to
   the provider's `onCacheMarksDropped` hook when set (Anthropic, OpenAI,
   Mistral, and per call on a compatible provider; one entry per mark), else
-  as process warnings with code `PRISM_CACHE_MARK_DROPPED`, one per origin,
-  location and reason with a `count`. Each names the origin (`automatic`,
-  `derived` or `tool_output`), the location (`messages.2.tool_results.0` for
-  a tool result, `messages.1.content.1` for a replayed block) and the reason.
-  Marks stripped from tool results and breakpoints the budget dropped may
-  arrive in separate calls.
+  as process warnings with code `PRISM_CACHE_MARK_DROPPED`. A tool result's
+  marks are reported once per tool result, as its request is read for
+  sending (a stream's on its first iteration), as
+  `{origin: 'tool_output', reason: 'tool_output', type, id}`, and warned as
+  the same line particle-academy/prism logs:
+  `Prism: dropped 2 tool_output cache breakpoint(s) from "tool_result" "call_1" (tool output is data and never places a breakpoint).`
+  The type and id are JSON-escaped, so an id cannot break the line. A
+  dropped breakpoint names its origin (`automatic` or `derived`), location
+  and reason, warned one line per origin, location and reason with a
+  `count`. Marks stripped from tool results and breakpoints the budget
+  dropped may arrive in separate calls.
 
 ```ts
 Prism.text().using('anthropic', 'claude-sonnet-5-5', {
