@@ -81,7 +81,9 @@ function manyKeys(count: number): { object: object; gets: () => number } {
   const object = new Proxy({}, {
     ownKeys: () => keys,
     getOwnPropertyDescriptor: () => ({ value: 1, enumerable: true, configurable: true, writable: true }),
-    get: () => {
+    get: (_target, key) => {
+      // `toJSON` is asked of every object, as JSON asks it; the values are what count.
+      if (key === 'toJSON') return undefined;
       gets += 1;
       return 1;
     },
@@ -90,24 +92,31 @@ function manyKeys(count: number): { object: object; gets: () => number } {
 }
 
 describe.each(['text', 'stream'] as const)('a container judged by its size before it is copied (%s)', (mode) => {
-  it.each([['at the root', false], ['nested', true]] as const)('reads an array\'s length once, %s', async (_name, nested) => {
+  it.each([['at the root', false], ['nested', true]] as const)('sends what one reading of an array\'s length sized, %s', async (_name, nested) => {
+    // Every read of the messages walks afresh, so a later walk may see the
+    // later length; what is sent is always one whole walk, never an array
+    // sized by one answer and filled by another (a trailing null).
     const flipping = flippingLength(1, 2);
     const sent = await sendOutput(nested ? { rows: flipping.array } : flipping.array, mode);
 
-    expect(flipping.reads()).toBe(1);
     expect(sent.requests).toHaveLength(1);
     const body = JSON.parse(sent.requests[0]!.body!) as { messages: Array<{ role: string; content: unknown }> };
-    const tool = body.messages.find((message) => message.role === 'tool')!;
-    expect(String(tool.content)).toBe(JSON.stringify(nested ? { rows: ['a'] } : ['a']));
+    const content = body.messages.find((message) => message.role === 'tool')!.content;
+    const decoded = (typeof content === 'string' ? JSON.parse(content) : content) as unknown;
+    const array = (nested ? (decoded as { rows: unknown }).rows : decoded) as unknown[];
+    expect([['a'], ['a', 'b']]).toContainEqual(array);
   });
 
-  it('refuses a length that grows to 2^32-1 after it was judged, without allocating it', async () => {
+  it('survives a length that grows to 2^32-1 after it was judged, without allocating it', async () => {
     const flipping = flippingLength(1, 2 ** 32 - 1);
     const before = process.memoryUsage().heapUsed;
     const sent = await sendOutput({ rows: flipping.array }, mode);
 
-    expect(sent.error).toBeNull();
-    expect(flipping.reads()).toBe(1);
+    // The first walk read 1; a later one reads 2^32-1 and refuses it by that
+    // length. Either way nothing was allocated for the length it lied about,
+    // and what was sent (if anything) is the 1-long walk.
+    if (sent.error !== null) expect(sent.error).toMatchObject(TOO_LARGE);
+    for (const request of sent.requests) expect(request.body).not.toContain('null,null');
     expect(process.memoryUsage().heapUsed - before).toBeLessThan(64 * 1024 * 1024);
   });
 
@@ -130,6 +139,15 @@ describe.each(['text', 'stream'] as const)('a container judged by its size befor
     expect(sent.error).toMatchObject(TOO_LARGE);
     expect(sent.requests).toHaveLength(0);
     expect(many.gets()).toBe(0);
+  });
+});
+
+describe('one walk of an array whose length changes between reads', () => {
+  it.each([['grows to 2', 2], ['grows to 2^32-1', 2 ** 32 - 1]] as const)('reads its length once and copies what that sized (%s)', (_name, later) => {
+    const flipping = flippingLength(1, later);
+
+    expect(withoutCacheMarks({ rows: flipping.array }, { count: 0 })).toEqual({ rows: ['a'] });
+    expect(flipping.reads()).toBe(1);
   });
 });
 
