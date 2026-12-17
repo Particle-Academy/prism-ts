@@ -202,3 +202,87 @@ describe('a replayed variant type, whatever the replay rules ahead of the check 
     });
   }
 });
+
+
+// ---------------------------------------------------------------------------
+// The shared key rule, pinned for all three languages: at every position a
+// mapper reads stored content by key, (a) a key holding any non-ASCII code
+// point is refused; (b) two keys equal once A-Z alone is lower-cased are
+// refused; (c) an ASCII key whose A-Z-lower-cased form is a structural key
+// without being it is refused. No Unicode fold: there is no list of the folds
+// decoders use (Java reads a dotless i key as "ID" ignoring case).
+// ---------------------------------------------------------------------------
+
+const OPENAI_OK = { id: 'resp_1', model: 'm', status: 'completed', output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }], usage: { input_tokens: 1, output_tokens: 1 } };
+
+const KEY_SETS: ReadonlyArray<readonly [string, JsonObject]> = [
+  ['dotless i', { 'ıd': 'x' }],
+  ['Kelvin sign', { 'Kind': 'x' }],
+  ['long s', { 'ſignature': 'x' }],
+  ['fullwidth', { 'ｉｄ': 'x' }],
+  ['accented, structural nowhere', { 'café': 'x' }],
+  ['zero width joiner', { 'na‍me': 'x' }],
+  ['two keys equal once A-Z is lower-cased', { Note: 'a', note: 'b' }],
+  ['ID', { ID: 'x' }],
+  ['Call_Id', { Call_Id: 'x' }],
+  ['TYPE', { TYPE: 'text' }],
+];
+const KEPT_KEYS: ReadonlyArray<readonly [string, JsonObject]> = [
+  ['plain', { note: 'a' }],
+  ['upper case, not structural, alone', { Note: 'a' }],
+  ['ASCII punctuation', { 'x-y.z': 'a' }],
+];
+const POSITIONS = ['content_blocks', 'thinking_blocks', 'output_items'] as const;
+
+async function sendKeyed(position: typeof POSITIONS[number], extra: JsonObject): Promise<{ error: unknown; requests: HttpRequest[] }> {
+  const requests: HttpRequest[] = [];
+  const reply = position === 'output_items' ? OPENAI_OK : ANTHROPIC_OK;
+  const transport: HttpTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, body: reply as JsonObject, rawBody: JSON.stringify(reply) });
+  };
+  const stored: JsonObject = position === 'output_items'
+    ? { output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 't' }], ...extra }] }
+    : position === 'thinking_blocks'
+      ? { thinking_blocks: [{ type: 'thinking', thinking: 't', signature: 's', ...extra }] }
+      : { content_blocks: [{ type: 'text', text: 't', ...extra }] };
+  const [provider, model] = position === 'output_items' ? ['openai', 'gpt-test'] : ['anthropic', 'claude-sonnet-5-5'];
+  const error = await Prism.text().using(provider, model, { apiKey: 'k', transport })
+    .withMessages([new UserMessage('q'), new AssistantMessage('found', [], stored), new UserMessage('n')])
+    .asText().then(() => null, (caught: unknown) => caught);
+  return { error, requests };
+}
+
+describe.each(POSITIONS)('stored keys at %s follow the shared ASCII rule', (position) => {
+  for (const [name, keys] of KEY_SETS) {
+    it(`refuses ${name}, and sends nothing`, async () => {
+      const sent = await sendKeyed(position, keys);
+
+      expect(sent.error).toMatchObject({ code: 'unreplayable_stored_content' });
+      expect(sent.requests).toHaveLength(0);
+    });
+  }
+  for (const [name, keys] of KEPT_KEYS) {
+    it(`sends ${name}`, async () => {
+      const sent = await sendKeyed(position, keys);
+
+      expect(sent.error).toBeNull();
+      expect(sent.requests).toHaveLength(1);
+    });
+  }
+});
+
+it('does not judge a key inside an opaque value', async () => {
+  const sent = await sendKeyed('content_blocks', {});
+  expect(sent.error).toBeNull();
+  const requests: HttpRequest[] = [];
+  const transport: HttpTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, body: ANTHROPIC_OK as JsonObject, rawBody: JSON.stringify(ANTHROPIC_OK) });
+  };
+  await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport })
+    .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { 'café': 1, 'ıd': 2, ID: 3 } }] }), new UserMessage('n')])
+    .asText().catch(() => undefined);
+
+  expect(requests).toHaveLength(1);
+});
