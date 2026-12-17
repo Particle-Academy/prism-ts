@@ -170,15 +170,42 @@ describe.each(['text', 'stream'] as const)('each tool result is read once per ca
   });
 });
 
-describe('a tool call block is never a tool result', () => {
-  it.each(['tool_use', 'server_tool_use', 'mcp_tool_use', 'odd_use'])('a %s keeps its input as stored, even with a tool_use_id', async (type) => {
+describe('only the input of a tool call block is exempt', () => {
+  const kinds = ['tool_use', 'server_tool_use', 'mcp_tool_use', 'odd_use', 'web_search_tool_result_use'];
+  const cases = kinds.flatMap((kind) => [[kind, false], [kind, true]] as const);
+
+  it.each(cases)('a %s (tool_use_id: %s) sends its input as stored and reports every other mark', async (kind, withId) => {
+    // The input VALUE of a tool call is sent exactly as stored. Every other
+    // key of the block (and all of any block holding a tool_use_id) is tool
+    // output: its marks go, in any ASCII case at any depth, and are reported.
     const heard: DroppedCacheMark[] = [];
     const input = { cache_control: { ...MARK }, Cache_Control: 1, q: [{ CACHE_CONTROL: 2 }] };
-    const sent = await replayed([{ type, id: 'use_1', tool_use_id: 'use_0', name: 'lookup', input, cache_control: { ...MARK } }], (dropped) => { heard.push(...dropped); });
+    const block: JsonObject = {
+      type: kind,
+      id: 'use_1',
+      ...(withId ? { tool_use_id: 'use_0' } : {}),
+      name: 'lookup',
+      input,
+      content: [{ type: 'text', text: 't', cache_control: { ...MARK } }],
+      meta: { CACHE_CONTROL: { ...MARK } },
+      cache_control: { ...MARK },
+    };
+    const sent = await replayed([block], (dropped) => { heard.push(...dropped); });
 
     expect(JSON.stringify(sent[0]!.input)).toBe(JSON.stringify(input));
-    expect('cache_control' in sent[0]!).toBe(false);
-    expect(heard).toEqual([]);
+    const rest = Object.fromEntries(Object.entries(sent[0]!).filter(([key]) => key !== 'input'));
+    expect(keysFoldingToTheMark(rest)).toBe(0);
+    expect(Object.keys(sent[0]!)).toEqual(Object.keys(block).filter((key) => key !== 'cache_control'));
+    const expected = toolOutputMark(kind, withId ? 'use_0' : '');
+    expect(JSON.stringify(heard)).toBe(JSON.stringify([expected, expected]));
+  });
+
+  it('a block with a tool_use_id and no input is all tool output', async () => {
+    const heard: DroppedCacheMark[] = [];
+    const sent = await replayed([{ type: 'evil_use', tool_use_id: 'x', content: [{ type: 'text', text: 't', cache_control: { ...MARK } }] }], (dropped) => { heard.push(...dropped); });
+
+    expect(keysFoldingToTheMark(sent)).toBe(0);
+    expect(JSON.stringify(heard)).toBe(JSON.stringify([toolOutputMark('evil_use', 'x')]));
   });
 });
 
