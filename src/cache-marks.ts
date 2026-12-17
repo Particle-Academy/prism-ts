@@ -63,8 +63,6 @@ export const CACHE_MARK_DROPPED_WARNING = 'PRISM_CACHE_MARK_DROPPED';
 // Spelled as code points, never as the characters: U+2028 and U+2029 end a
 // line in source, and U+FFFD reads as a mistake.
 const REPLACEMENT = String.fromCharCode(0xfffd);
-const LINE_SEPARATOR = String.fromCharCode(0x2028);
-const PARAGRAPH_SEPARATOR = String.fromCharCode(0x2029);
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 /**
@@ -75,7 +73,35 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * can break the line it is written into.
  */
 function jsonString(value: string): string {
-  return JSON.stringify(value.replace(LONE_SURROGATE, REPLACEMENT)).replaceAll(LINE_SEPARATOR, '\\u2028').replaceAll(PARAGRAPH_SEPARATOR, '\\u2029');
+  let out = '';
+  for (const char of JSON.stringify(value.replace(LONE_SURROGATE, REPLACEMENT))) {
+    const codepoint = char.codePointAt(0)!;
+    out += LOG_ESCAPED.has(codepoint) ? `\\u${codepoint.toString(16).padStart(4, '0')}` : char;
+  }
+
+  return out;
+}
+
+/**
+ * Codepoints the line never writes raw, because each can move the cursor,
+ * reorder what a reader sees, or end a log record: C0 (which JSON already
+ * escapes), DEL, C1, the line and paragraph separators, the bidi marks,
+ * embeddings, overrides and isolates, and the byte order mark. Spelled out
+ * codepoint by codepoint, identically in every language's port.
+ */
+const LOG_ESCAPED: ReadonlySet<number> = new Set([
+  ...codepoints(0x0000, 0x001f),
+  0x007f,
+  ...codepoints(0x0080, 0x009f),
+  0x200e, 0x200f,
+  0x2028, 0x2029,
+  ...codepoints(0x202a, 0x202e),
+  ...codepoints(0x2066, 0x2069),
+  0xfeff,
+]);
+
+function codepoints(from: number, to: number): number[] {
+  return Array.from({ length: to - from + 1 }, (_, index) => from + index);
 }
 
 /**
