@@ -164,3 +164,41 @@ describe('a replayed server tool result', () => {
     }
   });
 });
+
+
+// ---------------------------------------------------------------------------
+// Sweep: the replay rules that run BEFORE the type check (which server tool
+// use a fallback keeps, by a `*_tool_result` suffix; which blocks ahead of a
+// fallback are dropped, by exact type) never drop a variant, so it is still
+// checked, and refused.
+// ---------------------------------------------------------------------------
+
+const FALLBACK_VARIANTS: ReadonlyArray<readonly [string, JsonObject[]]> = [
+  ['a result variant answering a server tool use', [
+    { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: {} },
+    { type: 'Web_Search_Tool_Result', tool_use_id: 'srvtoolu_1', content: [] },
+    { type: 'fallback' },
+    { type: 'text', text: 't' },
+  ]],
+  ['a thinking variant ahead of a fallback', [{ type: 'Thinking', thinking: 't', signature: 's' }, { type: 'fallback' }, { type: 'text', text: 't' }]],
+  ['a server tool use variant ahead of a fallback', [{ type: 'Server_Tool_Use', id: 'srvtoolu_1', name: 'web_search', input: {} }, { type: 'fallback' }, { type: 'text', text: 't' }]],
+  ['a tool use variant', [{ type: 'tool-use', id: 'toolu_1', name: 'lookup', input: {} }]],
+];
+
+describe('a replayed variant type, whatever the replay rules ahead of the check decide', () => {
+  for (const [name, blocks] of FALLBACK_VARIANTS) {
+    it(`refuses ${name}, and sends nothing`, async () => {
+      const requests: HttpRequest[] = [];
+      const transport: HttpTransport = (request) => {
+        requests.push(request);
+        return Promise.resolve({ status: 200, headers: {}, body: ANTHROPIC_OK as JsonObject, rawBody: JSON.stringify(ANTHROPIC_OK) });
+      };
+      const error = await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport })
+        .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: blocks }), new UserMessage('n')])
+        .asText().then(() => null, (caught: unknown) => caught);
+
+      expect(error).toMatchObject({ code: 'unreplayable_stored_content' });
+      expect(requests).toHaveLength(0);
+    });
+  }
+});
