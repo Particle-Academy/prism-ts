@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AssistantMessage,
   CacheStability,
+  ObjectSchema,
   Prism,
   PrismError,
   SystemMessage,
@@ -10,9 +11,10 @@ import {
   ToolResult,
   ToolResultMessage,
   UserMessage,
+  buildAnthropicRequestBody,
   resolveProvider,
 } from '../src/index.js';
-import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
+import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
 
 // G-391.2: prompt caching marks and system messages in the message list, on
 // Anthropic. Every assertion here reads the request that was SENT (or that
@@ -653,4 +655,83 @@ describe('G-391.2 cache marks in tool output are data', () => {
     expect(marksOf(result.body)).toHaveLength(1);
     expect(stored).toEqual(before);
   });
+  // The ruling: a stripped mark is recorded out of band, counted and REPORTED.
+  // A list nothing reads is not a report, so these read it where a consumer
+  // does: the provider's onCacheMarksDropped hook, or a process warning.
+  const toolOutput = (count: number, location: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', location, reason: 'tool_output' }));
+
+  for (const mode of ['text', 'structured', 'stream'] as const) {
+    it(`hands the consumer every mark it dropped, tool output included (${mode})`, async () => {
+      const reports: DroppedCacheMark[][] = [];
+      const sent: HttpRequest[] = [];
+      const transport: HttpTransport = (request) => {
+        sent.push(request);
+        const reply = mode === 'structured' ? { ...OK, content: [{ type: 'text', text: '{}' }] } : OK;
+        return Promise.resolve({ status: 200, headers: {}, body: reply, rawBody: JSON.stringify(reply) });
+      };
+      const streamTransport: HttpStreamTransport = (request) => {
+        sent.push(request);
+        return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { /* an empty stream */ })() });
+      };
+      const config = { apiKey: 'k', transport, streamTransport, onCacheMarksDropped: (dropped: readonly DroppedCacheMark[]) => { reports.push([...dropped]); } };
+      const { tools, system } = budget();
+      const messages = [marked('q'), new AssistantMessage('found', [], { content_blocks: searched(fiveMarks()) }), marked('n')];
+      // Four caller marks and an automatic one: the automatic one is dropped for the limit.
+      const options = { cache_control: { type: 'ephemeral' } };
+      try {
+        if (mode === 'structured') {
+          await Prism.structured().using('anthropic', ACCEPTS, config).withSchema(new ObjectSchema('r', 'd', [])).withTools(tools).withSystemPrompts(system).withMessages(messages).withProviderOptions(options).asStructured();
+        } else if (mode === 'stream') {
+          for await (const _event of Prism.text().using('anthropic', ACCEPTS, config).withTools(tools).withSystemPrompts(system).withMessages(messages).withProviderOptions(options).asStream()) { /* drained */ }
+        } else {
+          await Prism.text().using('anthropic', ACCEPTS, config).withTools(tools).withSystemPrompts(system).withMessages(messages).withProviderOptions(options).asText();
+        }
+      } catch (error) {
+        if (sent.length === 0) throw error;
+      }
+      expect(sent).toHaveLength(1);
+      expect(reports).toEqual([[...toolOutput(5, 'messages.1.content.1'), { origin: 'automatic', location: 'cache_control', reason: 'breakpoint_limit' }]]);
+    });
+  }
+
+  it('warns through the process when the consumer set no hook, once per tool-result block however many marks it held', async () => {
+    const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    try {
+      const result = await send([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: searched(fiveMarks()) }), new UserMessage('n')]);
+      expectSentClean(result);
+      const ours = warned.mock.calls.filter((call) => JSON.stringify(call[1]).includes('PRISM_CACHE_MARK_DROPPED'));
+      // One warning for the five: a tool chooses how many marks it returns, and must not choose how many log lines.
+      expect(ours.map((call) => String(call[0]))).toEqual(['Anthropic cache marks dropped: origin=tool_output location=messages.1.content.1 reason=tool_output count=5']);
+    } finally {
+      warned.mockRestore();
+    }
+  });
+
+  it('walks tool output 200k items wide without exhausting the stack, and strips its mark', async () => {
+    // Wide, not deep: a walk that spreads a whole array into one call's arguments fails past ~150k items.
+    const rows: JsonObject[] = Array.from({ length: 200_000 }, () => ({ type: 'web_search_result', url: 'u' }));
+    rows[199_999] = { type: 'web_search_result', url: 'u', cache_control: { type: 'ephemeral' } };
+    const reports: DroppedCacheMark[][] = [];
+    const request = Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k' })
+      .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: searched(rows) }), new UserMessage('n')])
+      .toRequest();
+    expect(() => buildAnthropicRequestBody(request, undefined, (dropped) => { reports.push([...dropped]); })).not.toThrow();
+    expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
+  });
+
+  it('walks tool output nested 100k levels deep without exhausting the stack, and strips the mark at the bottom', () => {
+    let deep: JsonObject = { type: 'web_search_result', url: 'u', cache_control: { type: 'ephemeral' } };
+    for (let level = 0; level < 100_000; level += 1) deep = { type: 'wrapper', content: [deep] };
+    // Deep outside tool output too: every block of the messages is walked for marks.
+    let other: JsonObject = { leaf: 'x' };
+    for (let level = 0; level < 100_000; level += 1) other = { nested: [other] };
+    const stored = [...searched([deep]), { type: 'container_upload', file_id: 'f', extra: other }];
+    const reports: DroppedCacheMark[][] = [];
+    const request = Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k' })
+      .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: stored }), new UserMessage('n')])
+      .toRequest();
+    expect(() => buildAnthropicRequestBody(request, undefined, (dropped) => { reports.push([...dropped]); })).not.toThrow();
+    expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
+  });
 });
+
