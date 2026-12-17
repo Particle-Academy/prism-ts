@@ -185,6 +185,15 @@ describe('a built request cannot be given tool output with marks afterwards', ()
     expect(markCount(String(requests[0]!.body))).toBe(0);
   });
 
+  it('is the request it was built as, whenever its messages are first read', () => {
+    const list: Message[] = [new UserMessage('q')];
+    const request = new TextRequest({ model: 'mistral-large-latest', messages: list });
+    list.push(markedResult());
+
+    expect(request.messages()).toHaveLength(1);
+    expect(request.droppedCacheMarks()).toEqual([]);
+  });
+
   it('refuses a push onto the messages a request hands out', () => {
     const request = Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k' })
       .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})])])
@@ -204,5 +213,7 @@ describe('a built request cannot be given tool output with marks afterwards', ()
 
     expect(markCount(String(requests[0]!.body))).toBe(0);
     expect(request.droppedCacheMarks()).toEqual(toolOutput(5, 'messages.2.tool_results.0'));
+    // The stripped list it hands out is frozen too.
+    expect(() => (request.messages() as Message[]).push(markedResult())).toThrow(TypeError);
   });
 });
