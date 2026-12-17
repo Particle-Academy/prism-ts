@@ -286,19 +286,29 @@ On Anthropic:
   was built, or output that reads differently a second time, gets none
   through. A null `cache_control` goes too. A tool's string output is text
   and is sent as it is, whatever JSON it holds. None is counted against the
-  four or refused, and the caller's messages are not modified. A mark on the tool result itself is kept only when you placed
+  four or refused, and the caller's messages are not modified. Tool output
+  that refers to itself, nests deeper than 480 containers (as
+  particle-academy/prism counts them; `toJSON` results included), or would
+  expand through shared values past a million values more than were walked
+  is refused with `invalid_tool_output` before anything is sent. A value
+  shared by several references is copied once per read, and every reference
+  gets the stripped copy. A mark on the tool result itself is kept only when you placed
   it through the cache API (`cacheType` on a tool result message, or
   `tool_result_cache_type`, on Anthropic).
 - Every mark dropped or stripped is reported before the request is sent: to
   the provider's `onCacheMarksDropped` hook when set (Anthropic, OpenAI,
-  Mistral, and per call on a compatible provider; one entry per mark), else
-  as process warnings with code `PRISM_CACHE_MARK_DROPPED`. A tool result's
-  marks are reported once per tool result, as its request is read for
-  sending (a stream's on its first iteration), as
-  `{origin: 'tool_output', reason: 'tool_output', type, id}`, and warned as
-  the same line particle-academy/prism logs:
+  Mistral, and per call on a compatible provider; one entry per mark,
+  complete for every send, the same tool result's marks again on a second
+  send), else as process warnings with code `PRISM_CACHE_MARK_DROPPED`. A
+  stripped mark is `{origin: 'tool_output', reason: 'tool_output', type, id}`,
+  reported as its request is read for sending (a stream's on its first
+  iteration). Whether or not a hook is set, each tool result is also warned
+  ONCE, however often it is read or sent, as the same line
+  particle-academy/prism logs:
   `Prism: dropped 2 tool_output cache breakpoint(s) from "tool_result" "call_1" (tool output is data and never places a breakpoint).`
-  The type and id are JSON-escaped, so an id cannot break the line. A
+  The type and id are JSON-escaped, and C0, DEL, C1, U+2028/2029, the bidi
+  controls and U+FEFF are written as `\uXXXX`, so an id cannot break, forge
+  or visually reorder the line. A
   dropped breakpoint names its origin (`automatic` or `derived`), location
   and reason, warned one line per origin, location and reason with a
   `count`. Marks stripped from tool results and breakpoints the budget
