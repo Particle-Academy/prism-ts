@@ -57,7 +57,7 @@ export class StructuredPendingRequest extends TextPendingRequest {
     const request = this.toRequest();
     // On every provider, what comes out of tool output is reported as the
     // body is built, each tool result once.
-    request.reportCacheMarksTo((dropped) => { this.provider().reportCacheMarksDropped(dropped); });
+    request.reportCacheMarksTo(this.cacheMarkReport());
     const response = await this.provider().structured(request);
 
     if (callback !== undefined) {

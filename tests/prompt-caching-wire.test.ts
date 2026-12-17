@@ -677,7 +677,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
   // The ruling: a stripped mark is recorded out of band, counted and REPORTED.
   // A list nothing reads is not a report, so these read it where a consumer
   // does: the provider's onCacheMarksDropped hook, or a process warning.
-  const toolOutput = (count: number, id: string, type: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', reason: 'tool_output', type, id }));
+  const toolOutput = (count: number, id: string, type: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', reason: 'tool_output', type, id, step: 0 }));
 
   for (const mode of ['text', 'structured', 'stream'] as const) {
     it(`hands the consumer every mark it dropped, tool output included (${mode})`, async () => {
@@ -709,7 +709,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
         if (sent.length === 0) throw error;
       }
       expect(sent).toHaveLength(1);
-      expect(reports).toEqual([[...toolOutput(5, 'srvtoolu_1', 'web_search_tool_result'), { origin: 'automatic', location: 'cache_control', reason: 'breakpoint_limit' }]]);
+      expect(reports).toEqual([[...toolOutput(5, 'srvtoolu_1', 'web_search_tool_result'), { origin: 'automatic', location: 'cache_control', reason: 'breakpoint_limit', step: 0 }]]);
     });
   }
 

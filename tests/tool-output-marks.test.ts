@@ -81,7 +81,7 @@ const answered = (result: JsonObject | JsonValue[]): Message[] => [
 ];
 
 // One entry per mark, naming the tool result it came out of (PHP core #213).
-const toolOutput = (count: number, id = 'call_1', type = 'tool_result'): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', reason: 'tool_output', type, id }));
+const toolOutput = (count: number, id = 'call_1', type = 'tool_result'): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', reason: 'tool_output', type, id, step: 0 }));
 
 describe.each(ROUTES)('tool output on $name', (route) => {
   it('strips five or more marks nested in a tool result, never throws, and reports them', async () => {

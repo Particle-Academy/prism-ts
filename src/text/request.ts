@@ -52,6 +52,10 @@ export class TextRequest {
   #reported = false;
 
   readonly #maxSteps: number;
+  /** Marks held for one report, while a provider settles the body; null when not holding. */
+  #held: DroppedCacheMark[] | null = null;
+  /** Everything this request's call has reported. */
+  #delivered: readonly DroppedCacheMark[] = [];
 
   readonly #maxTokens: number | null;
 
@@ -128,18 +132,47 @@ export class TextRequest {
     const prepared = this.#prepare(true);
     if (this.#report !== null && !this.#reported) {
       this.#reported = true;
-      if (prepared.dropped.length > 0) this.#report(prepared.dropped);
+      if (this.#held !== null) this.#held = [...prepared.dropped];
+      else this.#deliver(prepared.dropped);
     }
 
     return prepared.messages;
   }
 
   /**
-   * The marks messages() takes out of tool output, as `tool_output` drops:
-   * complete, every time. Reading them reports and logs nothing.
+   * Holds this request's report until reportHeldCacheMarks(), so a provider
+   * whose body adds drops of its own (a breakpoint budget) reports the
+   * request's marks in ONE call. False, holding nothing, when no report is
+   * set or the request has already reported.
+   */
+  holdCacheMarkReport(): boolean {
+    if (this.#report === null || this.#reported) return false;
+    this.#held = [];
+
+    return true;
+  }
+
+  /** Reports what was held, with `more` after it, in one call; see holdCacheMarkReport(). */
+  reportHeldCacheMarks(more: readonly DroppedCacheMark[]): void {
+    const marks = [...(this.#held ?? []), ...more];
+    this.#held = null;
+    this.#reported = true;
+    this.#deliver(marks);
+  }
+
+  #deliver(marks: readonly DroppedCacheMark[]): void {
+    this.#delivered = [...this.#delivered, ...marks];
+    if (marks.length > 0 && this.#report !== null) this.#report(marks);
+  }
+
+  /**
+   * Every mark this request's call reported, in step order (a breakpoint
+   * budget's drops included), complete on every read; before anything is
+   * reported, the marks messages() takes out of tool output. Reading them
+   * reports and logs nothing.
    */
   droppedCacheMarks(): readonly DroppedCacheMark[] {
-    return this.#prepare(false).dropped;
+    return this.#reported ? [...this.#delivered] : this.#prepare(false).dropped;
   }
 
   /**
@@ -150,6 +183,8 @@ export class TextRequest {
   reportCacheMarksTo(report: CacheMarkReport): this {
     this.#report = report;
     this.#reported = false;
+    this.#held = null;
+    this.#delivered = [];
 
     return this;
   }

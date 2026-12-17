@@ -26,6 +26,12 @@ export interface DroppedBreakpoint {
   /** Where the provider's request held it: `tools.2`, `system.0`, `messages.5.content.1`, `cache_control`. */
   readonly location: string;
   readonly reason: 'breakpoint_limit' | 'ttl_order';
+  /**
+   * Which request of the call it was dropped from: 0 for the first, then one
+   * more for each later request. Always 0 here: this core makes one request
+   * per call and runs no tools.
+   */
+  readonly step: number;
 }
 
 /**
@@ -40,6 +46,8 @@ export interface StrippedToolOutputMark {
   readonly type: string;
   /** The tool call id (a replayed block's `tool_use_id`). */
   readonly id: string;
+  /** Which request of the call it was stripped from (see DroppedBreakpoint.step); always 0 here. */
+  readonly step: number;
 }
 
 /** A mark dropped from the request, and why. */
@@ -47,10 +55,12 @@ export type DroppedCacheMark = DroppedBreakpoint | StrippedToolOutputMark;
 
 /**
  * Receives what a request dropped, only when something was, before the
- * request is sent: the provider's `onCacheMarksDropped`, or process warnings
- * when none is set. A tool result's marks arrive once per tool result, the
- * first time its request's messages are read for sending; a breakpoint
- * budget's drops arrive when the body is built.
+ * request is sent: once per request with drops, with all of that request's
+ * marks (its tool output's and its breakpoint budget's), each carrying its
+ * `step`; never with an empty list. A report that throws stops the request:
+ * nothing is sent, and the caller gets the error as thrown. Set on the
+ * pending request (withOnCacheMarksDropped()) or as the provider's
+ * `onCacheMarksDropped`; with neither, process warnings.
  */
 export type CacheMarkReport = (dropped: readonly DroppedCacheMark[]) => void;
 
@@ -423,7 +433,7 @@ export function withoutToolOutputMarks(messages: readonly Message[], log = false
       toolResults.push(new ToolResult(toolCallId, toolResult.toolName, toolResult.args, copied as ToolResultValue, toolResult.toolCallResultId, toolResult.artifacts));
       if (removed.count === 0) continue;
       const id = String(toolCallId);
-      for (let mark = 0; mark < removed.count; mark += 1) dropped.push({ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id });
+      for (let mark = 0; mark < removed.count; mark += 1) dropped.push({ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id, step: 0 });
       if (log && !logged.has(toolResult)) {
         logged.add(toolResult);
         logToolOutputMarks(removed.count, 'tool_result', id);

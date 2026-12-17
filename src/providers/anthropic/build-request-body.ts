@@ -37,6 +37,9 @@ const DEFAULT_THINKING_BUDGET = 1024;
  * system prompts never enter `messages` at all.
  */
 export function buildRequestBody(request: TextRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET, report: CacheMarkReport = warnDroppedCacheMarks): JsonObject {
+  // The request's tool output drops and the budget's below are ONE report,
+  // made once the body is settled and before anything is sent.
+  const held = request.holdCacheMarkReport();
   const system = mapSystemWithMarks(request.systemPrompts());
   const mapped = mapMessagesWithMarks(request.messages(), {
     systemInMessages: anthropicAcceptsSystemMessages(request.model()),
@@ -77,7 +80,8 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
   // What was dropped or stripped is reported before anything is sent; a
   // drop nobody hears about is the silent rewrite this exists to prevent.
   const dropped = enforceCacheBreakpoints(built, new Map([...system.origins, ...mapped.origins]));
-  if (dropped.length > 0) report(dropped);
+  if (held) request.reportHeldCacheMarks(dropped);
+  else if (dropped.length > 0) report(dropped);
 
   return built;
 }

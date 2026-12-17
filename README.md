@@ -304,12 +304,20 @@ On Anthropic:
   `unreplayable_stored_content` before anything is sent.
   A replayed reply is sent without the `cache_control` it was stored with
   (only that key, at the top of each block; the rest as stored).
-- Every mark dropped or stripped is reported before the request is sent: to
-  the provider's `onCacheMarksDropped` hook when set (Anthropic, OpenAI,
-  Mistral, and per call on a compatible provider; one entry per mark,
-  complete for every send, the same tool result's marks again on a second
-  send), else as process warnings with code `PRISM_CACHE_MARK_DROPPED`. A
-  stripped mark is `{origin: 'tool_output', reason: 'tool_output', type, id}`,
+- Every mark dropped or stripped is reported before the request is sent, in
+  ONE call per request with drops (never with an empty list): to the pending
+  request's `withOnCacheMarksDropped(hook)` when set, else the provider's
+  `onCacheMarksDropped` hook (Anthropic, OpenAI, Mistral, and per call on a
+  compatible provider; one entry per mark, complete for every send, the same
+  tool result's marks again on a second send), else as process warnings with
+  code `PRISM_CACHE_MARK_DROPPED`. A hook that throws stops the request:
+  nothing is sent, and the error reaches the caller as thrown. Each mark
+  carries `step`, the request of the call it came from; it is always 0 here,
+  because the core runs no tool loop (see "Not included" under Scope), so
+  each call is one request and a caller's own loop sees each call reported
+  separately. `TextRequest.droppedCacheMarks()` is everything the call
+  reported, a breakpoint budget's drops included. A
+  stripped mark is `{origin: 'tool_output', reason: 'tool_output', type, id, step}`,
   reported as its request is read for sending (a stream's on its first
   iteration). Whether or not a hook is set, each tool result (and each
   replayed tool result, per stored turn, type and id) is also warned

@@ -198,7 +198,7 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
   const drop = (mark: Mark, reason: DroppedBreakpoint['reason']): void => {
     marks.splice(marks.indexOf(mark), 1);
     delete mark.holder.cache_control;
-    dropped.push({ origin: mark.origin as DroppedBreakpoint['origin'], location: locationOf(mark.place), reason });
+    dropped.push({ origin: mark.origin as DroppedBreakpoint['origin'], location: locationOf(mark.place), reason, step: 0 });
   };
   const droppable = (mark: Mark): boolean => mark.origin !== 'explicit';
 
@@ -266,7 +266,7 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
       if (origin !== undefined) origins.set(copy, origin);
       const type = String(copy.type);
       const id = idOf(copy.tool_use_id);
-      for (let mark = 0; mark < removed.count; mark += 1) stripped.push({ origin: 'tool_output', reason: 'tool_output', type, id });
+      for (let mark = 0; mark < removed.count; mark += 1) stripped.push({ origin: 'tool_output', reason: 'tool_output', type, id, step: 0 });
       // The line is written where the marks are stripped, hook or not, as PHP
       // writes it: for a block replayed from a stored turn, once per turn,
       // type and id, however often the turn is sent (PHP's reportOnce).

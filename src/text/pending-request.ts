@@ -12,6 +12,7 @@ import type { ProviderTool } from '../value-objects/provider-tool.js';
 import { TextRequest, type TextRequestOptions } from './request.js';
 import type { TextResponse } from './response.js';
 import type { StreamEvent } from '../streaming/events.js';
+import type { CacheMarkReport } from '../cache-marks.js';
 
 export type TextResponseCallback = (
   pending: TextPendingRequest,
@@ -40,6 +41,7 @@ export class TextPendingRequest {
   #messages: readonly Message[] = [];
 
   #maxSteps = 1;
+  #onCacheMarksDropped: CacheMarkReport | null = null;
 
   #maxTokens: number | null = null;
 
@@ -163,6 +165,28 @@ export class TextPendingRequest {
     return this;
   }
 
+  /**
+   * Hears what each request of this call drops, before it is sent: once per
+   * request with drops, never with an empty list, each mark carrying its
+   * `step` (always 0: this core makes one request per call and runs no
+   * tools; see "does not run tools" above). A hook that throws stops the
+   * request: nothing is sent, and the error reaches the caller as thrown.
+   * Takes the place of the provider's `onCacheMarksDropped` for this call.
+   */
+  withOnCacheMarksDropped(report: CacheMarkReport): this {
+    this.#onCacheMarksDropped = report;
+
+    return this;
+  }
+
+  /** Where this call's drops go: the hook set here, else the provider's report. */
+  protected cacheMarkReport(): CacheMarkReport {
+    const own = this.#onCacheMarksDropped;
+    if (own !== null) return own;
+
+    return (dropped) => { this.provider().reportCacheMarksDropped(dropped); };
+  }
+
   withMaxSteps(steps: number): this {
     this.#maxSteps = steps;
 
@@ -252,7 +276,7 @@ export class TextPendingRequest {
     const request = this.toRequest();
     // On every provider, what comes out of tool output is reported as the
     // body is built (a stream's on its first iteration), each tool result once.
-    request.reportCacheMarksTo((dropped) => { this.provider().reportCacheMarksDropped(dropped); });
+    request.reportCacheMarksTo(this.cacheMarkReport());
 
     return this.provider().stream(request);
   }
@@ -261,7 +285,7 @@ export class TextPendingRequest {
     const request = this.toRequest();
     // On every provider, what comes out of tool output is reported as the
     // body is built (a stream's on its first iteration), each tool result once.
-    request.reportCacheMarksTo((dropped) => { this.provider().reportCacheMarksDropped(dropped); });
+    request.reportCacheMarksTo(this.cacheMarkReport());
     const response = await this.provider().text(request);
 
     if (callback !== undefined) {
