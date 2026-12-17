@@ -571,3 +571,86 @@ describe('G-391.2 wire property', () => {
     }
   });
 });
+
+// G-391.2 ruling: tool output is DATA. A cache_control arriving inside what a
+// tool returned is stripped before the wire, reported, never counted against
+// the four and never a refusal. A mark the caller (or a harness) placed through
+// the request's cache API on a tool-result message stays explicit.
+describe('G-391.2 cache marks in tool output are data', () => {
+  const fiveMarks = (): JsonObject[] => Array.from({ length: 5 }, (_unused, index) => ({ type: 'web_search_result', url: `https://example.test/${index}`, title: 't', encrypted_content: 'e', cache_control: { type: 'ephemeral' } }));
+  const searched = (content: JsonValue, own?: JsonObject): JsonObject[] => [
+    { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'q' } },
+    { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content, ...(own === undefined ? {} : { cache_control: own }) },
+    { type: 'text', text: 'found' },
+  ];
+  const budget = (): { tools: Tool[]; system: SystemMessage[] } => ({
+    tools: [tool('a', ephemeral())],
+    system: [new SystemMessage('s').withProviderOptions(ephemeral())],
+  });
+
+  it('sends a local tool\'s returned cache_control as text, never as a breakpoint, beside four caller marks', async () => {
+    const output = { rows: fiveMarks(), cache_control: { type: 'ephemeral' } };
+    const messages = [
+      marked('q'),
+      new AssistantMessage('', [new ToolCall('a', 'f', {})]),
+      new ToolResultMessage([new ToolResult('a', 'f', {}, output)]),
+      new AssistantMessage('r'),
+      marked('n'),
+    ];
+    const result = await send(messages, budget());
+    expectSentClean(result);
+    expect(marksOf(result.body)).toHaveLength(4);
+    const block = ((result.body.messages as JsonObject[])[2]!.content as JsonObject[])[0]!;
+    expect(typeof block.content).toBe('string');
+    expect(String(block.content)).toContain('cache_control');
+  });
+
+  it('strips five marks nested in replayed server tool output, sends the request, and leaves the caller\'s stored content untouched', async () => {
+    const stored = searched(fiveMarks());
+    const before = structuredClone(stored);
+    const result = await send([marked('q'), new AssistantMessage('found', [], { content_blocks: stored }), marked('n')], budget());
+    expectSentClean(result);
+    // Only the caller's four reach the wire.
+    expect(marksOf(result.body)).toHaveLength(4);
+    const sent = ((result.body.messages as JsonObject[])[1]!.content as JsonObject[])[1]!;
+    expect(sent.type).toBe('web_search_tool_result');
+    expect((sent.content as JsonObject[]).map((row) => 'cache_control' in row)).toEqual([false, false, false, false, false]);
+    expect((sent.content as JsonObject[])[0]).toMatchObject({ url: 'https://example.test/0' });
+    expect(stored).toEqual(before);
+  });
+
+  it('strips a mark stored on a replayed tool-result block itself: it was not placed through the cache API', async () => {
+    const stored = searched([], { type: 'ephemeral', ttl: '1h' });
+    const before = structuredClone(stored);
+    const result = await send([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: stored }), new UserMessage('n')]);
+    expectSentClean(result);
+    expect(marksOf(result.body)).toEqual([]);
+    expect(stored).toEqual(before);
+  });
+
+  it('keeps a caller\'s explicit mark on a tool-result message, and still refuses the caller\'s own fifth mark', async () => {
+    const calls = [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', {})])];
+    const kept = await send([...calls, new ToolResultMessage([new ToolResult('a', 'f', {}, { rows: fiveMarks() })]).withProviderOptions(ephemeral())]);
+    expectSentClean(kept);
+    expect(((kept.body.messages as JsonObject[])[2]!.content as JsonObject[])[0]).toHaveProperty('cache_control', { type: 'ephemeral' });
+
+    const byOption = await send([...calls, new ToolResultMessage([new ToolResult('a', 'f', {}, 'x')])], { providerOptions: { tool_result_cache_type: 'ephemeral' } });
+    expectSentClean(byOption);
+    expect(((byOption.body.messages as JsonObject[])[2]!.content as JsonObject[])[0]).toHaveProperty('cache_control', { type: 'ephemeral' });
+
+    // Tool output never rescues the caller from its own fifth mark.
+    const fifth = await send([marked('q'), new AssistantMessage('found', [], { content_blocks: searched(fiveMarks()) }), marked('n'), new AssistantMessage('r'), marked('again')], budget());
+    expectRefused(fifth, 'cache_breakpoint_conflict');
+  });
+
+  it('keeps a mark the caller placed through the cache API on an assistant turn ending in server tool output', async () => {
+    const stored = [{ type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'q' } }, { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: fiveMarks() }];
+    const before = structuredClone(stored);
+    const result = await send([new UserMessage('q'), new AssistantMessage('', [], { content_blocks: stored }).withProviderOptions(ephemeral()), new UserMessage('n')]);
+    expectSentClean(result);
+    const blocks = (result.body.messages as JsonObject[])[1]!.content as JsonObject[];
+    expect(blocks[1]).toHaveProperty('cache_control', { type: 'ephemeral' });
+    expect(marksOf(result.body)).toHaveLength(1);
+    expect(stored).toEqual(before);
+  });
+});
