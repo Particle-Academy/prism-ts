@@ -232,6 +232,28 @@ letters, digits, hyphens and dots, or an IPv6 address in brackets: a percent
 escape, a backslash, an underscore, an IPv6 zone id, an invisible character or a
 non-ASCII character is still refused.
 
+### Tool call ids on the wire
+
+A provider pairs each tool result with its call by id, so a request never sends
+two calls under one id. When an id repeats (a server that numbers every
+response's calls from `0` or `call_0`, two calls with one id in a single step),
+the first occurrence is sent as it is and each later one under an id of its own
+(`call_0_1`, or on Mistral nine letters and digits), with its result under the
+same id. Only the request is rewritten; your stored messages keep their ids.
+
+A result answers the latest assistant turn with tool calls before it (on OpenAI
+Responses, the latest run of calls no result came between). Results naming one
+id answer that id's calls there in order. When which call a result answers
+cannot be known (an id with fewer results than calls, or more, or a result for
+an earlier turn) the request is refused with `duplicate_tool_call_id` before
+anything is sent.
+
+Provider tools (`withProviderTools()`) are sent on Anthropic and OpenAI
+Responses. Mistral and OpenAI Chat Completions have no mapping for them and
+refuse such a request with `provider_tools_unsupported`. An option that would
+replace a provider tool's own `type` (or, on Anthropic, `name`) is refused with
+`reserved_provider_tool_option`.
+
 ### Prompt caching
 
 Caching is declared on the request; what reaches the wire is each provider's

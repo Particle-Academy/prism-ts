@@ -5,6 +5,7 @@ import { mapMessages } from './maps/message-map.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
 import { promptCacheKey, promptCacheRetention } from '../support/prompt-cache.js';
+import { providerToolOptions } from '../support/provider-tools.js';
 
 /**
  * Build the OpenAI Responses API request body.
@@ -64,7 +65,12 @@ export function buildRequestBody(request: TextRequest): JsonObject {
   return { ...body, ...whereNotNull(optional) };
 }
 
-/** Provider-native tools are merged in FRONT of the caller's tools. */
+/**
+ * Provider-native tools are merged in FRONT of the caller's tools. An option
+ * setting `type` is refused rather than let replace the declared type.
+ *
+ * @throws PrismError code `reserved_provider_tool_option`
+ */
 export function buildTools(request: TextRequest): JsonValue[] {
   const tools = mapTools(request.tools());
   const providerTools = request.providerTools();
@@ -74,7 +80,7 @@ export function buildTools(request: TextRequest): JsonValue[] {
   }
 
   return [
-    ...providerTools.map((providerTool): JsonObject => ({ type: providerTool.type, ...providerTool.options })),
+    ...providerTools.map((providerTool): JsonObject => ({ type: providerTool.type, ...providerToolOptions(providerTool, ['type']) })),
     ...tools,
   ];
 }

@@ -9,6 +9,8 @@ import { replayableItems } from '../replay.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
+import { wireIdOf, withWireIds } from '../../../value-objects/messages/wire-ids.js';
+import type { StoredWireIds } from '../../../value-objects/messages/wire-ids.js';
 
 /**
  * Map messages onto the Responses API's flat `input` array.
@@ -33,12 +35,15 @@ import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
  * @throws PrismError code `malformed_tool_call_arguments`
  */
 export function mapMessages(
-  messages: readonly Message[],
+  given: readonly Message[],
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
   refuseNonSystemPrompts(systemPrompts);
-  refuseReservedAttributes(messages);
-  refuseInvalidToolCallIds(messages);
+  refuseReservedAttributes(given);
+  refuseInvalidToolCallIds(given);
+  // Every call and result under its wire ids; the checks below are the
+  // backstop, and a request with no repeats is the same messages.
+  const messages = withWireIds(given, { resultIds: true, stored: storedWireIds, runs: true });
   refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
   const emitted: Emitted[] = [];
@@ -101,11 +106,11 @@ function replayMalformedOnlyWhenAnswered(items: readonly JsonValue[], emitted: r
 }
 
 /**
- * Two tool calls of the request sharing a non-empty id. A result names its
- * call by that id, so with two such calls nothing on the wire can say which
- * one a result answers, whatever result ids they carry: refused, as Anthropic
- * refuses two tool_use blocks with one id. An empty id is no id, and is left
- * to the checks below.
+ * Two tool calls of the request sharing a non-empty id once every id has its
+ * wire id (see withWireIds()). A result names its call by that id, so with two
+ * such calls nothing on the wire can say which one a result answers: refused.
+ * A request with repeats reaches this only when something outside that rule
+ * repeats an id. An empty id is no id, and is left to the checks below.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
@@ -125,8 +130,9 @@ function refuseSharedToolCallIds(messages: readonly Message[]): void {
  * Two function_call items sharing a call_id, or two function_call_output
  * items sharing one, leave calls and results ambiguous: one call's own id can
  * equal another call's result id, stored items can repeat a call_id, and two
- * results can answer the same call. Refused across the whole request before
- * it is built, naming neither the ids nor the arguments.
+ * results can answer the same call. Checked on the request built, after
+ * every id was given its wire id, as the backstop; refused before anything is
+ * sent, naming neither the ids nor the arguments.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
@@ -220,59 +226,9 @@ function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: boole
 function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[]): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
-    // Arguments that cannot be parsed go out as {} (once answered: see
-    // replayMalformedOnlyWhenAnswered()). An item id that is not a non-empty
-    // string is no item id (a compatible server may omit or null them), so it
-    // is left out, as for a call this package sends itself.
-    const malformedStored = new Map<JsonObject, ToolCall>();
-    const stored = replayableItems(replay);
-    refuseAmbiguousStoredContent(stored);
-    const replayed = stored.map((item) => {
-      if (item.type !== 'function_call') return item;
-      // A function_call is sent and answered under its call_id, so a stored
-      // one without a well-formed string call_id (absent, null, a number, a
-      // lone surrogate) cannot be sent or paired as stored: refused rather than
-      // guessed at. So is a string item id holding a lone surrogate.
-      if (!isWellFormedId(item.call_id)) throw PrismError.invalidToolCallId();
-      if (typeof item.id === 'string' && !isWellFormedId(item.id)) throw PrismError.invalidToolCallId();
-      const { id, ...rest } = item;
-      const malformed = malformedCall(item.name, item.arguments);
-      const out: JsonObject = {
-        ...(typeof id === 'string' && id !== '' ? item : rest),
-        arguments: malformed === null ? new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText() : '{}',
-      };
-      if (malformed !== null) malformedStored.set(out, malformed);
-      return out;
-    });
+    const { replayed, malformedStored, held, unclaimed } = readStoredCalls(replay, message.toolCalls);
     // One at a time: spreading a stored list (any length) into one call throws past ~150k.
     for (const item of replayed) items.push(item);
-    // The items are replayed as stored, but they need not hold every call of
-    // the turn. Each call not among them goes after them, so every
-    // function_call_output that follows has its function_call (G-416).
-    // A stored function_call holds a call only when it IS that call: the same
-    // name and the same canonical arguments (as replayed), so a stored item
-    // never stands in for a different call. Among those, a call with a result
-    // id is held by the item whose call_id is that result id, and never by the
-    // item id. A call with no result id (OpenAI stream and Chat Completions
-    // calls) is held, among the items no call with a result id holds, first
-    // by one whose call_id is the call's id (the stream builds the id from
-    // call_id), and failing that by one whose id is the call's id. Each pass
-    // runs over every call before the next starts. A non-string or empty
-    // item id was dropped above, so it holds no call by id. Each stored item holds
-    // one call at most. A stored item that shares an id with a call but is not
-    // that call holds nothing: the call is appended, and the duplicate check
-    // below then decides whether the request can be sent.
-    const unclaimed = replayed.filter((item) => item.type === 'function_call');
-    const held = new Map<number, JsonObject>();
-    const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
-      // Only an item with a usable call_id can stand for a call on the wire.
-      const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall, malformedStored.has(item)));
-      if (found === -1) return;
-      held.set(at, unclaimed.splice(found, 1)[0]!);
-    };
-    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, toolCall, (item) => item.call_id === toolCall.resultId); });
-    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, toolCall, (item) => item.call_id === toolCall.id); });
-    message.toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, toolCall, (item) => item.id === toolCall.id); });
     for (const item of unclaimed) emitted.push({ item, holds: false, callId: null, wire: item.call_id ?? null, malformed: malformedStored.get(item) ?? null });
     for (const [at, item] of held) emitted.push({ item, holds: true, callId: message.toolCalls[at]!.id, wire: item.call_id ?? null, malformed: malformedStored.get(item) ?? null });
     for (const [at, toolCall] of message.toolCalls.entries()) {
@@ -311,6 +267,119 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
       content: [{ type: 'output_text', text: message.content }],
     });
   }
+}
+
+/**
+ * The ids a message's stored output items send (see withWireIds()). A
+ * function_call holding a call is sent under that call's wire ids: its item
+ * id and its call_id are each renamed as the call's id or result id they
+ * equal, or, when they equal neither, as ids of that call. Every id a
+ * function_call holding no call sends joins the request's ids as it is.
+ *
+ * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `unreplayable_stored_content`
+ */
+function storedWireIds(message: AssistantMessage): StoredWireIds | null {
+  const replay = message.additionalContent.output_items;
+  if (!Array.isArray(replay) || replay.length === 0) return null;
+  const { stored, replayed, held, unclaimed } = readStoredCalls(replay, message.toolCalls);
+  const sentIds = (item: JsonObject): string[] => [item.id, item.call_id].filter((id): id is string => typeof id === 'string' && id !== '');
+  const heldIds = new Map<number, string[]>();
+  for (const [at, item] of held) heldIds.set(at, sentIds(item));
+
+  return {
+    foreign: unclaimed.flatMap(sentIds),
+    // A result answers a stored function_call by its call_id.
+    calls: unclaimed.flatMap((item) => (item.type === 'function_call' && typeof item.call_id === 'string' && item.call_id !== '' ? [item.call_id] : [])),
+    held: heldIds,
+    rewrite: (wires) => {
+      const renamed = new Map<JsonValue, JsonObject>();
+      for (const [at, item] of held) {
+        const call = message.toolCalls[at]!;
+        const wire = wires[at]!;
+        const rename = (id: JsonValue | undefined): JsonValue | undefined => (typeof id === 'string' && id !== '' ? wireIdOf(call, wire, id) : id);
+        const original = stored[replayed.indexOf(item)]!;
+        const copy: JsonObject = {};
+        for (const [key, value] of Object.entries(original)) {
+          // Defined, not assigned: a key named `__proto__` stays a key.
+          const sent = key === 'id' || key === 'call_id' ? rename(value) : value;
+          Object.defineProperty(copy, key, { value: sent, enumerable: true, writable: true, configurable: true });
+        }
+        renamed.set(original, copy);
+      }
+
+      return { ...message.additionalContent, output_items: replay.map((item) => renamed.get(item) ?? item) };
+    },
+  };
+}
+
+/**
+ * A message's stored output items as they are replayed, and which of them
+ * holds each of its calls.
+ *
+ * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `unreplayable_stored_content`
+ */
+function readStoredCalls(replay: readonly JsonValue[], toolCalls: readonly ToolCall[]): {
+  stored: JsonObject[];
+  replayed: JsonObject[];
+  malformedStored: Map<JsonObject, ToolCall>;
+  held: Map<number, JsonObject>;
+  unclaimed: JsonObject[];
+} {
+  // Arguments that cannot be parsed go out as {} (once answered: see
+  // replayMalformedOnlyWhenAnswered()). An item id that is not a non-empty
+  // string is no item id (a compatible server may omit or null them), so it
+  // is left out, as for a call this package sends itself.
+  const malformedStored = new Map<JsonObject, ToolCall>();
+  const stored = replayableItems(replay);
+  refuseAmbiguousStoredContent(stored);
+  const replayed = stored.map((item) => {
+    if (item.type !== 'function_call') return item;
+    // A function_call is sent and answered under its call_id, so a stored
+    // one without a well-formed string call_id (absent, null, a number, a
+    // lone surrogate) cannot be sent or paired as stored: refused rather than
+    // guessed at. So is a string item id holding a lone surrogate.
+    if (!isWellFormedId(item.call_id)) throw PrismError.invalidToolCallId();
+    if (typeof item.id === 'string' && !isWellFormedId(item.id)) throw PrismError.invalidToolCallId();
+    const { id, ...rest } = item;
+    const malformed = malformedCall(item.name, item.arguments);
+    const out: JsonObject = {
+      ...(typeof id === 'string' && id !== '' ? item : rest),
+      arguments: malformed === null ? new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).replayableArgumentsText() : '{}',
+    };
+    if (malformed !== null) malformedStored.set(out, malformed);
+    return out;
+  });
+  // The items are replayed as stored, but they need not hold every call of
+  // the turn. Each call not among them goes after them, so every
+  // function_call_output that follows has its function_call (G-416).
+  // A stored function_call holds a call only when it IS that call: the same
+  // name and the same canonical arguments (as replayed), so a stored item
+  // never stands in for a different call. Among those, a call with a result
+  // id is held by the item whose call_id is that result id, and never by the
+  // item id. A call with no result id (OpenAI stream and Chat Completions
+  // calls) is held, among the items no call with a result id holds, first
+  // by one whose call_id is the call's id (the stream builds the id from
+  // call_id), and failing that by one whose id is the call's id. Each pass
+  // runs over every call before the next starts. A non-string or empty
+  // item id was dropped above, so it holds no call by id. Each stored item holds
+  // one call at most. A stored item that shares an id with a call but is not
+  // that call holds nothing: the call is appended, and is sent under a wire
+  // id of its own (see withWireIds()).
+  const unclaimed = replayed.filter((item) => item.type === 'function_call');
+  const held = new Map<number, JsonObject>();
+  const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
+    // Only an item with a usable call_id can stand for a call on the wire.
+    const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall, malformedStored.has(item)));
+    if (found === -1) return;
+    held.set(at, unclaimed.splice(found, 1)[0]!);
+  };
+  toolCalls.forEach((toolCall, at) => { if (toolCall.resultId !== null) claim(at, toolCall, (item) => item.call_id === toolCall.resultId); });
+  toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null) claim(at, toolCall, (item) => item.call_id === toolCall.id); });
+  toolCalls.forEach((toolCall, at) => { if (toolCall.resultId === null && !held.has(at)) claim(at, toolCall, (item) => item.id === toolCall.id); });
+
+  return { stored, replayed, malformedStored, held, unclaimed };
 }
 
 /**

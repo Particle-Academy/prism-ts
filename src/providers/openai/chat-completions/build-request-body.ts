@@ -6,6 +6,7 @@ import type { TextRequest } from '../../../text/request.js';
 import { SystemMessage } from '../../../value-objects/messages/index.js';
 import { mapChatMessages, mapChatToolChoice, mapChatTools } from './maps.js';
 import { promptCacheKey, promptCacheRetention } from '../../support/prompt-cache.js';
+import { refuseProviderTools } from '../../support/provider-tools.js';
 
 /** The prompt cache options, checked before anything is sent. */
 function promptCache(request: TextRequest): Record<string, string | null> {
@@ -21,9 +22,13 @@ function promptCache(request: TextRequest): Record<string, string | null> {
  * `max_tokens` vanishes, while the structured and stream bodies merge it
  * unconditionally, so it goes out as an explicit `null`. Tidying either one
  * would change the bytes the cross-language corpus compares.
+ *
+ * None of them has a place for provider tools: a request declaring any is
+ * refused before anything is sent rather than sent without them.
  */
 
 export function buildChatTextBody(request: TextRequest): JsonObject {
+  refuseProviderTools(request, 'OpenAI Chat Completions');
   return whereNotNull({
     model: request.model(),
     messages: mapChatMessages(request.messages(), request.systemPrompts()),
@@ -42,6 +47,7 @@ export function buildChatTextBody(request: TextRequest): JsonObject {
  * the reference's chat structured sender does not send them.
  */
 export function buildChatStructuredBody(request: StructuredRequest): JsonObject {
+  refuseProviderTools(request, 'OpenAI Chat Completions');
   const messages = [...request.messages(), new SystemMessage(jsonInstruction(request))];
 
   return {
@@ -60,6 +66,7 @@ export function buildChatStructuredBody(request: StructuredRequest): JsonObject 
 
 /** `stream: true` LEADS, and there is no `stream_options`: the reference sends none. */
 export function buildChatStreamBody(request: TextRequest): JsonObject {
+  refuseProviderTools(request, 'OpenAI Chat Completions');
   return {
     stream: true,
     model: request.model(),

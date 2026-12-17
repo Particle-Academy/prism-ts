@@ -28,7 +28,8 @@ export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[],
 ): JsonObject[] {
-  return buildIdKeyedMessages(messages, systemPrompts, mapMessage);
+  // Mistral takes nine characters of [a-zA-Z0-9]: a renamed id is spelled so.
+  return buildIdKeyedMessages(messages, systemPrompts, mapMessage, 'mistral');
 }
 
 function mapMessage(message: Message): JsonObject[] {

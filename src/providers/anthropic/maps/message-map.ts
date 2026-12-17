@@ -9,6 +9,8 @@ import { replayableMessages } from '../../../value-objects/messages/replayable-m
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
+import { withWireIds } from '../../../value-objects/messages/wire-ids.js';
+import type { StoredWireIds } from '../../../value-objects/messages/wire-ids.js';
 import { replayedFrom } from '../../../cache-marks.js';
 import { CacheStability } from '../../../enums.js';
 import type { CacheMarkOrigin } from '../cache-control.js';
@@ -66,10 +68,14 @@ export function mapMessages(messages: readonly Message[], options: MessageMapOpt
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `reserved_message_attribute`
  * @throws PrismError code `unreplayable_stored_content`
+ * @throws PrismError code `duplicate_tool_call_id`
  */
-export function mapMessagesWithMarks(messages: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
-  refuseReservedAttributes(messages);
-  refuseInvalidToolCallIds(messages);
+export function mapMessagesWithMarks(given: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
+  refuseReservedAttributes(given);
+  refuseInvalidToolCallIds(given);
+  // Every call and result under its wire ids; the duplicate check below is
+  // the backstop, and a request with no repeats is the same messages.
+  const messages = withWireIds(given, { stored: storedWireIds });
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
   // The blocks each message put in the request, by its position.
@@ -325,8 +331,10 @@ export function refuseUnansweredStandIns(items: readonly JsonObject[], standIns:
 
 /**
  * Two tool_use blocks sharing an id, or two tool_result blocks sharing a
- * tool_use_id, leave calls and results ambiguous. Refused across the whole
- * request before it is built, naming neither the ids nor the input.
+ * tool_use_id, leave calls and results ambiguous. Checked on the request
+ * BUILT, after every id was given its wire id (see withWireIds()), so a
+ * request reaches it only when something outside that rule repeats an id.
+ * Refused before anything is sent, naming neither the ids nor the input.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
@@ -357,6 +365,65 @@ function replayableToolUse(block: JsonObject): JsonObject {
   if (!isWellFormedId(block.id) || block.id === '') throw PrismError.invalidToolCallId();
   const stored = new ToolCall('', '', ToolCall.storableArguments(block.input));
   return stored.hasMalformedArguments() ? { ...block, input: {} } : block;
+}
+
+/**
+ * The ids a message's replayed content blocks send (see withWireIds()). A
+ * tool_use holding a call (the same id, name and input, as
+ * mapAssistantMessage() decides it) is sent under that call's wire id; the id
+ * of every other tool_use joins the request's ids as it is.
+ *
+ * @throws PrismError code `invalid_tool_call_id`
+ */
+function storedWireIds(message: AssistantMessage): StoredWireIds | null {
+  const replay = message.additionalContent.content_blocks;
+  if (!Array.isArray(replay)) return null;
+  const stored = replayContentBlocks(replay);
+  // Content a lenient decoder could read differently is refused before any
+  // id it holds is read.
+  refuseAmbiguousStoredContent(stored);
+  refuseRoleKeys(stored);
+  const unclaimed = stored.flatMap((block, at) => (block.type === 'tool_use' ? [{ at, sent: replayableToolUse(block) }] : []));
+  const held = new Map<number, number>();
+  for (const [at, toolCall] of message.toolCalls.entries()) {
+    const input = sentInput(toolCall);
+    if (input === null) continue;
+    const found = unclaimed.findIndex(({ sent }) => sent.id === toolCall.id && sent.name === toolCall.name && sameInput(sent.input, input));
+    if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
+  }
+
+  return {
+    foreign: unclaimed.map(({ sent }) => String(sent.id)),
+    calls: unclaimed.map(({ sent }) => String(sent.id)),
+    // A held block's id is its call's id: nothing else to send for it.
+    held: new Map(),
+    rewrite: (wires) => {
+      const blocks: JsonValue[] = [...stored];
+      for (const [at, index] of held) {
+        const copy: JsonObject = {};
+        for (const [key, value] of Object.entries(stored[index]!)) {
+          // Defined, not assigned: a key named `__proto__` stays a key.
+          Object.defineProperty(copy, key, { value: key === 'id' ? wires[at]!.id : value, enumerable: true, writable: true, configurable: true });
+        }
+        blocks[index] = copy;
+      }
+
+      return { ...message.additionalContent, content_blocks: blocks };
+    },
+  };
+}
+
+/**
+ * A call's input as its tool_use is sent: none for arguments that cannot be
+ * sent (they go as {} once answered, and are refused otherwise, later), and
+ * null when they are refused outright.
+ */
+function sentInput(toolCall: ToolCall): JsonObject | null {
+  try {
+    return toolCall.hasMalformedArguments() ? {} : toolCall.parsedArguments();
+  } catch {
+    return null;
+  }
 }
 
 /** Whether a stored tool_use input is this call's input, canonically. Input that cannot be encoded never matches. */
@@ -460,8 +527,7 @@ function mapAssistantMessage(
     // the same name and the same canonical input, so a stored block never
     // stands in for a different call. Each block holds one call at most. A
     // block that shares an id with a call but is not that call holds nothing:
-    // the call is appended, and the duplicate check then decides whether the
-    // request can be sent.
+    // the call is appended, under a wire id of its own (see withWireIds()).
     const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
     for (const [at, toolCall] of message.toolCalls.entries()) {
       const input = toolCall.parsedArguments();

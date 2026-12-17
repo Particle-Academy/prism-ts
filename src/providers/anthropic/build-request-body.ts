@@ -11,6 +11,7 @@ import type { CacheMarkReport } from './cache-control.js';
 import { anthropicAcceptsSystemMessages } from './system-messages.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
+import { mapAnthropicProviderTools } from '../support/provider-tools.js';
 
 /**
  * Anthropic requires `max_tokens`, and has no documented default.
@@ -51,7 +52,8 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
     max_tokens: request.maxTokens() ?? DEFAULT_MAX_TOKENS,
   };
 
-  const tools = mapTools(request.tools());
+  // Provider tools lead, as the reference sends them.
+  const tools = [...mapAnthropicProviderTools(request), ...mapTools(request.tools())];
   const effort = request.providerOptions('effort');
 
   const optional: Record<string, JsonValue | null | undefined> = {

@@ -10,6 +10,12 @@
 
 import type { StreamFailureUsage } from './value-objects/stream-failure-usage.js';
 
+/**
+ * The code for a provider tool option naming a key the tool itself sets, as
+ * particle-academy/prism names it; one constant, so it follows the reference.
+ */
+export const RESERVED_PROVIDER_TOOL_OPTION = 'reserved_provider_tool_option';
+
 export type UrlRefusalCode =
   | 'scheme_not_allowed'
   | 'private_address_refused'
@@ -35,6 +41,10 @@ export type PrismErrorCode =
   | 'malformed_tool_call_arguments'
   /** Two tool calls or two tool results in one request would be sent with the same id. */
   | 'duplicate_tool_call_id'
+  /** The request declares provider tools, and the provider's request has no place for them. */
+  | 'provider_tools_unsupported'
+  /** A provider tool's options set a key the tool itself sets (`type`, and `name` on Anthropic). */
+  | typeof RESERVED_PROVIDER_TOOL_OPTION
   /** A tool result does not name exactly one tool call of the request. */
   | 'unresolved_tool_result'
   /** A tool call's or tool result's id, or result id, is not a string (a result id may also be null), or is empty where an id is required. */
@@ -258,6 +268,23 @@ export class PrismError extends Error {
       'malformed_tool_call_arguments',
       `Tool call arguments for tool ${toolName} are not a JSON object.`,
     );
+  }
+
+  /**
+   * The request declares provider tools, and `provider` (or its API format)
+   * has no mapping for them. Refused before anything is sent, rather than
+   * sent without them. The text is particle-academy/prism's.
+   */
+  static providerToolsUnsupported(provider: string): PrismError {
+    return new PrismError('provider_tools_unsupported', `${provider} has no mapping for provider tools, so the request was not sent.`);
+  }
+
+  /**
+   * A provider tool option names `key`, which the tool itself sets: spread
+   * after it, the option would replace it. The text is particle-academy/prism's.
+   */
+  static reservedProviderToolOption(key: string): PrismError {
+    return new PrismError(RESERVED_PROVIDER_TOOL_OPTION, `A provider tool option may not set \`${key}\`; set it on the provider tool itself.`);
   }
 
   static duplicateToolCallId(): PrismError {
