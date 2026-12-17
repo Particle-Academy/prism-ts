@@ -558,3 +558,22 @@ describe('the dropped-marks hook', () => {
     }
   });
 });
+
+// A stored tool call whose arguments are a list replays to Anthropic with an
+// OBJECT input, which Anthropic requires: an empty list means no arguments,
+// and a non-empty one is not an argument object, so the answered call's
+// arguments are unusable and replaced by none. The same in every language.
+describe('a stored call with list arguments', () => {
+  it.each([[[]], [[1]], [[{}]], ['[]'], ['[1]']] as const)('replays to Anthropic with an object input (%j)', async (args) => {
+    for (const stored of [false, true]) {
+      const wire = recording(ANTHROPIC_OK);
+      const call = stored ? ToolCall.fromObject({ id: 'call_1', name: 'lookup', arguments: args as JsonObject[keyof JsonObject] }) : new ToolCall('call_1', 'lookup', args as never);
+      await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport: wire.transport })
+        .withMessages([new UserMessage('q'), new AssistantMessage('', [call]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, 'r')])]).asText();
+
+      const body = JSON.parse(wire.requests[0]!.body!) as { messages: Array<{ content: unknown }> };
+      const uses = body.messages.flatMap((message) => (Array.isArray(message.content) ? message.content as Array<{ type: string; input?: unknown }> : [])).filter((block) => block.type === 'tool_use');
+      expect(uses.map((use) => use.input)).toEqual([{}]);
+    }
+  });
+});
