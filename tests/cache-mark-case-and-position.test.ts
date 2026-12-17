@@ -196,8 +196,29 @@ describe('only the input of a tool call block is exempt', () => {
     const rest = Object.fromEntries(Object.entries(sent[0]!).filter(([key]) => key !== 'input'));
     expect(keysFoldingToTheMark(rest)).toBe(0);
     expect(Object.keys(sent[0]!)).toEqual(Object.keys(block).filter((key) => key !== 'cache_control'));
-    const expected = toolOutputMark(kind, withId ? 'use_0' : '');
-    expect(JSON.stringify(heard)).toBe(JSON.stringify([expected, expected]));
+    // Reported under its tool_use_id, else its id. Its own mark goes
+    // silently unless it answers a call (a tool_use_id): then it is counted.
+    const expected = toolOutputMark(kind, withId ? 'use_0' : 'use_1');
+    expect(JSON.stringify(heard)).toBe(JSON.stringify(Array.from({ length: withId ? 3 : 2 }, () => expected)));
+  });
+
+  const results = ['tool_result', 'odd_tool_result', 'web_search_tool_result'].flatMap((kind) => [[kind, false], [kind, true]] as const);
+  it.each(results)('a replayed %s (tool_use_id: %s) reports every mark, its own included, under its tool_use_id or else its id', async (kind, withId) => {
+    const heard: DroppedCacheMark[] = [];
+    const block: JsonObject = {
+      type: kind,
+      id: 'use_1',
+      ...(withId ? { tool_use_id: 'use_0' } : {}),
+      input: { cache_control: { ...MARK }, Cache_Control: 1, q: [{ CACHE_CONTROL: 2 }] },
+      content: [{ type: 'text', text: 't', cache_control: { ...MARK } }],
+      meta: { CACHE_CONTROL: { ...MARK } },
+      cache_control: { ...MARK },
+    };
+    const sent = await replayed([block], (dropped) => { heard.push(...dropped); });
+
+    expect(keysFoldingToTheMark(sent)).toBe(0);
+    const expected = toolOutputMark(kind, withId ? 'use_0' : 'use_1');
+    expect(JSON.stringify(heard)).toBe(JSON.stringify(Array.from({ length: 6 }, () => expected)));
   });
 
   it('a block with a tool_use_id and no input is all tool output', async () => {
