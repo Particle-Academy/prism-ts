@@ -69,7 +69,7 @@ const bodyOf = (sent: Sent): string => String(sent.requests[0]?.body ?? '');
 const markCount = (body: string): number => body.split('"cache_control"').length - 1;
 
 /** A turn that called a tool, and the tool's answer. */
-const answered = (result: JsonValue): Message[] => [
+const answered = (result: JsonObject | JsonValue[]): Message[] => [
   new UserMessage('q'),
   new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]),
   new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, result)]),
