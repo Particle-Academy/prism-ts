@@ -286,3 +286,49 @@ it('does not judge a key inside an opaque value', async () => {
 
   expect(requests).toHaveLength(1);
 });
+
+
+// ---------------------------------------------------------------------------
+// A replayed assistant reply is the provider's content, not the host's: its
+// own cache_control marks never carry the host's caching intent, so they are
+// dropped before the caller's cacheType is applied. ONLY the key goes: a
+// thinking block's signature, and every other field, key order included, are
+// sent byte for byte, as Anthropic refuses altered thinking.
+// ---------------------------------------------------------------------------
+
+const SIGNED = (): JsonObject => ({ type: 'thinking', thinking: 'step one', cache_control: { type: 'ephemeral' }, signature: 'EqQBCkgIBBABGAIiQL' });
+const UNSIGNED_MARK = { type: 'thinking', thinking: 'step one', signature: 'EqQBCkgIBBABGAIiQL' };
+const REPLAYED_MARKS: ReadonlyArray<readonly [string, 'content_blocks' | 'thinking_blocks', JsonObject[], JsonObject[]]> = [
+  ['content_blocks text', 'content_blocks', [{ type: 'text', cache_control: { type: 'ephemeral', ttl: '1h' }, text: 't' }], [{ type: 'text', text: 't' }]],
+  ['content_blocks thinking', 'content_blocks', [SIGNED(), { type: 'text', text: 't' }], [UNSIGNED_MARK, { type: 'text', text: 't' }]],
+  ['thinking_blocks', 'thinking_blocks', [SIGNED()], [UNSIGNED_MARK]],
+  ['a null mark', 'content_blocks', [{ type: 'text', text: 't', cache_control: null }], [{ type: 'text', text: 't' }]],
+];
+
+async function replayed(stored: JsonObject, message?: AssistantMessage): Promise<JsonObject> {
+  const requests: HttpRequest[] = [];
+  const transport: HttpTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, body: ANTHROPIC_OK as JsonObject, rawBody: JSON.stringify(ANTHROPIC_OK) });
+  };
+  await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport })
+    .withMessages([new UserMessage('q'), message ?? new AssistantMessage('found', [], stored), new UserMessage('n')]).asText();
+  expect(requests).toHaveLength(1);
+  return JSON.parse(String(requests[0]!.body)) as JsonObject;
+}
+
+describe('a replayed reply', () => {
+  for (const [name, key, blocks, sent] of REPLAYED_MARKS) {
+    it(`carries none of its own cache marks (${name}); the rest goes byte for byte`, async () => {
+      const held = JSON.stringify(blocks);
+      const body = await replayed({ [key]: blocks });
+
+      expect(JSON.stringify(body)).not.toContain('cache_control');
+      const assistant = (body.messages as JsonObject[])[1]!;
+      expect(assistant.role).toBe('assistant');
+      const content = (assistant.content as JsonObject[]).slice(0, sent.length);
+      expect(JSON.stringify(content)).toBe(JSON.stringify(sent));
+      expect(JSON.stringify(blocks)).toBe(held);
+    });
+  }
+});
