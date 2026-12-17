@@ -216,4 +216,37 @@ describe('a built request cannot be given tool output with marks afterwards', ()
     // The stripped list it hands out is frozen too.
     expect(() => (request.messages() as Message[]).push(markedResult())).toThrow(TypeError);
   });
+
+  // The list is a copy, but the tool output inside it is the caller's object:
+  // a mark written INTO that output after the build is the same bypass, one
+  // level down. The strip has to see the output as it is when it is sent.
+  it('sends no mark written into a tool result\'s output after the request was built and read', async () => {
+    const output: JsonObject = { text: 'clean' };
+    const request = new TextRequest({
+      model: 'mistral-large-latest',
+      messages: [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, output)])],
+    });
+    request.messages();
+    output.cache_control = { type: 'ephemeral' };
+
+    const { provider, requests } = mistral();
+    await provider.text(request);
+
+    expect(markCount(String(requests[0]!.body))).toBe(0);
+    expect(request.droppedCacheMarks()).toEqual(toolOutput(1, 'messages.2.tool_results.0'));
+  });
+
+  it('sends no mark written into the output of a message it handed out', async () => {
+    const request = new TextRequest({
+      model: 'mistral-large-latest',
+      messages: [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, { text: 'clean' })])],
+    });
+    const held = request.messages()[2] as ToolResultMessage;
+    (held.toolResults[0]!.result as JsonObject).cache_control = { type: 'ephemeral' };
+
+    const { provider, requests } = mistral();
+    await provider.text(request);
+
+    expect(markCount(String(requests[0]!.body))).toBe(0);
+  });
 });
