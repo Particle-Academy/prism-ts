@@ -59,6 +59,88 @@ describe.each(['text', 'stream'] as const)('an array longer than the value limit
   });
 });
 
+/** An array whose `length` answers `first`, then `later` on every read after. */
+function flippingLength(first: number, later: number): { array: unknown[]; reads: () => number } {
+  let reads = 0;
+  const array = new Proxy(['a', 'b'], {
+    get(target, key, receiver) {
+      if (key === 'length') {
+        reads += 1;
+        return reads === 1 ? first : later;
+      }
+      return Reflect.get(target, key, receiver) as unknown;
+    },
+  });
+  return { array, reads: () => reads };
+}
+
+/** An object claiming `count` own enumerable keys, counting each value read. */
+function manyKeys(count: number): { object: object; gets: () => number } {
+  let gets = 0;
+  const keys = Array.from({ length: count }, (_, index) => `k${index}`);
+  const object = new Proxy({}, {
+    ownKeys: () => keys,
+    getOwnPropertyDescriptor: () => ({ value: 1, enumerable: true, configurable: true, writable: true }),
+    get: () => {
+      gets += 1;
+      return 1;
+    },
+  });
+  return { object, gets: () => gets };
+}
+
+describe.each(['text', 'stream'] as const)('a container judged by its size before it is copied (%s)', (mode) => {
+  it.each([['at the root', false], ['nested', true]] as const)('reads an array\'s length once, %s', async (_name, nested) => {
+    const flipping = flippingLength(1, 2);
+    const sent = await sendOutput(nested ? { rows: flipping.array } : flipping.array, mode);
+
+    expect(flipping.reads()).toBe(1);
+    expect(sent.requests).toHaveLength(1);
+    const body = JSON.parse(sent.requests[0]!.body!) as { messages: Array<{ role: string; content: unknown }> };
+    const tool = body.messages.find((message) => message.role === 'tool')!;
+    expect(String(tool.content)).toBe(JSON.stringify(nested ? { rows: ['a'] } : ['a']));
+  });
+
+  it('refuses a length that grows to 2^32-1 after it was judged, without allocating it', async () => {
+    const flipping = flippingLength(1, 2 ** 32 - 1);
+    const before = process.memoryUsage().heapUsed;
+    const sent = await sendOutput({ rows: flipping.array }, mode);
+
+    expect(sent.error).toBeNull();
+    expect(flipping.reads()).toBe(1);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(64 * 1024 * 1024);
+  });
+
+  it.each([['Uint8Array', () => new Uint8Array(50_000_000)], ['Float64Array', () => new Float64Array(2_000_000)], ['a typed array nested', () => ({ rows: new Uint8Array(50_000_000) })]] as const)('refuses a %s longer than the value limit by its length, in bounded time and memory', async (_name, make) => {
+    const output = make();
+    const before = process.memoryUsage().heapUsed;
+    const started = performance.now();
+    const sent = await sendOutput(output, mode);
+
+    expect(sent.error).toMatchObject(TOO_LARGE);
+    expect(sent.requests).toHaveLength(0);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(64 * 1024 * 1024);
+  });
+
+  it('refuses an object with more keys than the value limit before reading a value', async () => {
+    const many = manyKeys(1_000_001);
+    const sent = await sendOutput({ rows: many.object }, mode);
+
+    expect(sent.error).toMatchObject(TOO_LARGE);
+    expect(sent.requests).toHaveLength(0);
+    expect(many.gets()).toBe(0);
+  });
+});
+
+describe('a typed array or buffer view within the limit', () => {
+  it.each([['Uint8Array', () => new Uint8Array([1, 2, 3])], ['Float32Array', () => new Float32Array([0.5])], ['DataView', () => new DataView(new ArrayBuffer(8))], ['ArrayBuffer', () => new ArrayBuffer(8)]] as const)('is sent as JSON sends it: %s', (_name, make) => {
+    const value = { v: make() };
+
+    expect(withoutCacheMarks(value, { count: 0 })).toEqual(JSON.parse(JSON.stringify(value)));
+  });
+});
+
 // ---------------------------------------------------------------------------
 // The walked value is the encoded value, less the marks.
 // ---------------------------------------------------------------------------
