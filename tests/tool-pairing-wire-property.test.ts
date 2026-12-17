@@ -256,6 +256,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         allCalls.push(...calls);
       }
       messages.push(new UserMessage('end'));
+      // An empty id is no id: a call or result carrying one must be refused.
+      const emptyId = allCalls.some((drawn) => drawn.call.id === '' || drawn.call.resultId === '')
+        || truth.some((result) => result.toolCallId === '' || result.resultId === '');
 
       const at = `conversation ${i} (replay: PRISM_WIRE_PROPERTY_SEED=${seed} PRISM_WIRE_PROPERTY_EXAMPLES=${i + 1})`;
       const text = (value: unknown): string => JSON.stringify(value);
@@ -271,6 +274,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (clean) fails.push(`${at} ${provider}: a well-formed conversation was refused with ${out.refused}`);
           continue;
         }
+        if (emptyId) { fails.push(`${at} ${provider}: sent although a call or result carries an empty id`); continue; }
         stats.sent += 1;
         if (clean) stats.cleanSent += 1;
         if (storedMalformed) stats.storedMalformedSent += 1;
@@ -300,7 +304,11 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (answers === undefined) { fails.push(`${at} openai: an output no result produced`); continue; }
             const named = namedBy(answers);
             if (named.length === 0) {
-              if (call !== undefined) fails.push(`${at} openai: ${String(output.output)}, naming no call, sent under ${text(call)}`);
+              // It may answer a stored item that holds no call, never a call.
+              // A stored item with malformed arguments goes out with {}, as a
+              // malformed call does, so the two are not told apart here.
+              const standIn = argsOf(call ?? { arguments: '""' }) === '{}' && storedMalformed;
+              if (call !== undefined && !standIn && allCalls.some((drawn) => isCall(call.name, argsOf(call), drawn))) fails.push(`${at} openai: ${String(output.output)}, naming no call, sent under ${text(call)}`);
               continue;
             }
             if (call === undefined) { fails.push(`${at} openai: ${String(output.output)} sent under no function_call`); continue; }
@@ -357,7 +365,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
   // across turns and, now and then, within a turn; calls and results carry
   // result ids (right, wrong or none), which those wires do not carry and
   // which must change nothing; every result is answered in its own turn or
-  // not at all; and some arguments are malformed. Ground truth decides: a
+  // not at all; and some arguments are malformed. Ground truth decides: an
+  // empty id is no id, and is refused as such before anything else; a
   // non-empty id with results in its turn, but fewer than its calls there, is
   // refused (which call each answers cannot be known); a malformed call with
   // no result, or sharing the empty id with another call of its turn, is
@@ -432,8 +441,32 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         }
         messages.push(new AssistantMessage('', calls));
         if (results.length > 0) messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
-        // As sent: in the order the tool-result message carries them.
-        turn.results = results.map((result) => [result.toolCallId, String(result.result)]);
+        // Where ids repeat in the turn and every result's call is the only one
+        // with its id, or with its id and tool name (each result here is its
+        // own call's), the results are sent in call order; otherwise as the
+        // tool-result message carries them.
+        const placed = new Set(ids).size !== ids.length
+          && results.every((result) => calls.filter((call) => call.id === result.toolCallId).length === 1
+            || calls.filter((call) => call.id === result.toolCallId && call.name === result.toolName).length === 1);
+        // A result's content ends in the place of its call (`res i.step.k`).
+        const order = (result: ToolResult): number => Number(String(result.result).split('.').at(-1));
+        const sentResults = placed ? [...results].sort((a, b) => order(a) - order(b)) : results;
+        turn.results = sentResults.map((result) => [result.toolCallId, String(result.result)]);
+        // Results naming an id several calls share take them strictly in
+        // order; one whose own name or arguments are another call's is
+        // refused, as the wire could not say which call it answers.
+        for (const id of new Set(ids)) {
+          if (id === '' || placed) continue;
+          const own = calls.filter((call) => call.id === id);
+          const answering = sentResults.filter((result) => result.toolCallId === id);
+          if (own.length < 2 || answering.length !== own.length) continue;
+          answering.forEach((result, nth) => {
+            const call = own[nth]!;
+            const at = calls.indexOf(call);
+            const args = JSON.stringify(result.args);
+            if (result.toolName !== call.name || (args !== '{}' && !drawn[at]!.malformed && args !== JSON.stringify((call.arguments as JsonObject)))) mustRefuse = true;
+          });
+        }
         // Now and then, attributes that would make this user message an
         // assistant turn holding a call's id (I1) or a tool result.
         const inject = rnd() < 0.05;
@@ -450,13 +483,20 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           else fails.push(`${at} ${provider}: attributes rewriting a message were not refused`);
           continue;
         }
+        // An empty id is no id: a call carrying one is refused as such, first.
+        const emptyId = turns.some((turn) => turn.ids.includes(''));
         if ('refused' in out) {
           stats.refused += 1;
           if (out.requests > 0) fails.push(`${at} ${provider}: refused after sending`);
+          if (emptyId) {
+            if (out.refused !== 'invalid_tool_call_id') fails.push(`${at} ${provider}: an empty id refused with ${out.refused}`);
+            continue;
+          }
           if (!mustRefuse || !['malformed_tool_call_arguments', 'duplicate_tool_call_id'].includes(out.refused)) fails.push(`${at} ${provider}: refused with ${out.refused}, though nothing in it must be`);
           else if (ambiguousMalformed) stats.ambiguousMalformedRefused += 1;
           continue;
         }
+        if (emptyId) { fails.push(`${at} ${provider}: sent although a call carries an empty id`); continue; }
         stats.sent += 1;
         if (malformedAnswered) stats.malformedAnsweredSent += 1;
         if (repeatedInTurn) stats.repeatedInTurnSent += 1;

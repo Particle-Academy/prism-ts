@@ -235,8 +235,7 @@ describe('the b7a50b0 audit: ids that are not strings, results before their call
         new AssistantMessage('', [new ToolCall('a', 'f', BAD)]), new UserMessage('end'),
       ]);
 
-      // On Responses the early result names no call, and is refused as such.
-      expect(code).toBe(route === 'openai' ? 'unresolved_tool_result' : 'malformed_tool_call_arguments');
+      expect(code).toBe('malformed_tool_call_arguments');
       expect(requests).toBe(0);
     });
 
@@ -272,8 +271,7 @@ describe('the b7a50b0 audit: ids that are not strings, results before their call
       new UserMessage('end'),
     ]);
 
-    // The early result already sent the id the stored block repeats.
-    expect(code).toBe('duplicate_tool_call_id');
+    expect(code).toBe('malformed_tool_call_arguments');
     expect(requests).toBe(0);
   });
 });

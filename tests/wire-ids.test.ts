@@ -22,16 +22,21 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
  * three cores read the same file.
  */
 const RAW = readFileSync(new URL('./fixtures/wire-id-vectors.json', import.meta.url));
-const PINNED = '4ecc5fcf3601390ee861aa8867a52908121af8c93a48ae0256ca4645ce38699c';
+const PINNED = '81c1817aee3805caaef05694f0beb3e772a5fc45ff10e94b4bfcca480ab8ef29';
 
 interface VectorCall { id: string; name: string; arguments: JsonObject; call_id?: string }
-interface VectorResult { id: string; content: string; call_id?: string }
+interface VectorResult { id: string; content: string; call_id?: string; name?: string; arguments?: JsonObject }
 interface VectorMessage { role: 'assistant' | 'tool_results'; tool_calls?: VectorCall[]; results?: VectorResult[]; content_blocks?: JsonObject[] }
 interface Vector { id: string; title: string; messages: VectorMessage[]; expected: { sent?: VectorMessage[]; refused?: string } }
 interface BuiltVector { id: string; title: string; messages: { role: 'user' | 'assistant'; content: string }[]; expected: { items: JsonObject[] } }
 interface ResponsesVector { id: string; title: string; items: JsonObject[]; expected: { items?: JsonObject[]; refused?: string } }
+interface CoreCall { id: string; name: string; arguments: JsonObject; call_id?: string; reasoning_id?: string }
+interface CoreResult { id: string; call_id?: string; name?: string; arguments?: JsonObject; content: string }
+interface CoreMessage { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: CoreCall[]; output_items?: JsonObject[]; content_blocks?: JsonObject[]; results?: CoreResult[] }
+interface CoreVector { id: string; title: string; provider: 'openai-responses' | 'openai-chat' | 'mistral' | 'anthropic'; messages: CoreMessage[]; expected: { items?: JsonObject[]; messages?: JsonObject[]; refused?: string } }
 interface Corpus {
   vectors: Vector[];
+  core: { vectors: CoreVector[] };
   responses: { vectors: ResponsesVector[]; built: { vectors: BuiltVector[] } };
   mistral: { alphabet: string; candidates: { id: string; n: number; candidate: string }[]; bump: { messages: VectorMessage[]; expected: { sent: VectorMessage[] } } };
 }
@@ -131,7 +136,8 @@ function expectEachResultWithItsOwnCall(route: Route, wire: Wire): void {
   if (route === 'openai') expect(new Set(itemIds).size).toBe(itemIds.length);
   for (const result of wire.results) {
     const call = wire.calls.find((candidate) => pairingId(route, candidate) === result.id);
-    if (call === undefined) continue;
+    // A vector whose arguments name no city is checked by its expected rows.
+    if (call === undefined || typeof call.args.city !== 'string') continue;
     expect(result.content).toContain(String(call.args.city).replace(/ again$/, ''));
   }
 }
@@ -140,21 +146,30 @@ function expectEachResultWithItsOwnCall(route: Route, wire: Wire): void {
 function messagesOf(vector: { messages: VectorMessage[] }, route: Route): Message[] {
   const out: Message[] = [new UserMessage('Weather?')];
   let latest: VectorCall[] = [];
+  let answered = new Set<VectorCall>();
   for (const message of vector.messages) {
     if (message.role === 'assistant') {
       const calls = (message.tool_calls ?? []).map((call) => new ToolCall(call.id, call.name, call.arguments, call.call_id ?? null));
       const stored = route === 'anthropic' && message.content_blocks !== undefined ? { content_blocks: message.content_blocks } : {};
       out.push(new AssistantMessage('', calls, stored));
-      if (calls.length > 0) latest = message.tool_calls ?? [];
+      if (calls.length > 0) {
+        latest = message.tool_calls ?? [];
+        answered = new Set();
+      }
       continue;
     }
     out.push(new ToolResultMessage((message.results ?? []).map((result) => {
-      const call = latest.find((candidate) => (candidate.call_id ?? candidate.id) === result.id || candidate.id === result.id);
+      // The next call, in message order, that the result names (by its tool
+      // name too, when the row carries one). A result row carrying its own
+      // arguments is sent with them.
+      const names = (candidate: VectorCall): boolean => !answered.has(candidate) && ((candidate.call_id ?? candidate.id) === result.id || candidate.id === result.id);
+      const call = latest.find((candidate) => names(candidate) && (result.name === undefined || candidate.name === result.name)) ?? latest.find(names);
+      if (call !== undefined) answered.add(call);
       // A result naming no call of its message carries its id as its result
       // id, so a Responses request sends it as given.
       return call === undefined
         ? new ToolResult(result.id, 'weather', {}, result.content, result.id)
-        : new ToolResult(call.id, call.name, call.arguments, result.content, call.call_id ?? null);
+        : new ToolResult(call.id, result.name ?? call.name, result.arguments ?? call.arguments, result.content, call.call_id ?? null);
     })));
   }
 
@@ -312,6 +327,199 @@ describe('the Responses wire-id vectors', () => {
       expect(error).toBeNull();
       // Byte for byte, key order included: an assistant text turn carries no type.
       expect(JSON.stringify(wireOf('openai', calls[0]).list)).toBe(JSON.stringify(vector.expected.items));
+    });
+  }
+});
+
+/**
+ * A core vector's messages as the core's messages. A result carries the name
+ * of the call of the latest assistant message with its id (or call_id), and
+ * the arguments it was run with.
+ */
+function messagesOfCore(vector: CoreVector): Message[] {
+  let latest: CoreCall[] = [];
+  return vector.messages.map((message): Message => {
+    if (message.role === 'user') return new UserMessage(message.content ?? '');
+    if (message.role === 'assistant') {
+      const calls = (message.tool_calls ?? []).map((call) => new ToolCall(call.id, call.name, call.arguments, call.call_id ?? null, call.reasoning_id ?? null, call.reasoning_id !== undefined ? [] : null));
+      if (calls.length > 0) latest = message.tool_calls ?? [];
+      const stored: JsonObject = {};
+      if (message.output_items !== undefined) stored.output_items = message.output_items;
+      if (message.content_blocks !== undefined) stored.content_blocks = message.content_blocks;
+      return new AssistantMessage(message.content ?? '', calls, stored);
+    }
+    return new ToolResultMessage((message.results ?? []).map((result) => {
+      const name = result.name ?? latest.find((call) => call.id === result.id || (call.call_id !== undefined && call.call_id === result.call_id))?.name ?? 'probe';
+      // A result carrying no arguments records none: the core's empty object.
+      return new ToolResult(result.id, name, result.arguments ?? {}, result.content, result.call_id ?? null);
+    }));
+  });
+}
+
+describe('the core wire-id vectors', () => {
+  for (const vector of CORPUS.core.vectors) {
+    const route: Route = ({ 'openai-responses': 'openai', 'openai-chat': 'chat', mistral: 'mistral', anthropic: 'anthropic' } as const)[vector.provider];
+    it(`${route}: ${vector.id} (${vector.title})`, async () => {
+      const { calls, error } = await send(route, messagesOfCore(vector));
+
+      if (vector.expected.refused !== undefined) {
+        expect(error).toBeInstanceOf(PrismError);
+        expect((error as PrismError).code).toBe(vector.expected.refused);
+        expect(calls).toHaveLength(0);
+        return;
+      }
+      expect(error).toBeNull();
+      // Byte for byte, key order included.
+      expect(JSON.stringify(wireOf(route, calls[0]).list)).toBe(JSON.stringify(vector.expected.items ?? vector.expected.messages));
+    });
+  }
+
+  it('anthropic: two results of one server tool use in one stored turn are refused, sending nothing', async () => {
+    const { calls, error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { content_blocks: [
+        { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'a' } },
+        { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+        { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+      ] }),
+      new UserMessage('thanks'),
+    ]);
+
+    expectQuietRefusal(error);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('openai: a result naming no call, with neither an id nor a result id, is refused as having no usable id, sending nothing', async () => {
+    const { calls, error } = await send('openai', [new UserMessage('go'), new ToolResultMessage([new ToolResult('', 'probe', {}, 'ok')])]);
+
+    expect(error).toBeInstanceOf(PrismError);
+    expect((error as PrismError).code).toBe('invalid_tool_call_id');
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('an empty id', () => {
+  for (const route of ROUTES) {
+    it(`${route}: a call under the empty id is refused as having no id, sending nothing`, async () => {
+      const { calls, error } = await send(route, [new UserMessage('go'), new AssistantMessage('', [new ToolCall('', 'probe', { q: 'a' })])]);
+
+      expect(error).toBeInstanceOf(PrismError);
+      expect((error as PrismError).code).toBe('invalid_tool_call_id');
+      expect(calls).toHaveLength(0);
+    });
+
+    it(`${route}: a result under the empty id is refused as having no id, sending nothing`, async () => {
+      const { calls, error } = await send(route, [
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('c1', 'probe', { q: 'a' }, route === 'openai' ? 'call_1' : null)]),
+        new ToolResultMessage([new ToolResult('', 'probe', { q: 'a' }, 'ok', route === 'openai' ? 'call_1' : null)]),
+      ]);
+
+      expect(error).toBeInstanceOf(PrismError);
+      expect((error as PrismError).code).toBe('invalid_tool_call_id');
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  it('openai: a result under the empty result id is refused as having no id, sending nothing', async () => {
+    const { calls, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('c1', 'probe', { q: 'a' }, 'call_1')]),
+      new ToolResultMessage([new ToolResult('c1', 'probe', { q: 'a' }, 'ok', '')]),
+    ]);
+
+    expect(error).toBeInstanceOf(PrismError);
+    expect((error as PrismError).code).toBe('invalid_tool_call_id');
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('results that share an id and carry no arguments', () => {
+  for (const route of ROUTES) {
+    it(`${route}: pair with their calls in order and are sent`, async () => {
+      const resultId = (n: number): string | null => (route === 'openai' ? `call_${n}` : null);
+      const { calls, error } = await send(route, [
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('c1', 'weather', { city: 'Paris' }, resultId(1)), new ToolCall('c1', 'weather', { city: 'Rome' }, resultId(2))]),
+        new ToolResultMessage([new ToolResult('c1', 'weather', {}, 'Sunny in Paris', resultId(1)), new ToolResult('c1', 'weather', {}, 'Sunny in Rome', resultId(2))]),
+      ]);
+
+      expect(error).toBeNull();
+      const wire = wireOf(route, calls[0]);
+      expect(wire.results.map((result) => result.content)).toEqual(['Sunny in Paris', 'Sunny in Rome']);
+      expectEachResultWithItsOwnCall(route, wire);
+    });
+  }
+});
+
+describe("a step's results, put in the order of its calls", () => {
+  const step = (names: [string, string]): AssistantMessage => new AssistantMessage('', [
+    new ToolCall('c1', names[0], { n: 1 }),
+    new ToolCall('c1', names[1], { n: 2 }),
+  ]);
+
+  for (const route of ROUTES) {
+    it(`${route}: results naming one id are sent in call order when each names a different call's tool`, async () => {
+      const results = new ToolResultMessage([new ToolResult('c1', 'plain', { n: 2 }, 'plain out'), new ToolResult('c1', 'gated', { n: 1 }, 'gated out')]);
+      const { calls, error } = await send(route, [new UserMessage('go'), step(['gated', 'plain']), results]);
+
+      expect(error).toBeNull();
+      const wire = wireOf(route, calls[0]);
+      expect(wire.calls.map((call) => call.args)).toEqual([{ n: 1 }, { n: 2 }]);
+      expect(pairingId(route, wire.calls[0]!)).toBe('c1');
+      if (route !== 'mistral') expect(pairingId(route, wire.calls[1]!)).toBe('c1_1');
+      expect(wire.results).toEqual([
+        { id: pairingId(route, wire.calls[0]!), content: 'gated out' },
+        { id: pairingId(route, wire.calls[1]!), content: 'plain out' },
+      ]);
+      // Only the request: the stored message keeps its order.
+      expect(results.toolResults.map((result) => result.result)).toEqual(['plain out', 'gated out']);
+    });
+
+    it(`${route}: results carrying no tool name keep their order and pair in it`, async () => {
+      const { calls, error } = await send(route, [
+        new UserMessage('go'),
+        step(['gated', 'plain']),
+        new ToolResultMessage([new ToolResult('c1', '', {}, 'first out'), new ToolResult('c1', '', {}, 'second out')]),
+      ]);
+
+      expect(error).toBeNull();
+      const wire = wireOf(route, calls[0]);
+      expect(wire.results).toEqual([
+        { id: pairingId(route, wire.calls[0]!), content: 'first out' },
+        { id: pairingId(route, wire.calls[1]!), content: 'second out' },
+      ]);
+    });
+
+    it(`${route}: results for calls sharing a tool name keep their order, and one contradicting its call in it is refused, sending nothing`, async () => {
+      const { calls, error } = await send(route, [
+        new UserMessage('go'),
+        step(['probe', 'probe']),
+        new ToolResultMessage([new ToolResult('c1', 'probe', { n: 2 }, 'second out'), new ToolResult('c1', 'probe', { n: 1 }, 'first out')]),
+      ]);
+
+      expect(error).toBeInstanceOf(PrismError);
+      expect((error as PrismError).code).toBe('duplicate_tool_call_id');
+      expect(calls).toHaveLength(0);
+    });
+
+    it(`${route}: a result never moves into another step`, async () => {
+      const { calls, error } = await send(route, [
+        new UserMessage('go'),
+        step(['gated', 'plain']),
+        new ToolResultMessage([new ToolResult('c1', 'gated', { n: 1 }, 'gated out'), new ToolResult('c1', 'plain', { n: 2 }, 'plain out')]),
+        new AssistantMessage('', [new ToolCall('c1', 'plain', { n: 3 }), new ToolCall('c1', 'gated', { n: 4 })]),
+        new ToolResultMessage([new ToolResult('c1', 'gated', { n: 4 }, 'late gated out'), new ToolResult('c1', 'plain', { n: 3 }, 'late plain out')]),
+      ]);
+
+      expect(error).toBeNull();
+      const wire = wireOf(route, calls[0]);
+      expect(wire.results).toEqual([
+        { id: pairingId(route, wire.calls[0]!), content: 'gated out' },
+        { id: pairingId(route, wire.calls[1]!), content: 'plain out' },
+        { id: pairingId(route, wire.calls[2]!), content: 'late plain out' },
+        { id: pairingId(route, wire.calls[3]!), content: 'late gated out' },
+      ]);
     });
   }
 });
@@ -499,13 +707,14 @@ describe('replayed provider content', () => {
     ['openai', { output_items: [{ type: 'function_call', id: 'fc_9', call_id: 'c1', name: 'other', arguments: '{"city":"Oslo"}' }] }],
   ];
   for (const [route, stored] of replays) {
-    it(`${route}: replayed content that sends an id an earlier message sent, holding no call, is refused, sending nothing`, async () => {
+    it(`${route}: replayed content holding no call that sends an id an earlier message sent goes out under a wire id of its own`, async () => {
       const history = turns([['c1']]);
       history.push(new AssistantMessage('', [new ToolCall('c2', 'weather', { city: 'Rome' })], stored));
       const { calls, error } = await send(route, history);
 
-      expectQuietRefusal(error);
-      expect(calls).toHaveLength(0);
+      expect(error).toBeNull();
+      const wire = wireOf(route, calls[0]);
+      expect(wire.calls.map((call) => pairingId(route, call))).toEqual(['c1', 'c1_1', 'c2']);
     });
   }
 });
@@ -580,7 +789,7 @@ describe('what a result answers', () => {
     expect(wire.results).toEqual([{ id: 'toolu_x', content: 'Snow in Oslo' }]);
   });
 
-  it('openai: a result answering a replayed function_call that holds no call is refused as before, sending nothing', async () => {
+  it('openai: a result answering a replayed function_call that holds no call is sent under its call_id', async () => {
     const history: Message[] = [
       new UserMessage('Weather?'),
       new AssistantMessage('', [], { output_items: [{ type: 'function_call', id: 'fc_x', call_id: 'call_x', name: 'weather', arguments: '{"city":"Oslo"}' }] }),
@@ -588,10 +797,10 @@ describe('what a result answers', () => {
     ];
     const { calls, error } = await send('openai', history);
 
-    // A stored item holding no call is never a result's call on this map.
-    expect(error).toBeInstanceOf(PrismError);
-    expect((error as PrismError).code).toBe('unresolved_tool_result');
-    expect(calls).toHaveLength(0);
+    expect(error).toBeNull();
+    const wire = wireOf('openai', calls[0]);
+    expect(wire.calls.map((call) => [call.id, call.callId])).toEqual([['fc_x', 'call_x']]);
+    expect(wire.results).toEqual([{ id: 'call_x', content: 'Snow in Oslo' }]);
   });
 
   it('openai: no function_call or output of any vector is sent without a call_id', async () => {
@@ -620,4 +829,45 @@ describe('a long conversation', () => {
     // Quadratic in the turns, this took well over the bound.
     expect(Date.now() - started).toBeLessThan(4000);
   });
+});
+
+describe('results that share an id', () => {
+  const calls = (): ToolCall[] => [new ToolCall('c1', 'weather', { city: 'Rome' }), new ToolCall('c1', 'weather', { city: 'Paris' })];
+
+  for (const route of ROUTES) {
+    it(`${route}: results listed out of their calls' order are refused, sending nothing`, async () => {
+      const { calls: sent, error } = await send(route, [
+        new UserMessage('Weather?'),
+        new AssistantMessage('', calls()),
+        new ToolResultMessage([new ToolResult('c1', 'weather', { city: 'Paris' }, 'Sunny in Paris'), new ToolResult('c1', 'weather', { city: 'Rome' }, 'Rainy in Rome')]),
+      ]);
+
+      expectQuietRefusal(error);
+      expect(sent).toHaveLength(0);
+    });
+
+    it(`${route}: a result whose tool name is not that of the call it takes in order is refused, sending nothing`, async () => {
+      // No call with the id has the first result's name, so nothing is put
+      // in call order, and in order it takes the call named weather.
+      const { calls: sent, error } = await send(route, [
+        new UserMessage('Weather?'),
+        new AssistantMessage('', [new ToolCall('c1', 'weather', { city: 'Rome' }), new ToolCall('c1', 'forecast', { city: 'Rome' })]),
+        new ToolResultMessage([new ToolResult('c1', 'outlook', { city: 'Rome' }, 'Rain later'), new ToolResult('c1', 'weather', { city: 'Rome' }, 'Rainy in Rome')]),
+      ]);
+
+      expectQuietRefusal(error);
+      expect(sent).toHaveLength(0);
+    });
+
+    it(`${route}: results in their calls' order take them in that order`, async () => {
+      const { calls: sent, error } = await send(route, [
+        new UserMessage('Weather?'),
+        new AssistantMessage('', calls()),
+        new ToolResultMessage([new ToolResult('c1', 'weather', { city: 'Rome' }, 'Rainy in Rome'), new ToolResult('c1', 'weather', { city: 'Paris' }, 'Sunny in Paris')]),
+      ]);
+
+      expect(error).toBeNull();
+      expectEachResultWithItsOwnCall(route, wireOf(route, sent[0]));
+    });
+  }
 });

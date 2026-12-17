@@ -549,19 +549,6 @@ describe('G-416 fixed conversations that must be sent and pair', () => {
       outputs: [['call_b', 'rb'], ['call_a', 'ra']],
     },
     {
-      title: 'empty item ids: stored and sent calls with empty ids and distinct result ids',
-      messages: [
-        new UserMessage('q'),
-        new AssistantMessage('', [new ToolCall('', 'lookup', { q: 1 }, 'call_1'), new ToolCall('', 'lookup', { q: 2 }, 'call_2')], {
-          output_items: [fc('', 'lookup', '{"q":1}', 'call_1')],
-        }),
-        new ToolResultMessage([new ToolResult('', 'lookup', { q: 1 }, 'r1', 'call_1'), new ToolResult('', 'lookup', { q: 2 }, 'r2', 'call_2')]),
-        new UserMessage('t'),
-      ],
-      calls: [['call_1', '{"q":1}'], ['call_2', '{"q":2}']],
-      outputs: [['call_1', 'r1'], ['call_2', 'r2']],
-    },
-    {
       title: 'null item ids: stored calls with a null item id hold their calls by call_id',
       messages: [
         new UserMessage('q'),
@@ -621,6 +608,20 @@ describe('G-416 fixed conversations that must be sent and pair', () => {
     ]);
 
     expect(refused).toBe('duplicate_tool_call_id');
+    expect(requests).toBe(0);
+  });
+
+  it('openai: stored and sent calls with empty ids are refused as having no id even with distinct result ids, sending nothing', async () => {
+    const { refused, requests } = await attempt('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('', 'lookup', { q: 1 }, 'call_1'), new ToolCall('', 'lookup', { q: 2 }, 'call_2')], {
+        output_items: [fc('', 'lookup', '{"q":1}', 'call_1')],
+      }),
+      new ToolResultMessage([new ToolResult('', 'lookup', { q: 1 }, 'r1', 'call_1'), new ToolResult('', 'lookup', { q: 2 }, 'r2', 'call_2')]),
+      new UserMessage('t'),
+    ]);
+
+    expect(refused).toBe('invalid_tool_call_id');
     expect(requests).toBe(0);
   });
 

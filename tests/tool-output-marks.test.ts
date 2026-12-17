@@ -295,12 +295,12 @@ describe('the tool_output line, from the shared vectors', () => {
     expect(VECTORS.slice(0, 4).map((vector) => vector.name)).toEqual(['plain tool result', 'replayed server tool result', 'odd id', 'no mark removed']);
   });
 
-  // An id that is not well-formed (a lone surrogate) is refused before
-  // anything is sent, on every id-keyed wire; its line is still written, as
-  // the request is read, which is where PHP writes it. A block type that is not
+  // An id that is empty (no id) or not well-formed (a lone surrogate) is
+  // refused before anything is sent, on every id-keyed wire; its line is still
+  // written, as the request is read, which is where PHP writes it. A block type that is not
   // one plain lower-case name is refused as stored content before the strip,
   // so it has no line on the wire path: its line is checked as written.
-  const refusedId = (id: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(id);
+  const refusedId = (id: string): boolean => id === '' || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(id);
   const refusedType = (type: string): boolean => !/^[a-z_]+$/.test(type);
 
   for (const vector of VECTORS) {
