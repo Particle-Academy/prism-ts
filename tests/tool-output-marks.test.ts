@@ -359,7 +359,13 @@ function range(from: number, to: number): number[] {
   return Array.from({ length: to - from + 1 }, (_, index) => from + index);
 }
 
-const SHORT_ESCAPES = new Set([0x08, 0x09, 0x0a, 0x0c, 0x0d]);
+// The one form each is written in. The five JSON short forms are what PHP's
+// json_encode writes today; the regenerated shared fixture decides them.
+const SHORT_ESCAPES = new Map<number, string>([[0x08, '\\b'], [0x09, '\\t'], [0x0a, '\\n'], [0x0c, '\\f'], [0x0d, '\\r']]);
+const escapedAs = (codepoint: number): string => SHORT_ESCAPES.get(codepoint) ?? `\\u${codepoint.toString(16).padStart(4, '0')}`;
+
+// particle-academy/prism's refusal, byte for byte, for a cycle, a depth and an expansion alike.
+const REFUSAL = { code: 'invalid_tool_output', message: 'Prism: tool output nests deeper than 480 levels, or refers to itself, so it cannot be sent.' };
 
 describe.each(ESCAPED_RANGES)('the tool_output line escapes %s', (_name, codepoints) => {
   it('as \\uXXXX, in the id it writes, on the wire path', async () => {
@@ -373,9 +379,7 @@ describe.each(ESCAPED_RANGES)('the tool_output line escapes %s', (_name, codepoi
       expect(warnings).toHaveLength(1);
       const line = warnings[0]!;
       expect(line.includes(String.fromCharCode(codepoint)), `U+${codepoint.toString(16)} raw`).toBe(false);
-      if (!SHORT_ESCAPES.has(codepoint)) {
-        expect(line, `U+${codepoint.toString(16)}`).toContain(`"call\\u${codepoint.toString(16).padStart(4, '0')}x"`);
-      }
+      expect(line, `U+${codepoint.toString(16)}`).toContain(`"call${escapedAs(codepoint)}x"`);
     }
   });
 
@@ -383,9 +387,7 @@ describe.each(ESCAPED_RANGES)('the tool_output line escapes %s', (_name, codepoi
     for (const codepoint of codepoints) {
       const line = toolOutputLine(1, `t${String.fromCharCode(codepoint)}`, 'id');
       expect(line.includes(String.fromCharCode(codepoint)), `U+${codepoint.toString(16)} raw`).toBe(false);
-      if (!SHORT_ESCAPES.has(codepoint)) {
-        expect(line, `U+${codepoint.toString(16)}`).toContain(`"t\\u${codepoint.toString(16).padStart(4, '0')}"`);
-      }
+      expect(line, `U+${codepoint.toString(16)}`).toBe(`Prism: dropped 1 tool_output cache breakpoint(s) from "t${escapedAs(codepoint)}" "id" (tool output is data and never places a breakpoint).`);
     }
   });
 });
@@ -676,7 +678,7 @@ describe.each(['text', 'stream'] as const)('tool output that cannot be sent (%s)
     it(`refuses ${name} with invalid_tool_output, and sends nothing`, async () => {
       const sent = await sendOutput(shape(), mode);
 
-      expect(sent.error).toMatchObject({ code: 'invalid_tool_output' });
+      expect(sent.error).toMatchObject(REFUSAL);
       expect(sent.requests).toHaveLength(0);
     });
   }
@@ -691,14 +693,14 @@ describe.each(['text', 'stream'] as const)('tool output that cannot be sent (%s)
   it('refuses 481 nested levels with invalid_tool_output, as PHP does', async () => {
     const sent = await sendOutput(nested(481), mode);
 
-    expect(sent.error).toMatchObject({ code: 'invalid_tool_output' });
+    expect(sent.error).toMatchObject(REFUSAL);
     expect(sent.requests).toHaveLength(0);
   });
 
   it('counts levels reached through toJSON: 480 go, 481 are refused', async () => {
     expect((await sendOutput(nested(480, true), mode)).requests).toHaveLength(1);
     const refused = await sendOutput(nested(481, true), mode);
-    expect(refused.error).toMatchObject({ code: 'invalid_tool_output' });
+    expect(refused.error).toMatchObject(REFUSAL);
     expect(refused.requests).toHaveLength(0);
   });
 
@@ -709,7 +711,7 @@ describe.each(['text', 'stream'] as const)('tool output that cannot be sent (%s)
     const heap = process.memoryUsage().heapUsed;
     const sent = await sendOutput(node, mode);
 
-    expect(sent.error).toMatchObject({ code: 'invalid_tool_output' });
+    expect(sent.error).toMatchObject(REFUSAL);
     expect(sent.requests).toHaveLength(0);
     expect(Date.now() - started).toBeLessThan(2000);
     expect(process.memoryUsage().heapUsed - heap).toBeLessThan(64 * 1024 * 1024);
