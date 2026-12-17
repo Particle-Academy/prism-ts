@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AssistantMessage,
   Prism,
@@ -77,7 +78,8 @@ const answered = (result: JsonObject | JsonValue[]): Message[] => [
   new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, result)]),
 ];
 
-const toolOutput = (count: number, location: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', location, reason: 'tool_output' }));
+// One entry per mark, naming the tool result it came out of (PHP core #213).
+const toolOutput = (count: number, id = 'call_1', type = 'tool_result'): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', reason: 'tool_output', type, id }));
 
 describe.each(ROUTES)('tool output on $name', (route) => {
   it('strips five or more marks nested in a tool result, never throws, and reports them', async () => {
@@ -90,7 +92,7 @@ describe.each(ROUTES)('tool output on $name', (route) => {
     expect(markCount(bodyOf(sent))).toBe(0);
     // The tool's text still goes: only the marks are taken out.
     expect(bodyOf(sent)).toContain('part 4');
-    expect(sent.reports).toEqual([toolOutput(5, 'messages.2.tool_results.0')]);
+    expect(sent.reports).toEqual([toolOutput(5)]);
     // The caller's tool result is not written to.
     expect(result).toEqual(before);
   });
@@ -101,7 +103,7 @@ describe.each(ROUTES)('tool output on $name', (route) => {
 
     expect(sent.error).toBeNull();
     expect(markCount(bodyOf(sent))).toBe(0);
-    expect(sent.reports).toEqual([toolOutput(6, 'messages.2.tool_results.0')]);
+    expect(sent.reports).toEqual([toolOutput(6)]);
   });
 });
 
@@ -128,7 +130,7 @@ describe('caller marks are not tool output', () => {
     const messages = (JSON.parse(bodyOf(sent)) as JsonObject).messages as JsonObject[];
     expect((messages[2]!.content as JsonObject[])[0]).toHaveProperty('cache_control', { type: 'ephemeral' });
     expect(markCount(bodyOf(sent))).toBe(1);
-    expect(sent.reports).toEqual([toolOutput(5, 'messages.2.tool_results.0')]);
+    expect(sent.reports).toEqual([toolOutput(5)]);
   });
 
   it('still refuses the caller\'s own fifth mark on Anthropic, however many marks the tool output held', async () => {
@@ -212,7 +214,7 @@ describe('a built request cannot be given tool output with marks afterwards', ()
     await provider.text(request);
 
     expect(markCount(String(requests[0]!.body))).toBe(0);
-    expect(request.droppedCacheMarks()).toEqual(toolOutput(5, 'messages.2.tool_results.0'));
+    expect(request.droppedCacheMarks()).toEqual(toolOutput(5));
     // The stripped list it hands out is frozen too.
     expect(() => (request.messages() as Message[]).push(markedResult())).toThrow(TypeError);
   });
@@ -233,7 +235,7 @@ describe('a built request cannot be given tool output with marks afterwards', ()
     await provider.text(request);
 
     expect(markCount(String(requests[0]!.body))).toBe(0);
-    expect(request.droppedCacheMarks()).toEqual(toolOutput(1, 'messages.2.tool_results.0'));
+    expect(request.droppedCacheMarks()).toEqual(toolOutput(1));
   });
 
   it('sends no mark written into the output of a message it handed out', async () => {
@@ -248,5 +250,272 @@ describe('a built request cannot be given tool output with marks afterwards', ()
     await provider.text(request);
 
     expect(markCount(String(requests[0]!.body))).toBe(0);
+  });
+});
+
+// The tool_output line is PHP's (particle-academy/prism #213), byte for byte:
+// one per tool result, naming its block type and tool call id JSON-escaped, so
+// an id a model or tool chose cannot break or forge a log line. The vectors
+// were written by PHP's own report() and are stored as hex.
+interface LineVector { readonly name: string; readonly type: string; readonly id: string; readonly count: number; readonly line_hex: string | null }
+const VECTORS = (JSON.parse(readFileSync(new URL('./fixtures/tool-output-report-lines.json', import.meta.url), 'utf8')) as { vectors: LineVector[] }).vectors;
+const lineOf = (hex: string): string => Buffer.from(hex, 'hex').toString('utf8');
+const phpLine = (count: number, type: string, id: string): string => `Prism: dropped ${count} tool_output cache breakpoint(s) from "${type}" "${id}" (tool output is data and never places a breakpoint).`;
+
+/** `count` marks, at several depths. */
+const marksAtDepths = (count: number): JsonValue[] => Array.from({ length: count }, (_unused, index): JsonValue => (index % 2 === 0
+  ? { type: 'text', text: `needle ${index}`, cache_control: { type: 'ephemeral' } }
+  : { meta: { deeper: { cache_control: { type: 'ephemeral', ttl: '1h' } } } }));
+
+/** The PRISM_CACHE_MARK_DROPPED warnings `run` raised. */
+async function warningsDuring(run: () => Promise<void>): Promise<string[]> {
+  const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+  try {
+    await run();
+    return warned.mock.calls.filter((call) => JSON.stringify(call[1]).includes('PRISM_CACHE_MARK_DROPPED')).map((call) => String(call[0]));
+  } finally {
+    warned.mockRestore();
+  }
+}
+
+function transportTo(reply: JsonObject): { transport: HttpTransport; requests: HttpRequest[] } {
+  const requests: HttpRequest[] = [];
+  const transport: HttpTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, body: reply, rawBody: JSON.stringify(reply) });
+  };
+  return { transport, requests };
+}
+
+describe('the tool_output line, from the shared vectors', () => {
+  it('holds every vector PHP wrote', () => {
+    expect(VECTORS.length).toBeGreaterThanOrEqual(15);
+    expect(VECTORS.slice(0, 4).map((vector) => vector.name)).toEqual(['plain tool result', 'replayed server tool result', 'odd id', 'no mark removed']);
+  });
+
+  for (const vector of VECTORS) {
+    it(`writes PHP's line for: ${vector.name}`, async () => {
+      const replayed = vector.type !== 'tool_result';
+      const output = vector.count === 0 ? [{ type: 'text', text: 'clean' }] : marksAtDepths(vector.count);
+      const warnings = await warningsDuring(async () => {
+        if (replayed) {
+          const { transport } = transportTo(ANTHROPIC_OK);
+          const stored = [{ type: 'server_tool_use', id: vector.id, name: 'web_search', input: {} }, { type: vector.type, tool_use_id: vector.id, content: output }];
+          await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport })
+            .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: stored }), new UserMessage('n')]).asText();
+        } else {
+          const { transport } = transportTo(CHAT_OK);
+          await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport })
+            .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall(vector.id, 'lookup', {})]), new ToolResultMessage([new ToolResult(vector.id, 'lookup', {}, output)])]).asText();
+        }
+      });
+
+      expect(warnings).toEqual(vector.line_hex === null ? [] : [lineOf(vector.line_hex)]);
+    });
+  }
+});
+
+describe('a tool result is reported once', () => {
+  it('however often its request is read and sent, and in a second request holding the same tool result', async () => {
+    const toolResult = new ToolResult('call_7', 'search', {}, marksAtDepths(2));
+    const conversation = (held: ToolResult): Message[] => [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_7', 'search', {})]), new ToolResultMessage([held])];
+    const { transport, requests } = transportTo(CHAT_OK);
+    const provider = resolveProvider('mistral', { apiKey: 'k', transport });
+
+    const warnings = await warningsDuring(async () => {
+      const request = new TextRequest({ model: 'mistral-large-latest', messages: conversation(toolResult) });
+      request.messages();
+      request.messages();
+      request.droppedCacheMarks();
+      await provider.text(request);
+      await provider.text(request);
+      await provider.text(new TextRequest({ model: 'mistral-large-latest', messages: conversation(toolResult) }));
+      // A different tool result with the same id is its own.
+      await provider.text(new TextRequest({ model: 'mistral-large-latest', messages: conversation(new ToolResult('call_7', 'search', {}, marksAtDepths(2))) }));
+    });
+
+    expect(requests).toHaveLength(4);
+    expect(requests.map((request) => markCount(String(request.body)))).toEqual([0, 0, 0, 0]);
+    expect(warnings).toEqual([phpLine(2, 'tool_result', 'call_7'), phpLine(2, 'tool_result', 'call_7')]);
+  });
+
+  it('to the consumer\'s hook too, however often the same conversation is sent', async () => {
+    const messages = answered(markedParts());
+    const reports: DroppedCacheMark[][] = [];
+    const { transport } = transportTo(CHAT_OK);
+    const config = { apiKey: 'k', transport, onCacheMarksDropped: (dropped: readonly DroppedCacheMark[]) => { reports.push([...dropped]); } };
+    await Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(messages).asText();
+    await Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(messages).asText();
+
+    expect(reports).toEqual([toolOutput(5)]);
+  });
+
+  it('counts a null mark, as PHP does, and sends none', async () => {
+    const result = { rows: [{ cache_control: null, text: 'a' }], cache_control: null };
+    const sent = await send(ROUTES.find((each) => each.provider === 'mistral')!, answered(result));
+
+    expect(sent.error).toBeNull();
+    expect(markCount(bodyOf(sent))).toBe(0);
+    expect(sent.reports).toEqual([toolOutput(2)]);
+  });
+});
+
+/** Every key, and every string, anywhere in a parsed body. */
+function walk(value: unknown, keys: string[], strings: string[]): void {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === 'string') strings.push(current);
+    else if (Array.isArray(current)) for (const item of current) stack.push(item);
+    else if (current !== null && typeof current === 'object') {
+      for (const [key, child] of Object.entries(current)) { keys.push(key); stack.push(child); }
+    }
+  }
+}
+
+// Text is data and goes as it is: a tool that returns a STRING holding JSON
+// with marks in it has returned text, which no provider parses into content
+// and nothing edits. It can place no breakpoint, because it is not structure.
+const MARKED_TEXT = '{"cache_control":{"type":"ephemeral"},"cacheType":"ephemeral","content":[{"type":"text","text":"needle","cache_control":{"type":"ephemeral","ttl":"1h"}}]}';
+
+describe.each(ROUTES)('string tool output on $name', (route) => {
+  it('is sent as the text it is: never parsed into structure, never edited, never a breakpoint', async () => {
+    const sent = await send(route, [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, MARKED_TEXT)])]);
+
+    expect(sent.error).toBeNull();
+    const keys: string[] = [];
+    const strings: string[] = [];
+    walk(JSON.parse(bodyOf(sent)), keys, strings);
+    expect(strings).toContain(MARKED_TEXT);
+    expect(keys).not.toContain('cache_control');
+    expect(keys).not.toContain('cacheType');
+    expect(sent.reports).toEqual([]);
+  });
+});
+
+describe('every registered provider, string tool output', () => {
+  it('sends a string result as the text it is, whichever provider carries it', async () => {
+    for (const key of registeredProviders()) {
+      const route = ROUTES.find((each) => each.provider === key) ?? { name: key, provider: key, model: 'm', config: { apiKey: 'k' }, reply: CHAT_OK };
+      const sent = await send(route, [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, MARKED_TEXT)])]);
+      expect(sent.requests.length, key).toBe(1);
+      const keys: string[] = [];
+      const strings: string[] = [];
+      walk(JSON.parse(bodyOf(sent)), keys, strings);
+      expect(strings, key).toContain(MARKED_TEXT);
+      expect(keys, key).not.toContain('cache_control');
+    }
+  });
+});
+
+// Review a69e092 on f3bfe92, T1: a check that reads tool output and an encode
+// that reads it AGAIN can be told two different things. The strip reads each
+// value once, into a plain copy, and the copy is what is sent.
+const CHAT_ROUTES = ROUTES.filter((route) => route.reply === CHAT_OK);
+
+async function sendMode(route: Route, messages: Message[], mode: 'text' | 'stream'): Promise<Sent> {
+  if (mode === 'text') return send(route, messages);
+  const requests: HttpRequest[] = [];
+  const reports: DroppedCacheMark[][] = [];
+  const streamTransport: HttpStreamTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { /* an empty stream */ })() });
+  };
+  const config = { ...route.config, streamTransport, onCacheMarksDropped: (dropped: readonly DroppedCacheMark[]) => { reports.push([...dropped]); } };
+  try {
+    for await (const _event of Prism.text().using(route.provider, route.model, config).withMessages(messages).asStream()) { /* drained */ }
+  } catch (error) {
+    if (requests.length === 0) return { error, requests, reports };
+  }
+  return { error: null, requests, reports };
+}
+
+describe.each(CHAT_ROUTES)('tool output read twice, on $name', (route) => {
+  for (const mode of ['text', 'stream'] as const) {
+    // However many reads come before the one that turns: 1 to 8.
+    it(`sends what it read once: a getter that turns marked on a later read gets no mark through (${mode})`, async () => {
+      for (let clean = 1; clean <= 8; clean += 1) {
+        let reads = 0;
+        const output: JsonObject = {};
+        Object.defineProperty(output, 'data', { enumerable: true, get: () => { reads += 1; return reads <= clean ? { ok: 1 } : { cache_control: { type: 'ephemeral' } }; } });
+        const sent = await sendMode(route, answered(output), mode);
+
+        expect(sent.requests, `clean for ${clean}`).toHaveLength(1);
+        expect(markCount(bodyOf(sent)), `clean for ${clean}`).toBe(0);
+      }
+    });
+
+    it(`sends what it read once: a tool result list that turns marked on a later read gets no mark through (${mode})`, async () => {
+      for (let clean = 1; clean <= 8; clean += 1) {
+        const cleanResults = [new ToolResult('call_1', 'lookup', {}, { ok: 1 })];
+        const dirty = [new ToolResult('call_1', 'lookup', {}, { cache_control: { type: 'ephemeral' } })];
+        const message = new ToolResultMessage(cleanResults);
+        let reads = 0;
+        Object.defineProperty(message, 'toolResults', { get: () => { reads += 1; return reads <= clean ? cleanResults : dirty; } });
+        const sent = await sendMode(route, [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), message], mode);
+
+        expect(sent.requests, `clean for ${clean}`).toHaveLength(1);
+        expect(markCount(bodyOf(sent)), `clean for ${clean}`).toBe(0);
+      }
+    });
+
+    it(`sends what it read once: a result that turns marked on a later read gets no mark through (${mode})`, async () => {
+      for (let clean = 1; clean <= 8; clean += 1) {
+        const toolResult = new ToolResult('call_1', 'lookup', {}, { ok: 1 });
+        let reads = 0;
+        Object.defineProperty(toolResult, 'result', { get: () => { reads += 1; return reads <= clean ? { ok: 1 } : { cache_control: { type: 'ephemeral' } }; } });
+        const sent = await sendMode(route, [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([toolResult])], mode);
+
+        expect(sent.requests, `clean for ${clean}`).toHaveLength(1);
+        expect(markCount(bodyOf(sent)), `clean for ${clean}`).toBe(0);
+      }
+    });
+  }
+});
+
+// Review a69e092 on f3bfe92, T2: a stream's body is built when it is first
+// iterated, not at asStream(). A mark written into tool output in between is
+// stripped from that body AND reported.
+describe.each(ROUTES)('a stream, on $name', (route) => {
+  it('strips and reports a mark written into tool output between asStream() and its first iteration', async () => {
+    const output: JsonObject = { ok: 1 };
+    const requests: HttpRequest[] = [];
+    const reports: DroppedCacheMark[][] = [];
+    const streamTransport: HttpStreamTransport = (request) => {
+      requests.push(request);
+      return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { /* an empty stream */ })() });
+    };
+    const config = { ...route.config, streamTransport, onCacheMarksDropped: (dropped: readonly DroppedCacheMark[]) => { reports.push([...dropped]); } };
+    const stream = Prism.text().using(route.provider, route.model, config).withMessages(answered(output)).asStream();
+    output.cache_control = { type: 'ephemeral' };
+    try {
+      for await (const _event of stream) { /* drained */ }
+    } catch (error) {
+      if (requests.length === 0) throw error;
+    }
+
+    expect(requests).toHaveLength(1);
+    expect(markCount(String(requests[0]!.body))).toBe(0);
+    expect(reports).toEqual([toolOutput(1)]);
+  });
+});
+
+// An invalid UTF-8 byte in an id, which PHP holds as is and logs as U+FFFD
+// (JSON_INVALID_UTF8_SUBSTITUTE), cannot be held by a JS string. Its
+// equivalent here is a lone surrogate: low (U+DC80 + byte, as the vectors
+// spell the 0xFF of PHP's "odd id") or high (U+D800). Each is written as U+FFFD,
+// byte-identical to PHP's line. U+2028 and U+2029 are escaped (\u2028,
+// \u2029), as PHP escapes them; see "odd id" and "paragraph separator" above.
+describe('a lone surrogate in an id', () => {
+  it('is written as U+FFFD, high or low, as PHP writes an invalid byte', async () => {
+    const { transport } = transportTo(CHAT_OK);
+    const warnings = await warningsDuring(async () => {
+      for (const id of ['a\uD800b', 'a\uDCFFb', 'a\uD800']) {
+        await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport })
+          .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall(id, 'lookup', {})]), new ToolResultMessage([new ToolResult(id, 'lookup', {}, marksAtDepths(1))])]).asText();
+      }
+    });
+
+    expect(warnings).toEqual([phpLine(1, 'tool_result', 'a\uFFFDb'), phpLine(1, 'tool_result', 'a\uFFFDb'), phpLine(1, 'tool_result', 'a\uFFFD')]);
   });
 });

@@ -660,7 +660,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
   // The ruling: a stripped mark is recorded out of band, counted and REPORTED.
   // A list nothing reads is not a report, so these read it where a consumer
   // does: the provider's onCacheMarksDropped hook, or a process warning.
-  const toolOutput = (count: number, location: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', location, reason: 'tool_output' }));
+  const toolOutput = (count: number, id: string, type: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', reason: 'tool_output', type, id }));
 
   for (const mode of ['text', 'structured', 'stream'] as const) {
     it(`hands the consumer every mark it dropped, tool output included (${mode})`, async () => {
@@ -692,7 +692,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
         if (sent.length === 0) throw error;
       }
       expect(sent).toHaveLength(1);
-      expect(reports).toEqual([[...toolOutput(5, 'messages.1.content.1'), { origin: 'automatic', location: 'cache_control', reason: 'breakpoint_limit' }]]);
+      expect(reports).toEqual([[...toolOutput(5, 'srvtoolu_1', 'web_search_tool_result'), { origin: 'automatic', location: 'cache_control', reason: 'breakpoint_limit' }]]);
     });
   }
 
@@ -703,7 +703,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
       expectSentClean(result);
       const ours = warned.mock.calls.filter((call) => JSON.stringify(call[1]).includes('PRISM_CACHE_MARK_DROPPED'));
       // One warning for the five: a tool chooses how many marks it returns, and must not choose how many log lines.
-      expect(ours.map((call) => String(call[0]))).toEqual(['Prism cache marks dropped: origin=tool_output location=messages.1.content.1 reason=tool_output count=5']);
+      expect(ours.map((call) => String(call[0]))).toEqual(['Prism: dropped 5 tool_output cache breakpoint(s) from "web_search_tool_result" "srvtoolu_1" (tool output is data and never places a breakpoint).']);
     } finally {
       warned.mockRestore();
     }
@@ -718,7 +718,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
       .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: searched(rows) }), new UserMessage('n')])
       .toRequest();
     expect(() => buildAnthropicRequestBody(request, undefined, (dropped) => { reports.push([...dropped]); })).not.toThrow();
-    expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
+    expect(reports).toEqual([toolOutput(1, 'srvtoolu_1', 'web_search_tool_result')]);
   });
 
   it('walks tool output nested 100k levels deep without exhausting the stack, and strips the mark at the bottom', () => {
@@ -733,7 +733,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
       .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: stored }), new UserMessage('n')])
       .toRequest();
     expect(() => buildAnthropicRequestBody(request, undefined, (dropped) => { reports.push([...dropped]); })).not.toThrow();
-    expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
+    expect(reports).toEqual([toolOutput(1, 'srvtoolu_1', 'web_search_tool_result')]);
   });
 });
 
