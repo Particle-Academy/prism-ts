@@ -9,8 +9,9 @@ import { replayableMessages } from '../../../value-objects/messages/replayable-m
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
+import { withResultsInCallOrder } from '../../../value-objects/messages/result-order.js';
 import { withWireIds } from '../../../value-objects/messages/wire-ids.js';
-import type { StoredWireIds } from '../../../value-objects/messages/wire-ids.js';
+import type { StoredWireIds, UnheldContent } from '../../../value-objects/messages/wire-ids.js';
 import { replayedFrom } from '../../../cache-marks.js';
 import { CacheStability } from '../../../enums.js';
 import type { CacheMarkOrigin } from '../cache-control.js';
@@ -73,9 +74,11 @@ export function mapMessages(messages: readonly Message[], options: MessageMapOpt
 export function mapMessagesWithMarks(given: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
   refuseReservedAttributes(given);
   refuseInvalidToolCallIds(given);
-  // Every call and result under its wire ids; the duplicate check below is
+  // Each step's results in call order where the tool name says which call
+  // each answers (see withResultsInCallOrder()), then every call and result
+  // under its wire ids; the duplicate check below is
   // the backstop, and a request with no repeats is the same messages.
-  const messages = withWireIds(given, { stored: storedWireIds });
+  const messages = withWireIds(withResultsInCallOrder(given), { stored: storedWireIds });
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
   // The blocks each message put in the request, by its position.
@@ -330,22 +333,27 @@ export function refuseUnansweredStandIns(items: readonly JsonObject[], standIns:
 }
 
 /**
- * Two tool_use blocks sharing an id, or two tool_result blocks sharing a
- * tool_use_id, leave calls and results ambiguous. Checked on the request
- * BUILT, after every id was given its wire id (see withWireIds()), so a
- * request reaches it only when something outside that rule repeats an id.
- * Refused before anything is sent, naming neither the ids nor the input.
+ * Two tool uses sharing an id (a `tool_use`, or a server tool use, a type
+ * ending in `_tool_use`), or two tool results sharing a tool_use_id (a
+ * `tool_result`, or a type ending in `_tool_result`), leave calls and results
+ * ambiguous. Checked on every id-bearing block of the request BUILT, after
+ * every id was given its wire id (see withWireIds()), so a request reaches it
+ * only when something outside that rule repeats an id. Refused before
+ * anything is sent, naming neither the ids nor the input.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
 function refuseDuplicateIds(items: readonly JsonObject[]): void {
   const blocks = items.flatMap((item) => (Array.isArray(item.content) ? item.content.filter(isJsonObject) : []));
-  for (const [type, key] of [['tool_use', 'id'], ['tool_result', 'tool_use_id']] as const) {
-    const seen = new Set<JsonValue | undefined>();
-    for (const block of blocks) {
-      if (block.type !== type) continue;
-      if (seen.has(block[key])) throw PrismError.duplicateToolCallId();
-      seen.add(block[key]);
+  const uses = new Set<JsonValue | undefined>();
+  const results = new Set<JsonValue | undefined>();
+  for (const block of blocks) {
+    if (block.type === 'tool_use' || (isServerToolUse(block) && typeof block.id === 'string')) {
+      if (uses.has(block.id)) throw PrismError.duplicateToolCallId();
+      uses.add(block.id);
+    } else if (block.type === 'tool_result' || (isServerToolResult(block) && typeof block.tool_use_id === 'string')) {
+      if (results.has(block.tool_use_id)) throw PrismError.duplicateToolCallId();
+      results.add(block.tool_use_id);
     }
   }
 }
@@ -370,8 +378,12 @@ function replayableToolUse(block: JsonObject): JsonObject {
 /**
  * The ids a message's replayed content blocks send (see withWireIds()). A
  * tool_use holding a call (the same id, name and input, as
- * mapAssistantMessage() decides it) is sent under that call's wire id; the id
- * of every other tool_use joins the request's ids as it is.
+ * mapAssistantMessage() decides it) is sent under that call's wire id. Every
+ * other tool_use, and every server tool use (a type ending in `_tool_use`),
+ * is content holding no call: its id is renamed by the same rule, and a
+ * server tool result (a type ending in `_tool_result`) is sent under the
+ * wire id of the nearest server tool use before it in the turn with its
+ * `tool_use_id`.
  *
  * @throws PrismError code `invalid_tool_call_id`
  */
@@ -391,26 +403,62 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
     const found = unclaimed.findIndex(({ sent }) => sent.id === toolCall.id && sent.name === toolCall.name && sameInput(sent.input, input));
     if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
   }
+  const heldBlocks = new Set(held.values());
+
+  // Content holding no call, in stored order, by the block it is.
+  const unheld: { at: number; content: UnheldContent }[] = [];
+  for (const [at, block] of stored.entries()) {
+    if (heldBlocks.has(at)) continue;
+    if (block.type === 'tool_use') {
+      unheld.push({ at, content: { ids: [String(block.id)], key: String(block.id) } });
+    } else if (isServerToolUse(block) && typeof block.id === 'string' && block.id !== '') {
+      unheld.push({ at, content: { ids: [block.id], key: null } });
+    }
+  }
 
   return {
-    foreign: unclaimed.map(({ sent }) => String(sent.id)),
-    calls: unclaimed.map(({ sent }) => String(sent.id)),
     // A held block's id is its call's id: nothing else to send for it.
-    held: new Map(),
-    rewrite: (wires) => {
+    held: new Map([...held.keys()].map((at): [number, readonly string[]] => [at, []])),
+    unheld: unheld.map(({ content }) => content),
+    rewrite: (wires, renamed) => {
       const blocks: JsonValue[] = [...stored];
-      for (const [at, index] of held) {
+      const withKey = (block: JsonObject, key: string, value: JsonValue): JsonObject => {
         const copy: JsonObject = {};
-        for (const [key, value] of Object.entries(stored[index]!)) {
+        for (const [name, inner] of Object.entries(block)) {
           // Defined, not assigned: a key named `__proto__` stays a key.
-          Object.defineProperty(copy, key, { value: key === 'id' ? wires[at]!.id : value, enumerable: true, writable: true, configurable: true });
+          Object.defineProperty(copy, name, { value: name === key ? value : inner, enumerable: true, writable: true, configurable: true });
         }
-        blocks[index] = copy;
+        return copy;
+      };
+      for (const [at, index] of held) blocks[index] = withKey(stored[index]!, 'id', wires[at]!.id);
+      // A server tool result follows the nearest server tool use before it with its id.
+      const servers = new Map<string, string>();
+      const byBlock = new Map(unheld.map(({ at }, position) => [at, renamed[position]!]));
+      for (const [index, block] of stored.entries()) {
+        const ids = byBlock.get(index);
+        if (ids !== undefined) {
+          const sent = ids.get(String(block.id)) ?? String(block.id);
+          if (isServerToolUse(block)) servers.set(String(block.id), sent);
+          if (sent !== block.id) blocks[index] = withKey(block, 'id', sent);
+        } else if (isServerToolResult(block) && typeof block.tool_use_id === 'string') {
+          const sent = servers.get(block.tool_use_id);
+          if (sent !== undefined && sent !== block.tool_use_id) blocks[index] = withKey(block, 'tool_use_id', sent);
+        }
       }
 
       return { ...message.additionalContent, content_blocks: blocks };
     },
   };
+}
+
+/** A server tool use: a type ending in `_tool_use` other than the client `tool_use`. */
+function isServerToolUse(block: JsonObject): boolean {
+  return typeof block.type === 'string' && block.type !== 'tool_use' && block.type.endsWith('_tool_use');
+}
+
+/** A server tool result: a type ending in `_tool_result` other than the client `tool_result`. */
+function isServerToolResult(block: JsonObject): boolean {
+  return typeof block.type === 'string' && block.type !== 'tool_result' && block.type.endsWith('_tool_result');
 }
 
 /**

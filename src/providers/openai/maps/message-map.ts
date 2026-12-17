@@ -9,6 +9,7 @@ import { replayableItems } from '../replay.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
+import { withResultsInCallOrder } from '../../../value-objects/messages/result-order.js';
 import { wireIdOf, withWireIds } from '../../../value-objects/messages/wire-ids.js';
 import type { StoredWireIds } from '../../../value-objects/messages/wire-ids.js';
 
@@ -41,9 +42,11 @@ export function mapMessages(
   refuseNonSystemPrompts(systemPrompts);
   refuseReservedAttributes(given);
   refuseInvalidToolCallIds(given);
-  // Every call and result under its wire ids; the checks below are the
+  // Each step's results in call order where the tool name says which call
+  // each answers (see withResultsInCallOrder()), then every call and result
+  // under its wire ids; the checks below are the
   // backstop, and a request with no repeats is the same messages.
-  const messages = withWireIds(given, { resultIds: true, stored: storedWireIds, runs: true });
+  const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true });
   refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
   const emitted: Emitted[] = [];
@@ -169,32 +172,45 @@ function malformedCall(name: unknown, args: unknown): ToolCall | null {
  * of this request so a result is never delivered as another call's output.
  *
  * With a result id: when a call in the request has the id the result names,
- * that call must be sent under the result id; and no call with a different id
- * may be sent under it. When no call has that id and none is sent under the
- * result id, the result is passed through as given: a results-only request
- * that answers calls the server already holds.
+ * that call must be sent under the result id; no call with a different id may
+ * be sent under it; and a stored item holding no call may be answered under
+ * it only by a result naming no call. When no call has that id, the result is
+ * passed through as given: a results-only request that answers calls the
+ * server already holds, or a stored item holding no call.
  *
  * Without a result id, the result is resolved THROUGH ITS CALL: the one
  * function_call in this request that is the call whose id the result names,
  * and it takes that function_call's call_id, however the call was sent
- * (appended, or held by a stored item). No call, several calls, or an id that
- * is another function_call's call_id is refused. The result's own id is never
- * sent as a call_id (G-432).
+ * (appended, or held by a stored item). Several calls, or an id that is
+ * another function_call's call_id, is refused. A result naming no call is
+ * sent under its own id, as a results-only request answers a call the server
+ * holds; with no id at all it is refused as invalid.
  *
  * A call_id that is not a non-empty string is refused either way.
  *
  * @throws PrismError code `unresolved_tool_result`
+ * @throws PrismError code `invalid_tool_call_id`
  */
 function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]): JsonValue {
-  // Only a function_call that holds a call is named by a call id; a stored
-  // item holding no call is never a result's call, whatever its marker.
+  // Only a function_call that holds a call is named by a call id.
   const named = emitted.filter((entry) => entry.holds && entry.callId === toolResult.toolCallId);
   const rid = toolResult.toolCallResultId;
   if (rid !== null) {
     if (rid === '') throw PrismError.unresolvedToolResult();
     if (named.length > 0 && !named.some((entry) => entry.wire === rid)) throw PrismError.unresolvedToolResult();
-    if (emitted.some((entry) => entry.wire === rid && !(entry.holds && entry.callId === toolResult.toolCallId))) throw PrismError.unresolvedToolResult();
+    // Never another call's call_id; a stored item holding no call's only
+    // when the result names no call.
+    if (emitted.some((entry) => entry.wire === rid && entry.holds && entry.callId !== toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
+    if (named.length > 0 && emitted.some((entry) => entry.wire === rid && !entry.holds)) throw PrismError.unresolvedToolResult();
     return rid;
+  }
+  if (named.length === 0) {
+    // Naming no call: sent under its own id, unless it is no id, or the
+    // call_id of a call or of more than one stored item.
+    if (toolResult.toolCallId === '') throw PrismError.invalidToolCallId();
+    const sharing = emitted.filter((entry) => entry.wire === toolResult.toolCallId);
+    if (sharing.some((entry) => entry.holds) || sharing.length > 1) throw PrismError.unresolvedToolResult();
+    return toolResult.toolCallId;
   }
   const call = named[0];
   if (named.length !== 1 || call === undefined) throw PrismError.unresolvedToolResult();
@@ -288,25 +304,23 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   for (const [at, item] of held) heldIds.set(at, sentIds(item));
 
   return {
-    foreign: unclaimed.flatMap(sentIds),
-    // A result answers a stored function_call by its call_id.
-    calls: unclaimed.flatMap((item) => (item.type === 'function_call' && typeof item.call_id === 'string' && item.call_id !== '' ? [item.call_id] : [])),
     held: heldIds,
-    rewrite: (wires) => {
+    // A result answers a stored function_call by its call_id.
+    unheld: unclaimed.map((item) => ({ ids: sentIds(item), key: typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : null })),
+    rewrite: (wires, unheld) => {
       const renamed = new Map<JsonValue, JsonObject>();
-      for (const [at, item] of held) {
-        const call = message.toolCalls[at]!;
-        const wire = wires[at]!;
-        const rename = (id: JsonValue | undefined): JsonValue | undefined => (typeof id === 'string' && id !== '' ? wireIdOf(call, wire, id) : id);
+      const copyOf = (item: JsonObject, rename: (id: string) => string): void => {
         const original = stored[replayed.indexOf(item)]!;
         const copy: JsonObject = {};
         for (const [key, value] of Object.entries(original)) {
           // Defined, not assigned: a key named `__proto__` stays a key.
-          const sent = key === 'id' || key === 'call_id' ? rename(value) : value;
+          const sent = (key === 'id' || key === 'call_id') && typeof value === 'string' && value !== '' ? rename(value) : value;
           Object.defineProperty(copy, key, { value: sent, enumerable: true, writable: true, configurable: true });
         }
         renamed.set(original, copy);
-      }
+      };
+      for (const [at, item] of held) copyOf(item, (id) => wireIdOf(message.toolCalls[at]!, wires[at]!, id));
+      unclaimed.forEach((item, at) => copyOf(item, (id) => unheld[at]!.get(id) ?? id));
 
       return { ...message.additionalContent, output_items: replay.map((item) => renamed.get(item) ?? item) };
     },

@@ -4,6 +4,7 @@ import type { Message, SystemMessage } from './index.js';
 import { refuseNonSystemPrompts, refuseReservedAttributes } from './message-attributes.js';
 import { refuseInvalidToolCallIds } from './tool-call-ids.js';
 import { replayableMessages } from './replayable-messages.js';
+import { withResultsInCallOrder } from './result-order.js';
 import { withWireIds } from './wire-ids.js';
 import type { WireIdForm } from './wire-ids.js';
 
@@ -40,9 +41,11 @@ export function buildIdKeyedMessages(
   refuseNonSystemPrompts(systemPrompts);
   refuseReservedAttributes(given);
   refuseInvalidToolCallIds(given);
-  // Every call and result under its wire ids, renamed in `form`; a request
-  // with no repeats is the same messages.
-  const messages = withWireIds(given, { form });
+  // Each step's results in call order where the tool name says which call
+  // each answers (see withResultsInCallOrder()), then every call and result
+  // under its wire ids, renamed in `form`; a request with no repeats is the
+  // same messages.
+  const messages = withWireIds(withResultsInCallOrder(given), { form });
   const built: JsonObject[] = systemPrompts.flatMap(mapMessage);
   const standIns: { message: JsonObject; call: JsonObject; source: Message & { type: 'assistant' }; at: number }[] = [];
 

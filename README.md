@@ -239,14 +239,21 @@ two calls under one id. When an id repeats (a server that numbers every
 response's calls from `0` or `call_0`, two calls with one id in a single step),
 the first occurrence is sent as it is and each later one under an id of its own
 (`call_0_1`, or on Mistral nine letters and digits), with its result under the
-same id. Only the request is rewritten; your stored messages keep their ids.
+same id. What a provider stored with a turn keeps its ids ahead of anything
+appended to it. Only the request is rewritten; your stored messages keep their
+ids.
 
 A result answers the latest assistant turn with tool calls before it (on OpenAI
-Responses, the latest run of calls no result came between). Results naming one
-id answer that id's calls there in order. When which call a result answers
-cannot be known (an id with fewer results than calls, or more, or a result for
-an earlier turn) the request is refused with `duplicate_tool_call_id` before
-anything is sent.
+Responses, the latest run of calls no result came between). When that turn
+repeats a call id, its results are sent in the order of its calls where each
+result's id, or its id and tool name, names exactly one call; otherwise they
+keep the order you gave them. Results naming one id then answer that id's calls
+strictly in order. When which call a result
+answers cannot be known (an id with fewer results than calls, or more, a result
+whose tool name or arguments belong to another call with its id, or a result
+for an earlier turn) the request is refused with `duplicate_tool_call_id`
+before anything is sent. A tool call or result with an empty id is refused with
+`invalid_tool_call_id`.
 
 Provider tools (`withProviderTools()`) are sent on Anthropic and OpenAI
 Responses. Mistral and OpenAI Chat Completions have no mapping for them and
