@@ -542,6 +542,16 @@ describe('the dropped-marks hook', () => {
     expect(JSON.stringify(calls)).toBe(JSON.stringify([[TOOL_OUTPUT_MARK, TOOL_OUTPUT_MARK]]));
   });
 
+  it('still takes marks a caller built without a step, and delivers them with step 0', async () => {
+    calls.length = 0;
+    const { resolveProvider } = await import('../src/index.js');
+    const provider = resolveProvider('mistral', { apiKey: 'k', onCacheMarksDropped: hook });
+    // Built as a consumer built them before `step` existed: still accepted.
+    provider.reportCacheMarksDropped([{ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'call_1' }, { origin: 'derived', location: 'system.0', reason: 'breakpoint_limit' }]);
+
+    expect(JSON.stringify(calls)).toBe(JSON.stringify([[TOOL_OUTPUT_MARK, { origin: 'derived', location: 'system.0', reason: 'breakpoint_limit', step: 0 }]]));
+  });
+
   it('keeps the log line once per tool result, hook or not', async () => {
     const messages = conversation();
     const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
