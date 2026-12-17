@@ -151,6 +151,39 @@ describe('one walk of an array whose length changes between reads', () => {
   });
 });
 
+/** An array whose `length` answers `value`, whatever that is. */
+function lengthAnswering(value: unknown): unknown[] {
+  return new Proxy([] as unknown[], { get: (target, key, receiver) => (key === 'length' ? value : Reflect.get(target, key, receiver) as unknown) });
+}
+
+/** A length that coerces to `first` the first time, then to `later`. */
+function coercingLength(first: number, later: number): { valueOf: () => number; coercions: () => number } {
+  let coercions = 0;
+  return { valueOf: () => { coercions += 1; return coercions === 1 ? first : later; }, coercions: () => coercions };
+}
+
+describe('an array\'s length is coerced once and must be a whole number of entries', () => {
+  it('coerces a length object once, and copies what that one answer sized', () => {
+    const length = coercingLength(1, 2 ** 32 - 1);
+    const before = process.memoryUsage().heapUsed;
+
+    expect(withoutCacheMarks({ rows: lengthAnswering(length) }, { count: 0 })).toEqual({ rows: [null] });
+    expect(length.coercions()).toBe(1);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(64 * 1024 * 1024);
+  });
+
+  it.each([['NaN', Number.NaN], ['-1', -1], ['Infinity', Number.POSITIVE_INFINITY], ['1.5', 1.5], ['2^32', 2 ** 32], ['a symbol', Symbol('n')]] as const)('refuses a length of %s before reading an entry', async (_name, value) => {
+    const sent = await sendOutput({ rows: lengthAnswering(value) }, 'text');
+
+    expect(sent.error).toMatchObject({ code: 'invalid_tool_output' });
+    expect(sent.requests).toHaveLength(0);
+  });
+
+  it('takes a length that is a whole number in another form, as JSON does', () => {
+    expect(withoutCacheMarks({ rows: lengthAnswering('2') }, { count: 0 })).toEqual({ rows: [null, null] });
+  });
+});
+
 describe('a typed array or buffer view within the limit', () => {
   it.each([['Uint8Array', () => new Uint8Array([1, 2, 3])], ['Float32Array', () => new Float32Array([0.5])], ['DataView', () => new DataView(new ArrayBuffer(8))], ['ArrayBuffer', () => new ArrayBuffer(8)]] as const)('is sent as JSON sends it: %s', (_name, make) => {
     const value = { v: make() };
