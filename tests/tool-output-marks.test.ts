@@ -14,6 +14,7 @@ import {
   toolOutputLine,
 } from '../src/index.js';
 import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message, ToolResultValue } from '../src/index.js';
+import { withoutCacheMarks } from '../src/cache-marks.js';
 
 // G-391.2: tool output is DATA on every provider, not only Anthropic. A
 // gateway that speaks OpenAI's wire format (OpenRouter, Requesty) honours a
@@ -713,9 +714,24 @@ describe.each(['text', 'stream'] as const)('tool output that cannot be sent (%s)
     expect(refused.requests).toHaveLength(0);
   });
 
+  // Small to build and to encode (about 1 MB of JSON), just over the limit only
+  // when a shared value counts once per place: so a count that took it once
+  // would send it, and this fails on an assertion rather than on memory.
+  it('refuses a 19-level value each level of which references the next twice: 1,048,575 JSON values', async () => {
+    let node: Record<string, unknown> = { cache_control: { type: 'ephemeral' } };
+    for (let level = 0; level < 19; level += 1) node = { l: node, r: node };
+    const sent = await sendOutput(node, mode);
+
+    expect(sent.error).toMatchObject(TOO_LARGE);
+    expect(sent.requests).toHaveLength(0);
+  });
+
   it('refuses at once, in little memory, a 30-level value each level of which references the next twice', async () => {
     let node: Record<string, unknown> = { cache_control: { type: 'ephemeral' } };
     for (let level = 0; level < 30; level += 1) node = { l: node, r: node };
+    // The walk refuses it before any send: if it did not, the send below would
+    // try to encode 2^31 values and fail on memory instead of on this line.
+    expect(() => withoutCacheMarks(node, { count: 0 })).toThrow(TOO_LARGE.message);
     const started = Date.now();
     const heap = process.memoryUsage().heapUsed;
     const sent = await sendOutput(node, mode);
