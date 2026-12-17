@@ -101,11 +101,12 @@ function buildStep(
     finishReason,
     toolCalls: mapToolCalls(output),
     usage: new Usage(
-      // Prompt tokens EXCLUDE the cached ones — they are reported separately so
-      // a caller can see what the cache saved instead of paying for it twice.
-      readNumber(usage.input_tokens, 0) - readNumber(inputTokenDetails.cached_tokens, 0),
+      // Prompt tokens EXCLUDE the cache reads and writes — they are reported
+      // separately so a caller can see what the cache saved instead of paying
+      // for it twice. As in the reference, never below zero.
+      Math.max(0, readNumber(usage.input_tokens, 0) - readNumber(inputTokenDetails.cached_tokens, 0) - readNumber(inputTokenDetails.cache_write_tokens, 0)),
       readNumber(usage.output_tokens, 0),
-      null,
+      readNullableNumber(inputTokenDetails.cache_write_tokens),
       readNullableNumber(inputTokenDetails.cached_tokens),
       readNullableNumber(outputTokenDetails.reasoning_tokens),
     ),

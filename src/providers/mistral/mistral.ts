@@ -60,6 +60,11 @@ export const DEFAULT_URL = 'https://api.mistral.ai/v1';
 export class Mistral extends Provider {
   override readonly providerName = 'Mistral';
 
+  /** A system message in the list is sent in place, on every model. */
+  override acceptsSystemMessagesInConversation(_model: string): boolean {
+    return true;
+  }
+
   readonly apiKey: string;
 
   readonly url: string;

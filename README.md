@@ -232,6 +232,87 @@ letters, digits, hyphens and dots, or an IPv6 address in brackets: a percent
 escape, a backslash, an underscore, an IPv6 zone id, an invisible character or a
 non-ASCII character is still refused.
 
+### Prompt caching
+
+Caching is declared on the request; what reaches the wire is each provider's
+business.
+
+```ts
+import { CacheStability, Prism, SystemMessage, UserMessage } from '@particle-academy/prism';
+
+// Anthropic: explicit marks, in the reference's option names.
+const manual = new SystemMessage(handbook).withProviderOptions({ cacheType: 'ephemeral', cacheTtl: '1h' });
+const tool = myTool.withProviderOptions({ cacheType: 'ephemeral' });
+const newest = latest.copyWithProviderOptions({ cacheType: 'ephemeral' }); // a copy: `latest` stays unmarked
+
+await Prism.text()
+  .using('anthropic', 'claude-opus-5-5')
+  .withSystemPrompts([manual, new SystemMessage(volatileContext)])
+  .withMessages([...history, newest])
+  .withProviderOptions({ cache_control: { type: 'ephemeral' } }) // the top-level automatic mark
+  .asText();
+
+// Portable: say what is stable, and Anthropic places one breakpoint itself.
+history[0].withCacheHint(CacheStability.Stable, '1h');
+```
+
+On Anthropic:
+
+- System prompts go as one text block each once any of them carries a mark
+  (`cacheType`, or a derived one from `withCacheHint`); otherwise they go as
+  the joined string they always did.
+- A message's mark goes on its final block that can carry one (never a
+  thinking block); a tool result message's on its last result. A tool's goes
+  on the tool. `tool_result_cache_type` marks the last tool result.
+- `withCacheHint()` derives ONE mark: on the last stable message (and,
+  separately, the last stable system prompt) before the first volatile one,
+  unless that block already carries a mark. A hint TTL over five minutes is
+  sent as `1h`; five minutes or less as the default.
+- Every mark in the request built is counted, stored content included.
+  Anthropic allows four, and longer TTLs must come first (tools, system,
+  messages, then the automatic mark). The automatic mark, then derived marks,
+  are dropped to fit; the caller's own marks never are. A request whose own
+  marks cannot all be sent is refused with `cache_breakpoint_conflict` before
+  anything is sent.
+- Tool output is data. A `cache_control` inside a tool-result block
+  (`tool_result`, or a server or MCP tool's `*_tool_result` in replayed stored
+  content) is stripped before the wire, never counted against the four and
+  never a refusal; the caller's stored content is not modified. A mark on the
+  tool-result block itself is kept only when you placed it (`cacheType` on a
+  tool result message, or `tool_result_cache_type`). A local tool's output is
+  sent as text, so a mark in it is never one.
+- Every mark dropped or stripped is reported before the request is sent: to
+  the provider's `onCacheMarksDropped` hook when set (one entry per mark),
+  else as process warnings with code `PRISM_CACHE_MARK_DROPPED`, one per
+  origin, location and reason with a `count`. Each names the origin
+  (`automatic`, `derived` or `tool_output`), the location
+  (`messages.1.content.1`; a stripped tool-output mark is named at its
+  tool-result block) and the reason.
+
+```ts
+Prism.text().using('anthropic', 'claude-sonnet-5-5', {
+  onCacheMarksDropped: (dropped) => metrics.count('cache_marks_dropped', dropped.length),
+});
+```
+- A mark Anthropic would refuse (anything but `{type: 'ephemeral'}` with an
+  optional `ttl` of `5m` or `1h`) is refused with `invalid_cache_control`.
+
+A system message may also go in the message list, where the provider takes
+one. Ask first: `provider.acceptsSystemMessagesInConversation(model)` (true on
+OpenAI and Mistral; on Anthropic, only on models that take a mid-conversation
+system message; false for any other provider). On Anthropic it must follow a
+user message and be last or be followed by an assistant message, so per-turn
+context goes AFTER the newest user message; anything else is refused with
+`misplaced_system_message`. It carries no cache mark, and `clearAt:
+'next_user_message'` sends it for one turn (its beta header is added for you).
+
+OpenAI takes `prompt_cache_key` (1 to 64 characters) and
+`prompt_cache_retention` (`in_memory` or `24h`) as provider options, Mistral
+takes `prompt_cache_key`; anything else is refused with
+`invalid_provider_option` before anything is sent. A cache key is a routing
+hint shared by every request that uses it, so never put a secret or a user
+identifier in one.
+
 ### OpenAI-compatible providers
 
 `configureProviders()` registers named OpenAI-compatible servers (vLLM, LM

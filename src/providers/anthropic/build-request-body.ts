@@ -5,7 +5,10 @@ import { isTruthyByReferenceRules } from '../../internal/filters.js';
 import { PrismError } from '../../errors.js';
 import type { StructuredRequest } from '../../structured/request.js';
 import type { TextRequest } from '../../text/request.js';
-import { mapMessages, mapSystem } from './maps/message-map.js';
+import { mapMessagesWithMarks, mapSystemWithMarks } from './maps/message-map.js';
+import { enforceCacheBreakpoints, warnDroppedCacheMarks } from './cache-control.js';
+import type { CacheMarkReport } from './cache-control.js';
+import { anthropicAcceptsSystemMessages } from './system-messages.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
 
@@ -33,10 +36,15 @@ const DEFAULT_THINKING_BUDGET = 1024;
  * What differs is `system`: it is a top-level field here, not a message, so
  * system prompts never enter `messages` at all.
  */
-export function buildRequestBody(request: TextRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET): JsonObject {
+export function buildRequestBody(request: TextRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET, report: CacheMarkReport = warnDroppedCacheMarks): JsonObject {
+  const system = mapSystemWithMarks(request.systemPrompts());
+  const mapped = mapMessagesWithMarks(request.messages(), {
+    systemInMessages: anthropicAcceptsSystemMessages(request.model()),
+    toolResultCacheType: request.providerOptions('tool_result_cache_type'),
+  });
   const body: JsonObject = {
     model: request.model(),
-    messages: mapMessages(request.messages()),
+    messages: mapped.items,
     max_tokens: request.maxTokens() ?? DEFAULT_MAX_TOKENS,
   };
 
@@ -44,7 +52,7 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
   const effort = request.providerOptions('effort');
 
   const optional: Record<string, JsonValue | null | undefined> = {
-    system: mapSystem(request.systemPrompts()),
+    system: system.system,
     temperature: request.temperature(),
     top_p: request.topP(),
     top_k: request.topK(),
@@ -55,23 +63,34 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
     thinking: resolveThinking(request, defaultThinkingBudget),
     metadata: request.providerOptions('metadata'),
     stop_sequences: request.providerOptions('stop_sequences'),
+    // The top-level automatic mark: Anthropic places it on the last block
+    // that can carry one. It takes one of the four breakpoints and is the
+    // first mark dropped when the request has too many.
+    cache_control: request.providerOptions('cache_control'),
     // `effort` is Prism's name for it; Anthropic reads it from output_config.
     // This port used to drop it while the reference sent it (G-57).
     output_config: isPresent(effort) ? { effort } : null,
   };
 
-  return { ...body, ...whereNotNull(optional) };
+  const built = { ...body, ...whereNotNull(optional) };
+  // Checked on the request BUILT: every mark in it, wherever it came from.
+  // What was dropped or stripped is reported before anything is sent; a
+  // drop nobody hears about is the silent rewrite this exists to prevent.
+  const dropped = enforceCacheBreakpoints(built, new Map([...system.origins, ...mapped.origins]));
+  if (dropped.length > 0) report(dropped);
+
+  return built;
 }
 
 /** Native JSON schema mode; unsupported modes are refused before transport. */
-export function buildStructuredBody(request: StructuredRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET): JsonObject {
+export function buildStructuredBody(request: StructuredRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET, report: CacheMarkReport = warnDroppedCacheMarks): JsonObject {
   if (isTruthyByReferenceRules(request.providerOptions('use_tool_calling'))) {
     throw PrismError.unsupportedProviderAction('Structured tool calling', 'Anthropic');
   }
   if (request.providerOptions('citations') === true) {
     throw PrismError.unsupportedProviderAction('Citations with native structured output', 'Anthropic');
   }
-  const body = buildRequestBody(request, defaultThinkingBudget);
+  const body = buildRequestBody(request, defaultThinkingBudget, report);
   return {
     ...body,
     output_config: {

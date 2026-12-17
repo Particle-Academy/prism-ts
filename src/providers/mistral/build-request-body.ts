@@ -5,6 +5,7 @@ import type { TextRequest } from '../../text/request.js';
 import { mapMessages } from './maps/message-map.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
+import { promptCacheKey } from '../support/prompt-cache.js';
 
 /**
  * Build the Mistral chat-completions request body.
@@ -30,6 +31,7 @@ export function buildRequestBody(request: TextRequest): JsonObject {
       temperature: request.temperature(),
       top_p: request.topP(),
       reasoning_effort: request.providerOptions('reasoning_effort'),
+      prompt_cache_key: promptCacheKey(request),
       tools: tools.length > 0 ? tools : null,
       tool_choice: tools.length > 0 ? mapToolChoice(request.toolChoice()) : null,
     } satisfies Record<string, JsonValue | null | undefined>),
@@ -70,6 +72,7 @@ export function buildStructuredBody(request: StructuredRequest): JsonObject {
       temperature: request.temperature(),
       top_p: request.topP(),
       reasoning_effort: request.providerOptions('reasoning_effort'),
+      prompt_cache_key: promptCacheKey(request),
     } satisfies Record<string, JsonValue | null | undefined>),
   };
 }

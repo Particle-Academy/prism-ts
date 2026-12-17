@@ -69,3 +69,17 @@ export enum StructuredMode {
   Json = 2,
   Structured = 3,
 }
+
+/**
+ * Whether a part of a request is the same on the next turn: the portable half
+ * of prompt caching, as in the reference. A provider that can act on it places
+ * its own breakpoint (Anthropic: after the last stable message before the
+ * first volatile one); one that cannot ignores it, and the bytes sent are the
+ * same either way.
+ */
+export enum CacheStability {
+  /** The same on the next turn: a manual, a system prompt, settled history. */
+  Stable = 'stable',
+  /** Different on the next turn: this turn's question, a timestamp, a search result. */
+  Volatile = 'volatile',
+}

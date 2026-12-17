@@ -1,8 +1,9 @@
 import type { JsonObject } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { ToolCall } from '../tool-call.js';
+import { MessageOptions } from './message-options.js';
 
-export class AssistantMessage {
+export class AssistantMessage extends MessageOptions {
   readonly type = 'assistant' as const;
 
   constructor(
@@ -16,7 +17,13 @@ export class AssistantMessage {
      * JSON instead.
      */
     readonly toolApprovalRequests: readonly JsonObject[] = [],
-  ) {}
+  ) {
+    super();
+  }
+
+  protected copy(): this {
+    return new AssistantMessage(this.content, this.toolCalls, this.additionalContent, this.toolApprovalRequests) as this;
+  }
 
   toObject(): JsonObject {
     return {

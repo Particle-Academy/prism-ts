@@ -5,6 +5,12 @@ import type { StructuredRequest } from '../../../structured/request.js';
 import type { TextRequest } from '../../../text/request.js';
 import { SystemMessage } from '../../../value-objects/messages/index.js';
 import { mapChatMessages, mapChatToolChoice, mapChatTools } from './maps.js';
+import { promptCacheKey, promptCacheRetention } from '../../support/prompt-cache.js';
+
+/** The prompt cache options, checked before anything is sent. */
+function promptCache(request: TextRequest): Record<string, string | null> {
+  return { prompt_cache_key: promptCacheKey(request), prompt_cache_retention: promptCacheRetention(request) };
+}
 
 /**
  * The three chat-completions bodies, ported from the reference's
@@ -27,6 +33,7 @@ export function buildChatTextBody(request: TextRequest): JsonObject {
     tools: mapChatTools(request.tools()),
     tool_choice: mapChatToolChoice(request.toolChoice()),
     verbosity: request.providerOptions('text_verbosity'),
+    ...promptCache(request),
   } satisfies Record<string, JsonValue | null | undefined>);
 }
 
@@ -46,6 +53,7 @@ export function buildChatStructuredBody(request: StructuredRequest): JsonObject 
       top_p: request.topP(),
       response_format: { type: 'json_object' },
       verbosity: request.providerOptions('text_verbosity'),
+      ...promptCache(request),
     } satisfies Record<string, JsonValue | null | undefined>),
   };
 }
@@ -62,6 +70,7 @@ export function buildChatStreamBody(request: TextRequest): JsonObject {
       top_p: request.topP(),
       tools: mapChatTools(request.tools()),
       tool_choice: mapChatToolChoice(request.toolChoice()),
+      ...promptCache(request),
     } satisfies Record<string, JsonValue | null | undefined>),
   };
 }

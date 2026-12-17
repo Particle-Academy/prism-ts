@@ -244,7 +244,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
       if (malformed !== null) malformedStored.set(out, malformed);
       return out;
     });
-    items.push(...replayed);
+    // One at a time: spreading a stored list (any length) into one call throws past ~150k.
+    for (const item of replayed) items.push(item);
     // The items are replayed as stored, but they need not hold every call of
     // the turn. Each call not among them goes after them, so every
     // function_call_output that follows has its function_call (G-416).

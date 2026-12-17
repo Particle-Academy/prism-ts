@@ -8,8 +8,9 @@ import type { MessagePart } from '../media/part.js';
 import { partFromObject } from '../media/part.js';
 import { Text } from '../media/text.js';
 import { Video } from '../media/video.js';
+import { MessageOptions } from './message-options.js';
 
-export class UserMessage {
+export class UserMessage extends MessageOptions {
   readonly type = 'user' as const;
 
   readonly content: string;
@@ -32,9 +33,15 @@ export class UserMessage {
     additionalContent: readonly MessagePart[] = [],
     additionalAttributes: Readonly<JsonObject> = {},
   ) {
+    super();
     this.content = content;
     this.additionalContent = [...additionalContent, new Text(content)];
     this.additionalAttributes = { ...additionalAttributes };
+  }
+
+  protected copy(): this {
+    // The constructor re-appends the turn's own text, so it comes back off.
+    return new UserMessage(this.content, this.additionalContent.slice(0, -1), this.additionalAttributes) as this;
   }
 
   /**
