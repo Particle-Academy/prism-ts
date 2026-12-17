@@ -63,7 +63,7 @@ function recording(reply: object): { transport: HttpTransport; streamTransport: 
   };
 }
 
-async function send(route: (typeof ROUTES)[number], messages: unknown[], mode: 'text' | 'stream', hook?: (dropped: readonly DroppedCacheMark[]) => void): Promise<unknown> {
+async function send(route: readonly [string, string, string, object], messages: unknown[], mode: 'text' | 'stream', hook?: (dropped: readonly DroppedCacheMark[]) => void): Promise<unknown> {
   const [, provider, model, reply] = route;
   const wire = recording(reply);
   const pending = Prism.text().using(provider, model, { apiKey: 'k', transport: wire.transport, streamTransport: wire.streamTransport }).withMessages(messages as never);
@@ -162,6 +162,10 @@ describe.each(['text', 'stream'] as const)('each tool result is read once per ca
 
     expect(reads).toBe(1);
     expect(heard).toHaveLength(1);
-    expect(JSON.stringify(body)).toContain(JSON.stringify(JSON.stringify({ n: 1 })).slice(1, -1));
+    // The one read, sent: as text where the provider sends output as text, as JSON where it does not.
+    const raw = JSON.stringify(body);
+    expect(raw.includes(JSON.stringify(JSON.stringify({ n: 1 })).slice(1, -1)) || raw.includes(JSON.stringify({ n: 1 }))).toBe(true);
+    expect(raw).not.toContain('"n":2');
+    expect(raw).not.toContain('n\\":2');
   });
 });
