@@ -606,3 +606,18 @@ describe('what a result answers', () => {
     }
   });
 });
+
+describe('a long conversation', () => {
+  it('mistral: an id every turn repeats is sent under a fresh id each time, in time linear in the turns', async () => {
+    const ids = Array.from({ length: 4000 }, () => ['0']);
+    const started = Date.now();
+    const { calls, error } = await send('mistral', turns(ids));
+
+    expect(error).toBeNull();
+    const wire = wireOf('mistral', calls[0]);
+    expect(new Set(wire.calls.map((call) => call.id)).size).toBe(4000);
+    expect(wire.results.map((result) => result.id)).toEqual(wire.calls.map((call) => call.id));
+    // Quadratic in the turns, this took well over the bound.
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+});
