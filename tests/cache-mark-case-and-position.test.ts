@@ -169,3 +169,62 @@ describe.each(['text', 'stream'] as const)('each tool result is read once per ca
     expect(raw).not.toContain('n\\":2');
   });
 });
+
+describe('a tool call block is never a tool result', () => {
+  it.each(['tool_use', 'server_tool_use', 'mcp_tool_use', 'odd_use'])('a %s keeps its input as stored, even with a tool_use_id', async (type) => {
+    const heard: DroppedCacheMark[] = [];
+    const input = { cache_control: { ...MARK }, Cache_Control: 1, q: [{ CACHE_CONTROL: 2 }] };
+    const sent = await replayed([{ type, id: 'use_1', tool_use_id: 'use_0', name: 'lookup', input, cache_control: { ...MARK } }], (dropped) => { heard.push(...dropped); });
+
+    expect(JSON.stringify(sent[0]!.input)).toBe(JSON.stringify(input));
+    expect('cache_control' in sent[0]!).toBe(false);
+    expect(heard).toEqual([]);
+  });
+});
+
+/** Every value in `value`, a JSON string decoded, depth first. */
+function valuesIn(value: unknown): unknown[] {
+  const found: unknown[] = [];
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    found.push(current);
+    if (typeof current === 'string' && (current.startsWith('{') || current.startsWith('['))) {
+      try { stack.push(JSON.parse(current)); } catch { /* text */ }
+    } else if (Array.isArray(current)) stack.push(...(current as unknown[]));
+    else if (typeof current === 'object' && current !== null) stack.push(...Object.values(current));
+  }
+  return found;
+}
+
+describe.each(['text', 'stream'] as const)('a second send of the same request (%s)', (mode) => {
+  it.each(ROUTES)('reads, strips and reports its tool output again (%s)', async (...route) => {
+    const [, provider, model, reply] = route;
+    const output: Record<string, unknown> = { v: 1 };
+    const heard: DroppedCacheMark[][] = [];
+    const wire = recording(reply);
+    const { resolveProvider } = await import('../src/index.js');
+    const config = { apiKey: 'k', transport: wire.transport, streamTransport: wire.streamTransport };
+    const request = Prism.text().using(provider, model, config).withMessages(answered(output) as never).toRequest();
+    request.reportCacheMarksTo((dropped) => { heard.push([...dropped]); });
+    const target = resolveProvider(provider, config);
+    const sendOnce = async (): Promise<unknown> => {
+      wire.requests.length = 0;
+      if (mode === 'text') await target.text(request);
+      else {
+        try { for await (const _event of target.stream(request)) { /* drained */ } } catch (error) { if ((error as { code?: string }).code === 'invalid_tool_output') throw error; }
+      }
+      expect(wire.requests).toHaveLength(1);
+      return JSON.parse(wire.requests[0]!.body!) as unknown;
+    };
+
+    await sendOnce();
+    output.v = 2;
+    output.CACHE_CONTROL = { ...MARK };
+    const second = await sendOnce();
+
+    expect(valuesIn(second).some((each) => typeof each === 'object' && each !== null && (each as { v?: unknown }).v === 2)).toBe(true);
+    expect(keysFoldingToTheMark(second)).toBe(0);
+    expect(JSON.stringify(heard)).toBe(JSON.stringify([[toolOutputMark('tool_result', 'call_1')]]));
+  });
+});
