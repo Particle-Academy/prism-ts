@@ -9,7 +9,9 @@ import {
   UserMessage,
 } from '../src/index.js';
 import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
-import { refuseAmbiguousStoredContent } from '../src/value-objects/messages/message-attributes.js';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { STRUCTURAL_KEYS, refuseAmbiguousStoredContent } from '../src/value-objects/messages/message-attributes.js';
 
 // The 30e9d74 audit (W1, W2): stored provider content is replayed with all its
 // keys, while the checks here read only the exact `id` / `call_id` / `type`.
@@ -253,4 +255,33 @@ describe('refuseAmbiguousStoredContent', () => {
     expect(() => refuseAmbiguousStoredContent([first, { type: 'tool_use', id: 'a', ID: 'b', name: 'T', input: {} }])).toThrow(PrismError);
     expect(() => refuseAmbiguousStoredContent([first, first, { type: 'ToolUse', id: 'a', name: 'T', input: {} }])).toThrow(PrismError);
   });
+});
+
+
+// One fixture, byte-identical in particle-academy/prism, prism-ts, prism-py and
+// prism-parity: the structural key set, the positions each language checks, and
+// the vectors, so the three cannot drift apart.
+describe('the shared stored-content key fixture', () => {
+  const bytes = readFileSync(new URL('./fixtures/stored-content-keys.json', import.meta.url));
+  const fixture = JSON.parse(bytes.toString('utf8')) as { structural: string[]; positions: Record<string, Record<string, string[]>>; vectors: Array<{ keys: string[]; refused: boolean; why: string }> };
+
+  it('is the pinned one', () => {
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe('5430d4b6288adb56917af4ee0795ad153f9cea67bd2da9e13344ab1bd160c0e5');
+  });
+
+  it('names the structural keys and the positions this port checks', () => {
+    expect([...STRUCTURAL_KEYS].sort()).toEqual([...fixture.structural].sort());
+    expect(fixture.positions.ts).toEqual({ anthropic: ['content_blocks', 'thinking_blocks'], openai: ['output_items'] });
+  });
+
+  for (const vector of fixture.vectors) {
+    it(`${vector.refused ? 'refuses' : 'sends'}: ${vector.why}`, () => {
+      const block: JsonObject = {};
+      for (const key of vector.keys) Object.defineProperty(block, key, { value: 'text', enumerable: true, writable: true, configurable: true });
+      if (!Object.prototype.hasOwnProperty.call(block, 'type')) block.type = 'text';
+      const run = (): void => { refuseAmbiguousStoredContent([block]); };
+      if (vector.refused) expect(run).toThrow(expect.objectContaining({ code: 'unreplayable_stored_content' }) as unknown as Error);
+      else expect(run).not.toThrow();
+    });
+  }
 });
