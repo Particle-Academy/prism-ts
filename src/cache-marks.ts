@@ -339,12 +339,15 @@ function scalar(value: unknown): unknown {
  * neither walked nor counted (a mark the cache API placed on the block); only
  * that exact key, never another case of it.
  *
+ * With `keepRootKey`, that key of `value` itself (a tool call's `input`) is
+ * kept as it is, neither walked nor counted.
+ *
  * @throws PrismError code `invalid_tool_output` when the output refers to
  *   itself or nests deeper than MAX_TOOL_OUTPUT_DEPTH, when it would be more
  *   than MAX_TOOL_OUTPUT_VALUES JSON values, or when it holds a number JSON
  *   cannot write (Infinity, NaN); each with particle-academy/prism's message.
  */
-export function withoutCacheMarks(value: unknown, removed: { count: number }, keepRootMark = false): JsonValue {
+export function withoutCacheMarks(value: unknown, removed: { count: number }, keepRootMark = false, keepRootKey?: string): JsonValue {
   const rootNode = asJson(value, '');
   if (!isContainer(rootNode)) return scalar(rootNode) as JsonValue;
 
@@ -363,6 +366,10 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }, ke
       const [key, child] = frame.entries[frame.at]!;
       frame.at += 1;
       const inObject = !Array.isArray(frame.out);
+      if (inObject && keepRootKey !== undefined && parents.length === 0 && key === keepRootKey) {
+        place(frame, key, child);
+        continue;
+      }
       if (inObject && isMarkKey(key)) {
         if (keepRootMark && parents.length === 0 && key === 'cache_control') place(frame, key, child);
         else frame.marks += 1;

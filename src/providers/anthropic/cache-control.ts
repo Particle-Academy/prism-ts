@@ -237,16 +237,22 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
  * Everything in one is tool output, so a stored block cannot pass a mark
  * through by naming its type something new.
  *
- * A tool CALL is never one, whatever it holds: a block whose type is
- * `tool_use` or ends in `_use` (`server_tool_use`, `mcp_tool_use`) keeps its
- * input exactly as stored, a `tool_use_id` beside it or not.
+ * A tool CALL (a type of `tool_use` or ending in `_use`, as
+ * `server_tool_use` and `mcp_tool_use`) is handled the same way, except
+ * that its `input` value is sent exactly as stored (see isToolCallBlock()):
+ * every other key of it is tool output.
  */
 function isToolResultBlock(block: JsonValue): block is JsonObject {
   if (!isJsonObject(block)) return false;
-  if (typeof block.type === 'string' && (block.type === 'tool_use' || block.type.endsWith('_use'))) return false;
+  if (isToolCallBlock(block)) return true;
   if (Object.prototype.hasOwnProperty.call(block, 'tool_use_id')) return true;
 
   return typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
+}
+
+/** A tool call: its type is `tool_use` or ends in `_use`. Only its `input` is exempt. */
+function isToolCallBlock(block: JsonObject): boolean {
+  return typeof block.type === 'string' && (block.type === 'tool_use' || block.type.endsWith('_use'));
 }
 
 /**
@@ -274,7 +280,7 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
       const removed = { count: 0 };
       // The whole block in one walk, as PHP strips it: its values are counted
       // against one limit, and a value it shares between keys is copied once.
-      const copy = withoutCacheMarks(block, removed, own) as JsonObject;
+      const copy = withoutCacheMarks(block, removed, own, isToolCallBlock(block) ? 'input' : undefined) as JsonObject;
       content[at] = copy;
       const origin = origins.get(block);
       if (origin !== undefined) origins.set(copy, origin);
