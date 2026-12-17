@@ -13,7 +13,7 @@ import {
   resolveProvider,
   toolOutputLine,
 } from '../src/index.js';
-import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
+import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message, ToolResultValue } from '../src/index.js';
 
 // G-391.2: tool output is DATA on every provider, not only Anthropic. A
 // gateway that speaks OpenAI's wire format (OpenRouter, Requesty) honours a
@@ -365,15 +365,39 @@ describe('a tool result is reported once', () => {
     expect(warnings).toEqual([phpLine(2, 'tool_result', 'call_7'), phpLine(2, 'tool_result', 'call_7')]);
   });
 
-  it('to the consumer\'s hook too, however often the same conversation is sent', async () => {
+  // "Once" is the LOG LINE's rule. A send's hook, and its request's list, are
+  // complete for that send however often the tool result was read before.
+  it('to the consumer\'s hook in full on every send, with one log line overall', async () => {
     const messages = answered(markedParts());
     const reports: DroppedCacheMark[][] = [];
     const { transport } = transportTo(CHAT_OK);
     const config = { apiKey: 'k', transport, onCacheMarksDropped: (dropped: readonly DroppedCacheMark[]) => { reports.push([...dropped]); } };
-    await Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(messages).asText();
-    await Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(messages).asText();
+    const warnings = await warningsDuring(async () => {
+      await Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(messages).asText();
+      await Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(messages).asText();
+    });
 
+    expect(reports).toEqual([toolOutput(5), toolOutput(5)]);
+    expect(warnings).toEqual([phpLine(5, 'tool_result', 'call_1')]);
+  });
+
+  it('to the consumer\'s hook in full when the messages were read before the send', async () => {
+    const messages = answered(markedParts());
+    const reports: DroppedCacheMark[][] = [];
+    const { transport, requests } = transportTo(CHAT_OK);
+    const config = { apiKey: 'k', transport, onCacheMarksDropped: (dropped: readonly DroppedCacheMark[]) => { reports.push([...dropped]); } };
+    const pending = Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(messages);
+    const warnings = await warningsDuring(async () => {
+      const read = pending.toRequest();
+      read.messages();
+      expect(read.droppedCacheMarks()).toEqual(toolOutput(5));
+      await pending.asText();
+    });
+
+    expect(requests).toHaveLength(1);
+    expect(markCount(String(requests[0]!.body))).toBe(0);
     expect(reports).toEqual([toolOutput(5)]);
+    expect(warnings).toEqual([phpLine(5, 'tool_result', 'call_1')]);
   });
 
   it('counts a null mark, as PHP does, and sends none', async () => {
@@ -548,5 +572,126 @@ describe('a lone surrogate in an id', () => {
     expect(requests).toHaveLength(0);
     expect(refused.map((error) => (error as { code?: string }).code)).toEqual(['invalid_tool_call_id', 'invalid_tool_call_id', 'invalid_tool_call_id']);
     expect(warnings).toEqual([phpLine(1, 'tool_result', 'a\uFFFDb'), phpLine(1, 'tool_result', 'a\uFFFDb'), phpLine(1, 'tool_result', 'a\uFFFD')]);
+  });
+});
+
+// Review a69e092 on b0a5abd: tool output that refers to itself, or nests
+// past PHP's 480 levels, is refused with invalid_tool_output before anything
+// is sent, as particle-academy/prism refuses it (ToolOutputMarks::MAX_DEPTH:
+// 480 nested containers go, 481 do not). A value shared by several references
+// is copied once per walk and stripped in every place it appears; one whose
+// sharing would expand the output far past what was walked is refused, since
+// it could not be encoded.
+type Shape = () => unknown;
+const CYCLES: ReadonlyArray<readonly [string, Shape]> = [
+  ['an object holding itself', () => { const v: Record<string, unknown> = { a: 1 }; v.self = v; return v; }],
+  ['an array holding itself', () => { const v: unknown[] = [1]; v.push(v); return v; }],
+  ['an object two levels down holding the top', () => { const v: { a: { b: Record<string, unknown> } } = { a: { b: {} } }; v.a.b.back = v; return v; }],
+  ['a toJSON that returns its own object', () => { const v: Record<string, unknown> = { a: 1 }; v.toJSON = () => ({ again: v }); return { wrapped: v }; }],
+];
+
+/** `levels` containers nested in one another: arrays, or objects whose toJSON is an array. */
+function nested(levels: number, viaToJson = false): unknown {
+  let value: unknown = 'leaf';
+  for (let level = 0; level < levels; level += 1) {
+    const inner = value;
+    value = viaToJson ? { toJSON: () => [inner] } : [inner];
+  }
+  return value;
+}
+
+async function sendOutput(output: unknown, mode: 'text' | 'stream', hook?: (dropped: readonly DroppedCacheMark[]) => void): Promise<{ error: unknown; requests: HttpRequest[] }> {
+  const requests: HttpRequest[] = [];
+  const transport: HttpTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, body: CHAT_OK, rawBody: JSON.stringify(CHAT_OK) });
+  };
+  const streamTransport: HttpStreamTransport = (request) => {
+    requests.push(request);
+    return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { /* an empty stream */ })() });
+  };
+  const config = { apiKey: 'k', transport, streamTransport, ...(hook === undefined ? {} : { onCacheMarksDropped: hook }) };
+  const pending = Prism.text().using('mistral', 'mistral-large-latest', config)
+    .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, output as ToolResultValue)])]);
+  try {
+    if (mode === 'text') await pending.asText();
+    else for await (const _event of pending.asStream()) { /* drained */ }
+  } catch (error) {
+    return { error, requests };
+  }
+  return { error: null, requests };
+}
+
+describe.each(['text', 'stream'] as const)('tool output that cannot be sent (%s)', (mode) => {
+  for (const [name, shape] of CYCLES) {
+    it(`refuses ${name} with invalid_tool_output, and sends nothing`, async () => {
+      const sent = await sendOutput(shape(), mode);
+
+      expect(sent.error).toMatchObject({ code: 'invalid_tool_output' });
+      expect(sent.requests).toHaveLength(0);
+    });
+  }
+
+  it('sends 480 nested levels, as PHP does', async () => {
+    const sent = await sendOutput(nested(480), mode);
+
+    expect(sent.error).toBeNull();
+    expect(sent.requests).toHaveLength(1);
+  });
+
+  it('refuses 481 nested levels with invalid_tool_output, as PHP does', async () => {
+    const sent = await sendOutput(nested(481), mode);
+
+    expect(sent.error).toMatchObject({ code: 'invalid_tool_output' });
+    expect(sent.requests).toHaveLength(0);
+  });
+
+  it('counts levels reached through toJSON: 480 go, 481 are refused', async () => {
+    expect((await sendOutput(nested(480, true), mode)).requests).toHaveLength(1);
+    const refused = await sendOutput(nested(481, true), mode);
+    expect(refused.error).toMatchObject({ code: 'invalid_tool_output' });
+    expect(refused.requests).toHaveLength(0);
+  });
+
+  it('refuses at once, in little memory, a 30-level value each level of which references the next twice', async () => {
+    let node: Record<string, unknown> = { cache_control: { type: 'ephemeral' } };
+    for (let level = 0; level < 30; level += 1) node = { l: node, r: node };
+    const started = Date.now();
+    const heap = process.memoryUsage().heapUsed;
+    const sent = await sendOutput(node, mode);
+
+    expect(sent.error).toMatchObject({ code: 'invalid_tool_output' });
+    expect(sent.requests).toHaveLength(0);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(process.memoryUsage().heapUsed - heap).toBeLessThan(64 * 1024 * 1024);
+  });
+
+  it('strips a mark in a value shared at different depths from every place it appears, counting it per place as PHP does', async () => {
+    const shared = { x: [1, 2], cache_control: { type: 'ephemeral' } };
+    const output = { a: shared, b: { c: [shared, { d: shared }] } };
+    const reports: DroppedCacheMark[][] = [];
+    const sent = await sendOutput(output, mode, (dropped) => { reports.push([...dropped]); });
+
+    expect(sent.error).toBeNull();
+    expect(markCount(String(sent.requests[0]!.body))).toBe(0);
+    expect(String(sent.requests[0]!.body).split('"x":[1,2]').length - 1).toBe(3);
+    expect(reports).toEqual([toolOutput(3)]);
+    expect(shared).toHaveProperty('cache_control');
+  });
+});
+
+describe('a shared value, read again', () => {
+  it('is copied afresh on every read: a mark added to it between reads is stripped and counted', () => {
+    const shared: Record<string, unknown> = { x: 1 };
+    const request = new TextRequest({ model: 'm', messages: answered({ a: shared, b: shared } as JsonObject) });
+    const first = (request.messages()[2] as ToolResultMessage).toolResults[0]!.result;
+    expect(request.droppedCacheMarks()).toEqual([]);
+
+    shared.cache_control = { type: 'ephemeral' };
+    const second = (request.messages()[2] as ToolResultMessage).toolResults[0]!.result;
+
+    expect(second).not.toBe(first);
+    expect(JSON.stringify(second)).not.toContain('cache_control');
+    expect(request.droppedCacheMarks()).toEqual(toolOutput(2));
   });
 });
