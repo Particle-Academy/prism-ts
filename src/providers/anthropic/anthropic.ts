@@ -16,6 +16,8 @@ import type { TextRequest } from '../../text/request.js';
 import type { TextResponse } from '../../text/response.js';
 import { Provider } from '../provider.js';
 import { buildRequestBody, buildStructuredBody } from './build-request-body.js';
+import { warnDroppedCacheMarks } from './cache-control.js';
+import type { CacheMarkReport } from './cache-control.js';
 import { anthropicAcceptsSystemMessages } from './system-messages.js';
 import { CLEAR_AT_BETA } from './maps/message-map.js';
 import { parseTextResponse } from './parse-response.js';
@@ -34,6 +36,12 @@ export interface AnthropicConfig {
   defaultThinkingBudget?: number | string | boolean | null;
   transport?: HttpTransport;
   streamTransport?: HttpStreamTransport;
+  /**
+   * Hears every cache mark a request dropped or stripped (a mark inside tool
+   * output among them), once per request, before it is sent. Unset, each one
+   * is a process warning with code `PRISM_CACHE_MARK_DROPPED`.
+   */
+  onCacheMarksDropped?: CacheMarkReport;
 }
 
 /** @internal Read by the registry's per-call url policy. */
@@ -73,6 +81,7 @@ export class Anthropic extends Provider {
   readonly betaFeatures: string | null;
 
   readonly defaultThinkingBudget: number;
+  readonly #reportDropped: CacheMarkReport;
 
   readonly #transport: HttpTransport;
 
@@ -88,12 +97,14 @@ export class Anthropic extends Provider {
     this.apiVersion = configuredString(config.apiVersion, 'ANTHROPIC_API_VERSION', DEFAULT_API_VERSION);
     this.betaFeatures = anthropicBeta(config.betaFeatures);
     this.defaultThinkingBudget = thinkingBudgetDefault(config.defaultThinkingBudget);
+    // Anything but a function (an untyped config) still reports, as warnings.
+    this.#reportDropped = typeof config.onCacheMarksDropped === 'function' ? config.onCacheMarksDropped : warnDroppedCacheMarks;
     this.#transport = config.transport ?? fetchTransport;
     this.#streamTransport = config.streamTransport ?? fetchStreamTransport;
   }
 
   override async text(request: TextRequest): Promise<TextResponse> {
-    return this.#send(request, buildRequestBody(request, this.defaultThinkingBudget));
+    return this.#send(request, buildRequestBody(request, this.defaultThinkingBudget, this.#reportDropped));
   }
 
   async #send(request: TextRequest, body: JsonObject): Promise<TextResponse> {
@@ -125,7 +136,7 @@ export class Anthropic extends Provider {
    * hallucinating.
    */
   override async *stream(request: TextRequest): AsyncGenerator<StreamEvent> {
-    const body = buildRequestBody(request, this.defaultThinkingBudget);
+    const body = buildRequestBody(request, this.defaultThinkingBudget, this.#reportDropped);
     const response = await this.#streamTransport({
       url: `${withoutTrailingSlashes(this.url)}/messages`,
       method: 'POST',
@@ -159,7 +170,7 @@ export class Anthropic extends Provider {
 
   /** Structured output through Anthropic's native output_config.format. */
   override async structured(request: StructuredRequest): Promise<StructuredResponse> {
-    return structuredFromTextResponse(await this.#send(request, buildStructuredBody(request, this.defaultThinkingBudget)), {
+    return structuredFromTextResponse(await this.#send(request, buildStructuredBody(request, this.defaultThinkingBudget, this.#reportDropped)), {
       nativeOutputFormat: true,
     });
   }

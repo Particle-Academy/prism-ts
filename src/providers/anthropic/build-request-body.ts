@@ -6,7 +6,8 @@ import { PrismError } from '../../errors.js';
 import type { StructuredRequest } from '../../structured/request.js';
 import type { TextRequest } from '../../text/request.js';
 import { mapMessagesWithMarks, mapSystemWithMarks } from './maps/message-map.js';
-import { enforceCacheBreakpoints } from './cache-control.js';
+import { enforceCacheBreakpoints, warnDroppedCacheMarks } from './cache-control.js';
+import type { CacheMarkReport } from './cache-control.js';
 import { anthropicAcceptsSystemMessages } from './system-messages.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
@@ -35,7 +36,7 @@ const DEFAULT_THINKING_BUDGET = 1024;
  * What differs is `system`: it is a top-level field here, not a message, so
  * system prompts never enter `messages` at all.
  */
-export function buildRequestBody(request: TextRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET): JsonObject {
+export function buildRequestBody(request: TextRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET, report: CacheMarkReport = warnDroppedCacheMarks): JsonObject {
   const system = mapSystemWithMarks(request.systemPrompts());
   const mapped = mapMessagesWithMarks(request.messages(), {
     systemInMessages: anthropicAcceptsSystemMessages(request.model()),
@@ -73,20 +74,23 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
 
   const built = { ...body, ...whereNotNull(optional) };
   // Checked on the request BUILT: every mark in it, wherever it came from.
-  enforceCacheBreakpoints(built, new Map([...system.origins, ...mapped.origins]));
+  // What was dropped or stripped is reported before anything is sent; a
+  // drop nobody hears about is the silent rewrite this exists to prevent.
+  const dropped = enforceCacheBreakpoints(built, new Map([...system.origins, ...mapped.origins]));
+  if (dropped.length > 0) report(dropped);
 
   return built;
 }
 
 /** Native JSON schema mode; unsupported modes are refused before transport. */
-export function buildStructuredBody(request: StructuredRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET): JsonObject {
+export function buildStructuredBody(request: StructuredRequest, defaultThinkingBudget = DEFAULT_THINKING_BUDGET, report: CacheMarkReport = warnDroppedCacheMarks): JsonObject {
   if (isTruthyByReferenceRules(request.providerOptions('use_tool_calling'))) {
     throw PrismError.unsupportedProviderAction('Structured tool calling', 'Anthropic');
   }
   if (request.providerOptions('citations') === true) {
     throw PrismError.unsupportedProviderAction('Citations with native structured output', 'Anthropic');
   }
-  const body = buildRequestBody(request, defaultThinkingBudget);
+  const body = buildRequestBody(request, defaultThinkingBudget, report);
   return {
     ...body,
     output_config: {

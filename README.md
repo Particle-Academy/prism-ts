@@ -274,6 +274,26 @@ On Anthropic:
   are dropped to fit; the caller's own marks never are. A request whose own
   marks cannot all be sent is refused with `cache_breakpoint_conflict` before
   anything is sent.
+- Tool output is data. A `cache_control` inside a tool-result block
+  (`tool_result`, or a server or MCP tool's `*_tool_result` in replayed stored
+  content) is stripped before the wire, never counted against the four and
+  never a refusal; the caller's stored content is not modified. A mark on the
+  tool-result block itself is kept only when you placed it (`cacheType` on a
+  tool result message, or `tool_result_cache_type`). A local tool's output is
+  sent as text, so a mark in it is never one.
+- Every mark dropped or stripped is reported before the request is sent: to
+  the provider's `onCacheMarksDropped` hook when set (one entry per mark),
+  else as process warnings with code `PRISM_CACHE_MARK_DROPPED`, one per
+  origin, location and reason with a `count`. Each names the origin
+  (`automatic`, `derived` or `tool_output`), the location
+  (`messages.1.content.1`; a stripped tool-output mark is named at its
+  tool-result block) and the reason.
+
+```ts
+Prism.text().using('anthropic', 'claude-sonnet-5-5', {
+  onCacheMarksDropped: (dropped) => metrics.count('cache_marks_dropped', dropped.length),
+});
+```
 - A mark Anthropic would refuse (anything but `{type: 'ephemeral'}` with an
   optional `ttl` of `5m` or `1h`) is refused with `invalid_cache_control`.
 

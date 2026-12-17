@@ -36,8 +36,44 @@ export type CacheMarkOrigin = 'explicit' | 'derived' | 'automatic';
  */
 export interface DroppedCacheMark {
   readonly origin: Exclude<CacheMarkOrigin, 'explicit'> | 'tool_output';
+  /**
+   * Where it was: `tools.2`, `system.0`, `messages.5.content.1` or
+   * `cache_control` (the top-level mark). A mark stripped from tool output is
+   * reported at the tool-result block that held it, however deep inside it was.
+   */
+  readonly location: string;
   readonly reason: 'breakpoint_limit' | 'ttl_order' | 'tool_output';
 }
+
+/**
+ * Receives what a request dropped, once per request and only when something
+ * was. This is how a stripped or dropped mark reaches the consumer: the
+ * Anthropic provider's `onCacheMarksDropped`, or a process warning when none
+ * is set.
+ */
+export type CacheMarkReport = (dropped: readonly DroppedCacheMark[]) => void;
+
+/** The process warning a dropped mark raises when the consumer set no report. */
+export const CACHE_MARK_DROPPED_WARNING = 'PRISM_CACHE_MARK_DROPPED';
+
+/**
+ * The report used when the consumer set none: one process warning per
+ * origin, location and reason, with how many marks it covers. Not one per
+ * mark: how many marks a tool's output carries is the tool's choice, and a
+ * warning per mark would let it flood the consumer's logs. Silent where there
+ * is no `process` (a browser), as the other warnings of this package are.
+ */
+export const warnDroppedCacheMarks: CacheMarkReport = (dropped) => {
+  const emit = (globalThis as { process?: { emitWarning?: (message: string, options: { type: string; code: string }) => void } }).process?.emitWarning;
+  const counts = new Map<string, number>();
+  for (const mark of dropped) {
+    const key = `origin=${mark.origin} location=${mark.location} reason=${mark.reason}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const [key, count] of counts) {
+    emit?.(`Anthropic cache marks dropped: ${key} count=${count}`, { type: 'PrismWarning', code: CACHE_MARK_DROPPED_WARNING });
+  }
+};
 
 /** Anything carrying provider options: a message or a tool. */
 interface CarriesProviderOptions {
@@ -111,6 +147,24 @@ interface Mark {
   readonly holder: JsonObject;
   readonly origin: CacheMarkOrigin;
   readonly rank: Rank;
+  readonly place: Place;
+}
+
+/**
+ * Where a value sits, as a link to its parent. A location string is built
+ * from it only for a mark that is reported, so walking deep content stays
+ * linear in its size rather than paying for a path at every level.
+ */
+interface Place {
+  readonly parent: Place | null;
+  readonly key: string;
+}
+
+function locationOf(place: Place): string {
+  const keys: string[] = [];
+  for (let at: Place | null = place; at !== null; at = at.parent) keys.push(at.key);
+
+  return keys.reverse().join('.');
 }
 
 /**
@@ -155,32 +209,49 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
   const stripped = stripToolOutputMarks(body, origins);
   const marks: Mark[] = [];
   const positions = blockPositions(body);
-  const collect = (value: JsonValue | undefined): void => {
-    if (Array.isArray(value)) { value.forEach(collect); return; }
-    if (!isJsonObject(value)) return;
-    for (const [key, child] of Object.entries(value)) {
-      if (key === 'input' || key === 'input_schema') continue;
-      if (key !== 'cache_control') { collect(child); continue; }
-      // A null mark is no mark. At a block position it is removed so that it
-      // never reaches the wire as null; deeper, it is left as stored.
-      if (child === null) { if (positions.has(value)) positions.get(value)!(); continue; }
-      if (positions.has(value)) checkShape(child);
-      marks.push({ holder: value, origin: origins.get(value) ?? 'explicit', rank: rankOf(child) });
+  // Iterative, in document order: replayed content is shaped by whoever
+  // produced it (a server or MCP tool's output among it), and a recursive
+  // walk let content nested deep enough exhaust the stack. A mark is an
+  // entry on the stack of its own, so it is met exactly where the recursive
+  // walk met it: after the subtrees of the keys before it.
+  type Visit = { mark: false; value: JsonValue | undefined; place: Place } | { mark: true; holder: JsonObject; control: JsonValue; place: Place };
+  for (const section of ['tools', 'system', 'messages'] as const) {
+    const stack: Visit[] = [{ mark: false, value: body[section], place: { parent: null, key: section } }];
+    while (stack.length > 0) {
+      const visit = stack.pop()!;
+      if (visit.mark) {
+        const { holder, control, place } = visit;
+        // A null mark is no mark. At a block position it is removed so that it
+        // never reaches the wire as null; deeper, it is left as stored.
+        if (control === null) { if (positions.has(holder)) positions.get(holder)!(); continue; }
+        if (positions.has(holder)) checkShape(control);
+        marks.push({ holder, origin: origins.get(holder) ?? 'explicit', rank: rankOf(control), place });
+        continue;
+      }
+      const { value, place } = visit;
+      if (Array.isArray(value)) {
+        for (let index = value.length - 1; index >= 0; index -= 1) stack.push({ mark: false, value: value[index], place: { parent: place, key: String(index) } });
+        continue;
+      }
+      if (!isJsonObject(value)) continue;
+      const children: Visit[] = [];
+      for (const [key, child] of Object.entries(value)) {
+        if (key === 'input' || key === 'input_schema') continue;
+        children.push(key === 'cache_control' ? { mark: true, holder: value, control: child, place } : { mark: false, value: child, place: { parent: place, key } });
+      }
+      for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]!);
     }
-  };
-  collect(body.tools);
-  collect(body.system);
-  collect(body.messages);
+  }
   if ('cache_control' in body) {
     checkShape(body.cache_control);
-    marks.push({ holder: body, origin: 'automatic', rank: rankOf(body.cache_control) });
+    marks.push({ holder: body, origin: 'automatic', rank: rankOf(body.cache_control), place: { parent: null, key: 'cache_control' } });
   }
 
   const dropped: DroppedCacheMark[] = [...stripped];
   const drop = (mark: Mark, reason: DroppedCacheMark['reason']): void => {
     marks.splice(marks.indexOf(mark), 1);
     delete mark.holder.cache_control;
-    dropped.push({ origin: mark.origin as DroppedCacheMark['origin'], reason });
+    dropped.push({ origin: mark.origin as DroppedCacheMark['origin'], location: locationOf(mark.place), reason });
   };
   const droppable = (mark: Mark): boolean => mark.origin !== 'explicit';
 
@@ -212,7 +283,6 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
   }
 }
 
-/** The first pair (a short mark, a later long one) in render order, or null. */
 /** A tool-result block: a client tool's (`tool_result`) or a server or MCP tool's (`*_tool_result`). */
 function isToolResultBlock(block: JsonValue): block is JsonObject {
   return isJsonObject(block) && typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
@@ -232,19 +302,22 @@ function isToolResultBlock(block: JsonValue): block is JsonObject {
 function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
   const stripped: DroppedCacheMark[] = [];
   // Both iterative: stored content nested deep must not exhaust the stack.
+  // Children are pushed one at a time, never spread into one call: a spread
+  // of a wide array (a tool returning ~150k items) exhausts the stack too.
   const holdsMark = (value: JsonValue): boolean => {
     const stack: JsonValue[] = [value];
     while (stack.length > 0) {
       const current = stack.pop()!;
-      if (Array.isArray(current)) stack.push(...current);
-      else if (isJsonObject(current)) {
+      if (Array.isArray(current)) {
+        for (const item of current) stack.push(item);
+      } else if (isJsonObject(current)) {
         if (current.cache_control !== undefined && current.cache_control !== null) return true;
-        stack.push(...Object.values(current));
+        for (const child of Object.values(current)) stack.push(child);
       }
     }
     return false;
   };
-  const clean = (value: JsonValue): JsonValue => {
+  const clean = (value: JsonValue, location: string): JsonValue => {
     const root: { value: JsonValue } = { value: null };
     const stack: Array<[JsonValue, (copy: JsonValue) => void]> = [[value, (copy) => { root.value = copy; }]];
     while (stack.length > 0) {
@@ -258,7 +331,7 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
         place(copy);
         for (const [key, child] of Object.entries(current)) {
           if (key === 'cache_control') {
-            if (child !== null) stripped.push({ origin: 'tool_output', reason: 'tool_output' });
+            if (child !== null) stripped.push({ origin: 'tool_output', location, reason: 'tool_output' });
             continue;
           }
           copy[key] = null;
@@ -270,19 +343,20 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
     }
     return root.value;
   };
-  for (const item of Array.isArray(body.messages) ? body.messages.filter(isJsonObject) : []) {
-    const content = item.content;
+  for (const [index, item] of (Array.isArray(body.messages) ? body.messages : []).entries()) {
+    const content = isJsonObject(item) ? item.content : undefined;
     if (!Array.isArray(content)) continue;
     for (const [at, block] of content.entries()) {
       if (!isToolResultBlock(block)) continue;
+      const location = `messages.${index}.content.${at}`;
       const own = origins.has(block) && 'cache_control' in block;
       const stripOwn = 'cache_control' in block && !own;
       if (!stripOwn && !Object.entries(block).some(([key, child]) => key !== 'cache_control' && holdsMark(child))) continue;
       const copy: JsonObject = {};
       for (const [key, child] of Object.entries(block)) {
         if (key === 'cache_control' && own) { copy[key] = child; continue; }
-        if (key === 'cache_control') { if (child !== null) stripped.push({ origin: 'tool_output', reason: 'tool_output' }); continue; }
-        copy[key] = clean(child);
+        if (key === 'cache_control') { if (child !== null) stripped.push({ origin: 'tool_output', location, reason: 'tool_output' }); continue; }
+        copy[key] = clean(child, location);
       }
       content[at] = copy;
       const origin = origins.get(block);
@@ -293,6 +367,7 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
   return stripped;
 }
 
+/** The first pair (a short mark, a later long one) in render order, or null. */
 function ttlInversion(marks: readonly Mark[]): [Mark, Mark] | null {
   const short = marks.findIndex((mark) => mark.rank === 'short');
   if (short === -1) return null;
