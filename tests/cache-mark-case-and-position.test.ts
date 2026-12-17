@@ -131,7 +131,8 @@ describe('a replayed tool result is known by its position', () => {
     ], (dropped) => { heard.push(...dropped); });
 
     expect(keysFoldingToTheMark(sent[1])).toBe(0);
-    expect(JSON.stringify(heard)).toBe(JSON.stringify([toolOutputMark('odd_result', 'srv_1'), toolOutputMark('odd_result', 'srv_1')]));
+    // Its own mark is tool output too: three marks, all reported.
+    expect(JSON.stringify(heard)).toBe(JSON.stringify(Array.from({ length: 3 }, () => toolOutputMark('odd_result', 'srv_1'))));
   });
 
   it('a block with neither loses only its own mark', async () => {

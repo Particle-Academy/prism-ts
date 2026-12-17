@@ -305,7 +305,9 @@ On Anthropic:
   type something new. A tool call (`tool_use`, or a type ending in `_use` such
   as `server_tool_use` and `mcp_tool_use`) has its `input` value sent exactly
   as stored; every other key of it is tool output, its marks stripped and
-  reported like a tool result's. Any other replayed block loses
+  reported like a tool result's. Marks are reported under the block's
+  `tool_use_id`, or its `id` when it has none, and a block that answers a call
+  has its own mark reported too. Any other replayed block loses
   only its own `cache_control`. Each tool result's output is read once per
   send: the body and the report are built from that one read, and sending the
   same request again reads, strips and reports it again. Replayed stored content

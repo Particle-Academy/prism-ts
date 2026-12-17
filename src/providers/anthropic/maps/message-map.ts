@@ -12,7 +12,7 @@ import { ToolCall } from '../../../value-objects/tool-call.js';
 import { replayedFrom } from '../../../cache-marks.js';
 import { CacheStability } from '../../../enums.js';
 import type { CacheMarkOrigin } from '../cache-control.js';
-import { UNCACHEABLE_TYPES, cacheControlOf, hintCacheControl, markFinalBlock } from '../cache-control.js';
+import { UNCACHEABLE_TYPES, answersACall, cacheControlOf, hintCacheControl, markFinalBlock } from '../cache-control.js';
 
 /** How a request's messages are mapped beyond the messages themselves. */
 export interface MessageMapOptions {
@@ -580,9 +580,13 @@ function describeMessage(message: unknown): string {
  * caching intent, so they go before the caller's `cacheType` is placed. ONLY
  * that key goes; every other field, a thinking block's signature among them,
  * stays as stored, key order included, as Anthropic refuses altered thinking.
+ *
+ * A block that answers a call (see answersACall()) keeps
+ * it here: its own mark is tool output, stripped and reported with the rest.
  */
 function withoutOwnMark<T extends JsonValue>(block: T): T {
   if (!isJsonObject(block) || !Object.prototype.hasOwnProperty.call(block, 'cache_control')) return block;
+  if (answersACall(block)) return block;
   const copy: JsonObject = {};
   for (const [key, value] of Object.entries(block)) {
     // Defined, not assigned: a key named `__proto__` stays a key.

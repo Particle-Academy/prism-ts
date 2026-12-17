@@ -244,7 +244,15 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
  */
 function isToolResultBlock(block: JsonValue): block is JsonObject {
   if (!isJsonObject(block)) return false;
-  if (isToolCallBlock(block)) return true;
+
+  return isToolCallBlock(block) || answersACall(block);
+}
+
+/**
+ * A block that answers a call: it holds a top-level `tool_use_id`, or its type
+ * is `tool_result` or ends in `_tool_result`. Its own mark is tool output too.
+ */
+export function answersACall(block: JsonObject): boolean {
   if (Object.prototype.hasOwnProperty.call(block, 'tool_use_id')) return true;
 
   return typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
@@ -285,7 +293,8 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
       const origin = origins.get(block);
       if (origin !== undefined) origins.set(copy, origin);
       const type = String(copy.type);
-      const id = idOf(copy.tool_use_id);
+      // Under its tool_use_id, else its id, as particle-academy/prism names it.
+      const id = idOf(copy.tool_use_id ?? copy.id);
       for (let mark = 0; mark < removed.count; mark += 1) stripped.push({ origin: 'tool_output', reason: 'tool_output', type, id, step: 0 });
       // The line is written where the marks are stripped, hook or not, as PHP
       // writes it: for a block replayed from a stored turn, once per turn,
