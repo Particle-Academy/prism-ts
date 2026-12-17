@@ -29,10 +29,14 @@ type Rank = 'short' | 'long' | 'unknown';
  */
 export type CacheMarkOrigin = 'explicit' | 'derived' | 'automatic';
 
-/** A mark dropped from the request, and why. */
+/**
+ * A mark dropped from the request, and why. `tool_output` is a mark that
+ * arrived inside what a tool returned: data, stripped before the wire and
+ * never counted against the four.
+ */
 export interface DroppedCacheMark {
-  readonly origin: Exclude<CacheMarkOrigin, 'explicit'>;
-  readonly reason: 'breakpoint_limit' | 'ttl_order';
+  readonly origin: Exclude<CacheMarkOrigin, 'explicit'> | 'tool_output';
+  readonly reason: 'breakpoint_limit' | 'ttl_order' | 'tool_output';
 }
 
 /** Anything carrying provider options: a message or a tool. */
@@ -134,9 +138,11 @@ interface Mark {
  *
  * Marks are found by walking the whole request, not by trusting how they were
  * placed, so a mark arriving in replayed stored content or in a user
- * message's attributes is counted like the rest. Only tool inputs and input
+ * message's attributes is counted like the rest. Tool inputs and input
  * schemas are not walked: they are data, where a key named `cache_control` is
- * a field.
+ * a field. Tool OUTPUT is data too: a mark inside a tool-result block is
+ * stripped before this walk and reported as `tool_output` (see
+ * stripToolOutputMarks()).
  *
  * `origins` names the derived marks; any other mark in the tools, system or
  * messages is explicit, and the top-level one is automatic.
@@ -144,7 +150,9 @@ interface Mark {
  * @throws PrismError code `invalid_cache_control`
  * @throws PrismError code `cache_breakpoint_conflict`
  */
-export function enforceCacheBreakpoints(body: JsonObject, origins: ReadonlyMap<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
+export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
+  const origins = new Map(placed);
+  const stripped = stripToolOutputMarks(body, origins);
   const marks: Mark[] = [];
   const positions = blockPositions(body);
   const collect = (value: JsonValue | undefined): void => {
@@ -168,7 +176,7 @@ export function enforceCacheBreakpoints(body: JsonObject, origins: ReadonlyMap<J
     marks.push({ holder: body, origin: 'automatic', rank: rankOf(body.cache_control) });
   }
 
-  const dropped: DroppedCacheMark[] = [];
+  const dropped: DroppedCacheMark[] = [...stripped];
   const drop = (mark: Mark, reason: DroppedCacheMark['reason']): void => {
     marks.splice(marks.indexOf(mark), 1);
     delete mark.holder.cache_control;
@@ -205,6 +213,86 @@ export function enforceCacheBreakpoints(body: JsonObject, origins: ReadonlyMap<J
 }
 
 /** The first pair (a short mark, a later long one) in render order, or null. */
+/** A tool-result block: a client tool's (`tool_result`) or a server or MCP tool's (`*_tool_result`). */
+function isToolResultBlock(block: JsonValue): block is JsonObject {
+  return isJsonObject(block) && typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
+}
+
+/**
+ * Tool output is DATA (G-391.2). Every `cache_control` inside a tool-result
+ * block of the messages is removed before the wire and reported as
+ * `tool_output`, never counted and never a refusal: what a tool returned
+ * cannot spend the caller's breakpoints or get a conversation refused. The
+ * block's OWN mark is kept only when the cache API placed it (it is in
+ * `origins`); one that arrived with stored content is stripped like the rest.
+ *
+ * The block is replaced in its content by a copy, deep below it, so a
+ * caller's stored block is never written to; a kept origin moves to the copy.
+ */
+function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
+  const stripped: DroppedCacheMark[] = [];
+  // Both iterative: stored content nested deep must not exhaust the stack.
+  const holdsMark = (value: JsonValue): boolean => {
+    const stack: JsonValue[] = [value];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (Array.isArray(current)) stack.push(...current);
+      else if (isJsonObject(current)) {
+        if (current.cache_control !== undefined && current.cache_control !== null) return true;
+        stack.push(...Object.values(current));
+      }
+    }
+    return false;
+  };
+  const clean = (value: JsonValue): JsonValue => {
+    const root: { value: JsonValue } = { value: null };
+    const stack: Array<[JsonValue, (copy: JsonValue) => void]> = [[value, (copy) => { root.value = copy; }]];
+    while (stack.length > 0) {
+      const [current, place] = stack.pop()!;
+      if (Array.isArray(current)) {
+        const items: JsonValue[] = new Array<JsonValue>(current.length).fill(null);
+        place(items);
+        for (const [index, item] of current.entries()) stack.push([item, (copy) => { items[index] = copy; }]);
+      } else if (isJsonObject(current)) {
+        const copy: JsonObject = {};
+        place(copy);
+        for (const [key, child] of Object.entries(current)) {
+          if (key === 'cache_control') {
+            if (child !== null) stripped.push({ origin: 'tool_output', reason: 'tool_output' });
+            continue;
+          }
+          copy[key] = null;
+          stack.push([child, (made) => { copy[key] = made; }]);
+        }
+      } else {
+        place(current);
+      }
+    }
+    return root.value;
+  };
+  for (const item of Array.isArray(body.messages) ? body.messages.filter(isJsonObject) : []) {
+    const content = item.content;
+    if (!Array.isArray(content)) continue;
+    for (const [at, block] of content.entries()) {
+      if (!isToolResultBlock(block)) continue;
+      const own = origins.has(block) && 'cache_control' in block;
+      const stripOwn = 'cache_control' in block && !own;
+      if (!stripOwn && !Object.entries(block).some(([key, child]) => key !== 'cache_control' && holdsMark(child))) continue;
+      const copy: JsonObject = {};
+      for (const [key, child] of Object.entries(block)) {
+        if (key === 'cache_control' && own) { copy[key] = child; continue; }
+        if (key === 'cache_control') { if (child !== null) stripped.push({ origin: 'tool_output', reason: 'tool_output' }); continue; }
+        copy[key] = clean(child);
+      }
+      content[at] = copy;
+      const origin = origins.get(block);
+      if (origin !== undefined) origins.set(copy, origin);
+    }
+  }
+
+  return stripped;
+}
+
 function ttlInversion(marks: readonly Mark[]): [Mark, Mark] | null {
   const short = marks.findIndex((mark) => mark.rank === 'short');
   if (short === -1) return null;

@@ -203,7 +203,9 @@ function endsInServerToolUse(item: JsonObject): boolean {
  *
  * A system message in the list carries no mark here.
  *
- * Returns the derived marks placed.
+ * Returns the marks placed here: the derived ones, and the explicit ones the
+ * cache API placed (so a tool-result block's own mark is known to be the
+ * caller's, not tool output's).
  */
 function placeMarks(
   messages: readonly Message[],
@@ -239,7 +241,12 @@ function placeMarks(
     if (message.type === 'system') continue;
     const blocks = contributed.get(index);
     const control = cacheControlOf(message);
-    if (blocks !== undefined && control !== null) mark(message.type === 'tool_result' ? blocks.slice(-1) : blocks, control);
+    if (blocks !== undefined && control !== null) {
+      // Recorded as placed through the cache API: on a tool-result block, the
+      // one place a mark is told apart from one inside tool output.
+      const copy = mark(message.type === 'tool_result' ? blocks.slice(-1) : blocks, control);
+      if (copy !== null) origins.set(copy, 'explicit');
+    }
   }
 
   const toolResultType = options.toolResultCacheType;
@@ -251,6 +258,7 @@ function placeMarks(
       const copy: JsonObject = { ...final, cache_control: { type: toolResultType } };
       content[content.length - 1] = copy;
       marked.set(final, copy);
+      origins.set(copy, 'explicit');
     }
   }
 
