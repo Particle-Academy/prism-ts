@@ -6,8 +6,10 @@ import {
   ToolResult,
   ToolResultMessage,
   UserMessage,
+  TextRequest,
   configureProviders,
   registeredProviders,
+  resolveProvider,
 } from '../src/index.js';
 import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
 
@@ -155,5 +157,52 @@ describe('every registered provider', () => {
       expect(sent.requests.length, key).toBe(1);
       expect(markCount(bodyOf(sent)), key).toBe(0);
     }
+  });
+});
+
+describe('a built request cannot be given tool output with marks afterwards', () => {
+  const markedResult = (): ToolResultMessage => new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, markedParts())]);
+
+  function mistral(): { provider: ReturnType<typeof resolveProvider>; requests: HttpRequest[] } {
+    const requests: HttpRequest[] = [];
+    const transport: HttpTransport = (request) => {
+      requests.push(request);
+      return Promise.resolve({ status: 200, headers: {}, body: CHAT_OK, rawBody: JSON.stringify(CHAT_OK) });
+    };
+    return { provider: resolveProvider('mistral', { apiKey: 'k', transport }), requests };
+  }
+
+  it('does not follow the caller\'s array: pushing a tool result onto it after the request read it sends no mark', async () => {
+    const list: Message[] = [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})])];
+    const request = new TextRequest({ model: 'mistral-large-latest', messages: list });
+    request.messages();
+    list.push(markedResult());
+
+    const { provider, requests } = mistral();
+    await provider.text(request).catch(() => undefined);
+
+    expect(requests).toHaveLength(1);
+    expect(markCount(String(requests[0]!.body))).toBe(0);
+  });
+
+  it('refuses a push onto the messages a request hands out', () => {
+    const request = Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k' })
+      .withMessages([new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})])])
+      .toRequest();
+
+    expect(() => (request.messages() as Message[]).push(markedResult())).toThrow(TypeError);
+    expect(request.messages()).toHaveLength(2);
+  });
+
+  it('strips a tool result added through addMessage(), after the messages were read', async () => {
+    const request = new TextRequest({ model: 'mistral-large-latest', messages: [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})])] });
+    request.messages();
+    request.addMessage(markedResult());
+
+    const { provider, requests } = mistral();
+    await provider.text(request);
+
+    expect(markCount(String(requests[0]!.body))).toBe(0);
+    expect(request.droppedCacheMarks()).toEqual(toolOutput(5, 'messages.2.tool_results.0'));
   });
 });
