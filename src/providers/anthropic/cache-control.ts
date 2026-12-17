@@ -236,7 +236,7 @@ function isToolResultBlock(block: JsonValue): block is JsonObject {
 }
 
 /**
- * Tool output is DATA (G-391.2). Every `cache_control` inside a tool-result
+ * Tool output is DATA. Every `cache_control` inside a tool-result
  * block of the messages is removed before the wire and reported as
  * `tool_output`, never counted and never a refusal: what a tool returned
  * cannot spend the caller's breakpoints or get a conversation refused. The

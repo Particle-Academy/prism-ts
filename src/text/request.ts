@@ -79,7 +79,7 @@ export class TextRequest {
     this.#systemPrompts = options.systemPrompts ?? [];
     this.#prompt = options.prompt ?? null;
     // A frozen copy: the caller's array cannot change this request after it
-    // is built, and the list handed out cannot be pushed onto (G-391.2).
+    // is built, and the list handed out cannot be pushed onto.
     this.#messages = Object.freeze([...(options.messages ?? [])]);
     this.#maxSteps = options.maxSteps ?? 1;
     this.#maxTokens = options.maxTokens ?? null;
@@ -112,7 +112,7 @@ export class TextRequest {
 
   /**
    * The messages, as every provider reads them: each tool result without the
-   * `cache_control` marks its output carried (G-391.2). Tool output is data on
+   * `cache_control` marks its output carried. Tool output is data on
    * every provider, so the strip happens here, where all of them read, rather
    * than in each provider's mapping; see droppedCacheMarks() for what went.
    *

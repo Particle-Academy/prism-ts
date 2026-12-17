@@ -387,7 +387,7 @@ export function reportOnce(owner: object, count: number, type: string, id: strin
  * The messages with every `cache_control` taken out of each tool result,
  * and what was taken.
  *
- * Tool output is DATA on every provider (G-391.2): a mark inside what a tool
+ * Tool output is DATA on every provider: a mark inside what a tool
  * returned cannot place a breakpoint, spend the caller's budget or get a
  * conversation refused. Some providers send a tool's result as text and some
  * as it was returned (Chat Completions, Mistral, and every gateway speaking

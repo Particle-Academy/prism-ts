@@ -16,7 +16,7 @@ import {
 import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message, ToolResultValue } from '../src/index.js';
 import { withoutCacheMarks } from '../src/cache-marks.js';
 
-// G-391.2: tool output is DATA on every provider, not only Anthropic. A
+// Tool output is DATA on every provider, not only Anthropic. A
 // gateway that speaks OpenAI's wire format (OpenRouter, Requesty) honours a
 // `cache_control` on a content part for an Anthropic model, and a Chat
 // Completions or Mistral tool message carries the tool's result as given. So
