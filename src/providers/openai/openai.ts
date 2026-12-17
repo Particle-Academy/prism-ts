@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { canonicalJson, isJsonObject } from '../../json.js';
 import type { JsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
+import type { CacheMarkReport } from '../../cache-marks.js';
 import type { StructuredRequest } from '../../structured/request.js';
 import type { StructuredResponse } from '../../structured/response.js';
 import { structuredFromTextResponse } from '../../structured/from-text.js';
@@ -92,6 +93,12 @@ export interface OpenAIConfig {
   transport?: HttpTransport;
   streamTransport?: HttpStreamTransport;
   binaryTransport?: HttpBinaryTransport;
+  /**
+   * Hears every cache mark a request dropped, before it is sent: a mark
+   * stripped from tool output among them. Unset, each is reported as a process
+   * warning with code `PRISM_CACHE_MARK_DROPPED`.
+   */
+  onCacheMarksDropped?: CacheMarkReport;
 }
 
 /** @internal Read by the registry's per-call url policy. */
@@ -130,6 +137,8 @@ export class OpenAI extends Provider {
 
   constructor(config: OpenAIConfig = {}) {
     super();
+    // Anything but a function (an untyped config) still reports, as warnings.
+    if (typeof config.onCacheMarksDropped === 'function') this.cacheMarkReport = config.onCacheMarksDropped;
 
     if (config.ignoreEnvironment === true) {
       if (typeof config.url !== 'string') {

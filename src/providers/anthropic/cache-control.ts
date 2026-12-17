@@ -2,6 +2,8 @@ import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { phpTrim } from '../../internal/php-trim.js';
+import { holdsCacheMark, withoutCacheMarks } from '../../cache-marks.js';
+import type { CacheMarkOrigin, DroppedCacheMark } from '../../cache-marks.js';
 
 /** Anthropic's limit on `cache_control` breakpoints in one request, the top-level automatic one included. */
 export const MAX_CACHE_BREAKPOINTS = 4;
@@ -15,66 +17,10 @@ export const UNCACHEABLE_TYPES: readonly string[] = ['thinking', 'redacted_think
 /** A mark's lifetime as the budget ranks it: 5m (or none) is short, 1h is long, anything else is not judged. */
 type Rank = 'short' | 'long' | 'unknown';
 
-/**
- * Where a mark came from, which decides whether it may be dropped:
- *
- *   - `explicit`: the caller placed it (a message's, system prompt's or tool's
- *     `cacheType`, `tool_result_cache_type`, or a mark already in replayed
- *     stored content). Never dropped: a request that cannot keep it is refused.
- *   - `derived`: placed here from a message's or system prompt's cache hint
- *     (`withCacheHint`).
- *   - `automatic`: the request's top-level `cache_control`.
- *
- * Derived and automatic marks are dropped first, so that the caller's own
- * marks are what decide whether a request can be sent.
- */
-export type CacheMarkOrigin = 'explicit' | 'derived' | 'automatic';
-
-/**
- * A mark dropped from the request, and why. `tool_output` is a mark that
- * arrived inside what a tool returned: data, stripped before the wire and
- * never counted against the four.
- */
-export interface DroppedCacheMark {
-  readonly origin: Exclude<CacheMarkOrigin, 'explicit'> | 'tool_output';
-  /**
-   * Where it was: `tools.2`, `system.0`, `messages.5.content.1` or
-   * `cache_control` (the top-level mark). A mark stripped from tool output is
-   * reported at the tool-result block that held it, however deep inside it was.
-   */
-  readonly location: string;
-  readonly reason: 'breakpoint_limit' | 'ttl_order' | 'tool_output';
-}
-
-/**
- * Receives what a request dropped, once per request and only when something
- * was. This is how a stripped or dropped mark reaches the consumer: the
- * Anthropic provider's `onCacheMarksDropped`, or a process warning when none
- * is set.
- */
-export type CacheMarkReport = (dropped: readonly DroppedCacheMark[]) => void;
-
-/** The process warning a dropped mark raises when the consumer set no report. */
-export const CACHE_MARK_DROPPED_WARNING = 'PRISM_CACHE_MARK_DROPPED';
-
-/**
- * The report used when the consumer set none: one process warning per
- * origin, location and reason, with how many marks it covers. Not one per
- * mark: how many marks a tool's output carries is the tool's choice, and a
- * warning per mark would let it flood the consumer's logs. Silent where there
- * is no `process` (a browser), as the other warnings of this package are.
- */
-export const warnDroppedCacheMarks: CacheMarkReport = (dropped) => {
-  const emit = (globalThis as { process?: { emitWarning?: (message: string, options: { type: string; code: string }) => void } }).process?.emitWarning;
-  const counts = new Map<string, number>();
-  for (const mark of dropped) {
-    const key = `origin=${mark.origin} location=${mark.location} reason=${mark.reason}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  for (const [key, count] of counts) {
-    emit?.(`Anthropic cache marks dropped: ${key} count=${count}`, { type: 'PrismWarning', code: CACHE_MARK_DROPPED_WARNING });
-  }
-};
+// The mark vocabulary is shared by every provider (tool output is data on all
+// of them); re-exported here for the Anthropic modules and earlier imports.
+export type { CacheMarkOrigin, CacheMarkReport, DroppedCacheMark } from '../../cache-marks.js';
+export { CACHE_MARK_DROPPED_WARNING, warnDroppedCacheMarks } from '../../cache-marks.js';
 
 /** Anything carrying provider options: a message or a tool. */
 interface CarriesProviderOptions {
@@ -301,48 +247,9 @@ function isToolResultBlock(block: JsonValue): block is JsonObject {
  */
 function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
   const stripped: DroppedCacheMark[] = [];
-  // Both iterative: stored content nested deep must not exhaust the stack.
-  // Children are pushed one at a time, never spread into one call: a spread
-  // of a wide array (a tool returning ~150k items) exhausts the stack too.
-  const holdsMark = (value: JsonValue): boolean => {
-    const stack: JsonValue[] = [value];
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      if (Array.isArray(current)) {
-        for (const item of current) stack.push(item);
-      } else if (isJsonObject(current)) {
-        if (current.cache_control !== undefined && current.cache_control !== null) return true;
-        for (const child of Object.values(current)) stack.push(child);
-      }
-    }
-    return false;
-  };
-  const clean = (value: JsonValue, location: string): JsonValue => {
-    const root: { value: JsonValue } = { value: null };
-    const stack: Array<[JsonValue, (copy: JsonValue) => void]> = [[value, (copy) => { root.value = copy; }]];
-    while (stack.length > 0) {
-      const [current, place] = stack.pop()!;
-      if (Array.isArray(current)) {
-        const items: JsonValue[] = new Array<JsonValue>(current.length).fill(null);
-        place(items);
-        for (const [index, item] of current.entries()) stack.push([item, (copy) => { items[index] = copy; }]);
-      } else if (isJsonObject(current)) {
-        const copy: JsonObject = {};
-        place(copy);
-        for (const [key, child] of Object.entries(current)) {
-          if (key === 'cache_control') {
-            if (child !== null) stripped.push({ origin: 'tool_output', location, reason: 'tool_output' });
-            continue;
-          }
-          copy[key] = null;
-          stack.push([child, (made) => { copy[key] = made; }]);
-        }
-      } else {
-        place(current);
-      }
-    }
-    return root.value;
-  };
+  // Shared with every provider's tool-output strip: iterative, never spreads.
+  const holdsMark = holdsCacheMark;
+  const clean = (value: JsonValue, location: string): JsonValue => withoutCacheMarks(value, location, stripped);
   for (const [index, item] of (Array.isArray(body.messages) ? body.messages : []).entries()) {
     const content = isJsonObject(item) ? item.content : undefined;
     if (!Array.isArray(content)) continue;

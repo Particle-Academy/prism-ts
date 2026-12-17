@@ -44,7 +44,7 @@ const ENTRY_KEYS = new Set(['driver', 'url', 'apiKey', 'apiFormat', 'organizatio
 type CredentialKey = 'apiKey' | 'organization' | 'project';
 
 /** The per-call settings a compatible provider takes from `using(name, model, config)`. */
-const PER_CALL_PASSTHROUGH = ['transport', 'streamTransport', 'binaryTransport'] as const;
+const PER_CALL_PASSTHROUGH = ['transport', 'streamTransport', 'binaryTransport', 'onCacheMarksDropped'] as const;
 
 /**
  * Register named OpenAI-compatible providers, then reach them with

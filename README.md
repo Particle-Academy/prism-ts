@@ -274,20 +274,26 @@ On Anthropic:
   are dropped to fit; the caller's own marks never are. A request whose own
   marks cannot all be sent is refused with `cache_breakpoint_conflict` before
   anything is sent.
-- Tool output is data. A `cache_control` inside a tool-result block
-  (`tool_result`, or a server or MCP tool's `*_tool_result` in replayed stored
-  content) is stripped before the wire, never counted against the four and
-  never a refusal; the caller's stored content is not modified. A mark on the
-  tool-result block itself is kept only when you placed it (`cacheType` on a
-  tool result message, or `tool_result_cache_type`). A local tool's output is
-  sent as text, so a mark in it is never one.
+- Tool output is data, on EVERY provider. A `cache_control` anywhere in a
+  tool result is stripped before any provider maps the request
+  (`TextRequest.messages()`), so Chat Completions, Mistral and every gateway
+  speaking their format (OpenRouter, Requesty, any `configureProviders()`
+  entry), which send a tool's result as returned, never pass one on; a
+  provider registered later reads the same messages. On Anthropic a
+  `cache_control` inside a replayed `*_tool_result` block is stripped too.
+  None is counted against the four or refused, and the caller's messages are
+  not modified. A mark on the tool result itself is kept only when you placed
+  it through the cache API (`cacheType` on a tool result message, or
+  `tool_result_cache_type`, on Anthropic).
 - Every mark dropped or stripped is reported before the request is sent: to
-  the provider's `onCacheMarksDropped` hook when set (one entry per mark),
-  else as process warnings with code `PRISM_CACHE_MARK_DROPPED`, one per
-  origin, location and reason with a `count`. Each names the origin
-  (`automatic`, `derived` or `tool_output`), the location
-  (`messages.1.content.1`; a stripped tool-output mark is named at its
-  tool-result block) and the reason.
+  the provider's `onCacheMarksDropped` hook when set (Anthropic, OpenAI,
+  Mistral, and per call on a compatible provider; one entry per mark), else
+  as process warnings with code `PRISM_CACHE_MARK_DROPPED`, one per origin,
+  location and reason with a `count`. Each names the origin (`automatic`,
+  `derived` or `tool_output`), the location (`messages.2.tool_results.0` for
+  a tool result, `messages.1.content.1` for a replayed block) and the reason.
+  Marks stripped from tool results and breakpoints the budget dropped may
+  arrive in separate calls.
 
 ```ts
 Prism.text().using('anthropic', 'claude-sonnet-5-5', {

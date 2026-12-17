@@ -3,6 +3,8 @@ import { getByPath } from '../json.js';
 import { ToolChoice } from '../enums.js';
 import type { Tool } from '../tool.js';
 import type { Message } from '../value-objects/messages/index.js';
+import { withoutToolOutputMarks } from '../cache-marks.js';
+import type { DroppedCacheMark } from '../cache-marks.js';
 import type { SystemMessage } from '../value-objects/messages/index.js';
 import type { ProviderTool } from '../value-objects/provider-tool.js';
 
@@ -43,6 +45,9 @@ export class TextRequest {
   readonly #prompt: string | null;
 
   #messages: readonly Message[];
+
+  /** The messages as providers read them (tool output without cache marks), computed once per message list. */
+  #prepared: { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } | null = null;
 
   readonly #maxSteps: number;
 
@@ -101,8 +106,25 @@ export class TextRequest {
     return this.#prompt;
   }
 
+  /**
+   * The messages, as every provider reads them: each tool result without the
+   * `cache_control` marks its output carried (G-391.2). Tool output is data on
+   * every provider, so the strip happens here, where all of them read, rather
+   * than in each provider's mapping; see droppedCacheMarks() for what went.
+   */
   messages(): readonly Message[] {
-    return this.#messages;
+    return this.#prepare().messages;
+  }
+
+  /** The marks messages() took out of tool output, as `tool_output` drops. */
+  droppedCacheMarks(): readonly DroppedCacheMark[] {
+    return this.#prepare().dropped;
+  }
+
+  #prepare(): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
+    this.#prepared ??= withoutToolOutputMarks(this.#messages);
+
+    return this.#prepared;
   }
 
   maxSteps(): number {
@@ -159,12 +181,14 @@ export class TextRequest {
 
   addMessage(message: Message): this {
     this.#messages = [...this.#messages, message];
+    this.#prepared = null;
 
     return this;
   }
 
   setMessages(messages: readonly Message[]): this {
     this.#messages = messages;
+    this.#prepared = null;
 
     return this;
   }

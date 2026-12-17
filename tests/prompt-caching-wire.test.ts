@@ -590,7 +590,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
     system: [new SystemMessage('s').withProviderOptions(ephemeral())],
   });
 
-  it('sends a local tool\'s returned cache_control as text, never as a breakpoint, beside four caller marks', async () => {
+  it('sends a local tool\'s returned cache_control from its output, never a breakpoint, beside four caller marks', async () => {
     const output = { rows: fiveMarks(), cache_control: { type: 'ephemeral' } };
     const messages = [
       marked('q'),
@@ -604,7 +604,9 @@ describe('G-391.2 cache marks in tool output are data', () => {
     expect(marksOf(result.body)).toHaveLength(4);
     const block = ((result.body.messages as JsonObject[])[2]!.content as JsonObject[])[0]!;
     expect(typeof block.content).toBe('string');
-    expect(String(block.content)).toContain('cache_control');
+    // Stripped on every provider before mapping, so not even as text.
+    expect(String(block.content)).not.toContain('cache_control');
+    expect(String(block.content)).toContain('https://example.test/4');
   });
 
   it('strips five marks nested in replayed server tool output, sends the request, and leaves the caller\'s stored content untouched', async () => {
@@ -701,7 +703,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
       expectSentClean(result);
       const ours = warned.mock.calls.filter((call) => JSON.stringify(call[1]).includes('PRISM_CACHE_MARK_DROPPED'));
       // One warning for the five: a tool chooses how many marks it returns, and must not choose how many log lines.
-      expect(ours.map((call) => String(call[0]))).toEqual(['Anthropic cache marks dropped: origin=tool_output location=messages.1.content.1 reason=tool_output count=5']);
+      expect(ours.map((call) => String(call[0]))).toEqual(['Prism cache marks dropped: origin=tool_output location=messages.1.content.1 reason=tool_output count=5']);
     } finally {
       warned.mockRestore();
     }

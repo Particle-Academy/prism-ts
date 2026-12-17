@@ -249,11 +249,18 @@ export class TextPendingRequest {
    * the callers who do not need it.
    */
   asStream(): AsyncGenerator<StreamEvent> {
-    return this.provider().stream(this.toRequest());
+    const request = this.toRequest();
+    // Before anything is sent, on every provider: what came out of tool output.
+    this.provider().reportCacheMarksDropped(request.droppedCacheMarks());
+
+    return this.provider().stream(request);
   }
 
   async asText(callback?: TextResponseCallback): Promise<TextResponse> {
-    const response = await this.provider().text(this.toRequest());
+    const request = this.toRequest();
+    // Before anything is sent, on every provider: what came out of tool output.
+    this.provider().reportCacheMarksDropped(request.droppedCacheMarks());
+    const response = await this.provider().text(request);
 
     if (callback !== undefined) {
       await callback(this, response);

@@ -1,4 +1,6 @@
 import { PrismError } from '../errors.js';
+import { warnDroppedCacheMarks } from '../cache-marks.js';
+import type { CacheMarkReport, DroppedCacheMark } from '../cache-marks.js';
 import type { TextRequest } from '../text/request.js';
 import type { TextResponse } from '../text/response.js';
 import type { EmbeddingsRequest } from '../embeddings/request.js';
@@ -45,6 +47,23 @@ import type { StructuredResponse } from '../structured/response.js';
 export abstract class Provider {
   /** The name that appears in `unsupported_provider_action` failures. */
   abstract readonly providerName: string;
+
+  /**
+   * Where this provider reports the cache marks a request dropped. A provider
+   * that takes an `onCacheMarksDropped` config sets it; otherwise each drop is
+   * a process warning.
+   */
+  protected cacheMarkReport: CacheMarkReport = warnDroppedCacheMarks;
+
+  /**
+   * Report what a request dropped, when it dropped anything. Called for every
+   * provider before a request is sent, with the marks stripped from its tool
+   * output (TextRequest.droppedCacheMarks()), so a provider added later
+   * reports them too.
+   */
+  reportCacheMarksDropped(dropped: readonly DroppedCacheMark[]): void {
+    if (dropped.length > 0) this.cacheMarkReport(dropped);
+  }
 
   /**
    * Whether `model` takes a system message in the message list (not only as a
