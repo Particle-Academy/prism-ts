@@ -389,6 +389,23 @@ describe('the core wire-id vectors', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('anthropic: two server tool uses under one id in one stored turn are sent under ids of their own', async () => {
+    const { calls, error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { content_blocks: [
+        { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'a' } },
+        { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'b' } },
+      ] }),
+      new UserMessage('thanks'),
+    ]);
+
+    expect(error).toBeNull();
+    const body = JSON.parse(String(calls[0]?.body)) as { messages: { content: JsonObject[] | string }[] };
+    const ids = body.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+      .filter((block) => block.type === 'server_tool_use').map((block) => block.id);
+    expect(ids).toEqual(['srvtoolu_1', 'srvtoolu_1_1']);
+  });
+
   it('openai: a result naming no call, with neither an id nor a result id, is refused as having no usable id, sending nothing', async () => {
     const { calls, error } = await send('openai', [new UserMessage('go'), new ToolResultMessage([new ToolResult('', 'probe', {}, 'ok')])]);
 
