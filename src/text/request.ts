@@ -35,6 +35,9 @@ export interface TextRequestOptions {
  * reference exactly, and so `messages()` can stay a method while `addMessage()`
  * mutates the list beneath it.
  */
+/** Starts a send of a request; see TextRequest[ENTER_SEND](). Internal: not exported from the package. */
+export const ENTER_SEND: unique symbol = Symbol('prism.enterSend');
+
 export class TextRequest {
   readonly #model: string;
 
@@ -56,10 +59,12 @@ export class TextRequest {
   #held: DroppedCacheMark[] | null = null;
   /** Everything this request's call has reported. */
   #delivered: readonly DroppedCacheMark[] = [];
-  /** Whether a call has started (reportCacheMarksTo()): its first read is then its only one. */
+  /** Whether a send has started (a provider called with this request): its first read is then its only one. */
   #callStarted = false;
-  /** The call's one read of the messages, shared by the body, the report and every later read. */
+  /** The send's one read of the messages, shared by the body, the report and every later read. */
   #callRead: { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } | null = null;
+  /** How many provider calls with this request are in progress; a send made inside another is part of it. */
+  #sendDepth = 0;
 
   readonly #maxTokens: number | null;
 
@@ -193,10 +198,33 @@ export class TextRequest {
     this.#reported = false;
     this.#held = null;
     this.#delivered = [];
-    this.#callStarted = true;
-    this.#callRead = null;
 
     return this;
+  }
+
+  /**
+   * A provider starts sending this request (see Provider): returns the
+   * function that ends it. The outermost send reads the messages afresh, and
+   * its first read is its only one (the body, the report and any later read
+   * in the send share it); the report hears this send's marks. Not for
+   * callers: providers call it.
+   */
+  [ENTER_SEND](): () => void {
+    if (this.#sendDepth === 0) {
+      this.#callStarted = true;
+      this.#callRead = null;
+      this.#reported = false;
+      this.#held = null;
+      this.#delivered = [];
+    }
+    this.#sendDepth += 1;
+    let ended = false;
+
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.#sendDepth -= 1;
+    };
   }
 
   // Stripped on every read, never cached: the list is a frozen copy, but the
@@ -204,10 +232,11 @@ export class TextRequest {
   // written into it after the build must be stripped too. Reading is where the
   // wire body comes from, so it is where the strip has to happen.
   //
-  // Within a call (once reportCacheMarksTo() has run), the first read that
-  // logs is the call's only one: the body, the report and any later read
-  // share it, so each tool result's output is read once per call and the
-  // report names exactly what the body was built without. The copy shared is
+  // Within a send (once a provider was called with this request), the first
+  // read that logs is the send's only one: the body, the report and any later
+  // read share it, so each tool result's output is read once per send and the
+  // report names exactly what the body was built without. The next send reads
+  // again. The copy shared is
   // plain, so nothing written into the output after it can reach the wire.
   #prepare(log: boolean): { messages: readonly Message[]; dropped: readonly DroppedCacheMark[] } {
     if (this.#callRead !== null) return this.#callRead;

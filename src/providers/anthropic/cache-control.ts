@@ -236,9 +236,14 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
  * type), or one whose type is `tool_result` or ends in `_tool_result`.
  * Everything in one is tool output, so a stored block cannot pass a mark
  * through by naming its type something new.
+ *
+ * A tool CALL is never one, whatever it holds: a block whose type is
+ * `tool_use` or ends in `_use` (`server_tool_use`, `mcp_tool_use`) keeps its
+ * input exactly as stored, a `tool_use_id` beside it or not.
  */
 function isToolResultBlock(block: JsonValue): block is JsonObject {
   if (!isJsonObject(block)) return false;
+  if (typeof block.type === 'string' && (block.type === 'tool_use' || block.type.endsWith('_use'))) return false;
   if (Object.prototype.hasOwnProperty.call(block, 'tool_use_id')) return true;
 
   return typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));

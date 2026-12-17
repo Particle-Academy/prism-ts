@@ -1,6 +1,7 @@
 import { PrismError } from '../errors.js';
 import { warnDroppedCacheMarks, withSteps } from '../cache-marks.js';
 import type { CacheMarkReport, DroppedCacheMarkInput } from '../cache-marks.js';
+import { ENTER_SEND } from '../text/request.js';
 import type { TextRequest } from '../text/request.js';
 import type { TextResponse } from '../text/response.js';
 import type { EmbeddingsRequest } from '../embeddings/request.js';
@@ -47,6 +48,33 @@ import type { StructuredResponse } from '../structured/response.js';
 export abstract class Provider {
   /** The name that appears in `unsupported_provider_action` failures. */
   abstract readonly providerName: string;
+
+  /**
+   * Every provider, a later one included, starts a send the same way: each
+   * outermost text(), stream() or structured() call is one send of its
+   * request, whose messages are read once for it (the body and the
+   * dropped-marks report share that read) and read again by the next send.
+   */
+  constructor() {
+    for (const name of ['text', 'stream', 'structured'] as const) {
+      const method = this[name] as (request: TextRequest) => unknown;
+      const sending = (request: TextRequest): unknown => {
+        const enter = (request as Partial<Record<typeof ENTER_SEND, () => () => void>>)[ENTER_SEND];
+        if (typeof enter !== 'function') return method.call(this, request);
+        const end = enter.call(request);
+        try {
+          const result = method.call(this, request);
+          if (result instanceof Promise) return result.finally(end);
+          end();
+          return result;
+        } catch (error) {
+          end();
+          throw error;
+        }
+      };
+      Object.defineProperty(this, name, { value: sending, writable: true, configurable: true, enumerable: false });
+    }
+  }
 
   /**
    * Where this provider reports the cache marks a request dropped. A provider

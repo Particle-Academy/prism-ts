@@ -302,10 +302,12 @@ On Anthropic:
   is data. A replayed Anthropic block is a tool result when it holds a
   top-level `tool_use_id`, or its type is `tool_result` or ends in
   `_tool_result`, so a stored block cannot carry a mark through by naming its
-  type something new; any other replayed block loses only its own
-  `cache_control`, and the input of a `tool_use`, `server_tool_use` or
-  `mcp_tool_use` is sent as stored. Each tool result's output is read once per
-  call: the body and the report are built from that one read. Replayed stored content
+  type something new. A tool call (`tool_use`, or a type ending in `_use` such
+  as `server_tool_use` and `mcp_tool_use`) is never a tool result, even with a
+  `tool_use_id`: its input is sent as stored. Any other replayed block loses
+  only its own `cache_control`. Each tool result's output is read once per
+  send: the body and the report are built from that one read, and sending the
+  same request again reads, strips and reports it again. Replayed stored content
   (Anthropic `content_blocks` and `thinking_blocks`, OpenAI `output_items`)
   whose `type` is not one plain lower-case name, or that holds a key with a
   non-ASCII code point, two keys equal once A-Z alone is lower-cased, or a
