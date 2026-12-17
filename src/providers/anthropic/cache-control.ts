@@ -2,7 +2,7 @@ import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { phpTrim } from '../../internal/php-trim.js';
-import { logToolOutputMarks, withoutCacheMarks } from '../../cache-marks.js';
+import { carryReplayOwner, logToolOutputMarks, replayOwnerOf, reportOnce, withoutCacheMarks } from '../../cache-marks.js';
 import type { CacheMarkOrigin, DroppedBreakpoint, DroppedCacheMark, StrippedToolOutputMark } from '../../cache-marks.js';
 
 /** Anthropic's limit on `cache_control` breakpoints in one request, the top-level automatic one included. */
@@ -81,6 +81,7 @@ export function markFinalBlock(blocks: JsonValue[], control: JsonObject, candida
     const at = blocks.indexOf(block);
     if (at === -1) continue;
     const marked: JsonObject = { ...block, cache_control: { ...control } };
+    carryReplayOwner(marked, block);
     blocks[at] = marked;
 
     return marked;
@@ -266,8 +267,12 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
       const type = String(copy.type);
       const id = idOf(copy.tool_use_id);
       for (let mark = 0; mark < removed.count; mark += 1) stripped.push({ origin: 'tool_output', reason: 'tool_output', type, id });
-      // The line is written where the marks are stripped, hook or not, as PHP writes it.
-      logToolOutputMarks(removed.count, type, id);
+      // The line is written where the marks are stripped, hook or not, as PHP
+      // writes it: for a block replayed from a stored turn, once per turn,
+      // type and id, however often the turn is sent (PHP's reportOnce).
+      const owner = replayOwnerOf(block);
+      if (owner === undefined) logToolOutputMarks(removed.count, type, id);
+      else reportOnce(owner, removed.count, type, id);
     }
   }
 

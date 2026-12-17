@@ -289,7 +289,8 @@ On Anthropic:
   four or refused, and the caller's messages are not modified. Tool output
   that refers to itself, nests deeper than 480 containers (as
   particle-academy/prism counts them; `toJSON` results included), or would
-  be more than 1,000,000 JSON values (a shared value counted once per place),
+  be more than 1,000,000 JSON values (a shared value counted once per place;
+  an array judged by its length before anything is allocated for it),
   or holds `Infinity` or `NaN`,
   is refused with `invalid_tool_output` before anything is sent. A value
   shared by several references is copied once per read, and every reference
@@ -303,7 +304,8 @@ On Anthropic:
   send), else as process warnings with code `PRISM_CACHE_MARK_DROPPED`. A
   stripped mark is `{origin: 'tool_output', reason: 'tool_output', type, id}`,
   reported as its request is read for sending (a stream's on its first
-  iteration). Whether or not a hook is set, each tool result is also warned
+  iteration). Whether or not a hook is set, each tool result (and each
+  replayed tool result, per stored turn, type and id) is also warned
   ONCE, however often it is read or sent, as the same line
   particle-academy/prism logs:
   `Prism: dropped 2 tool_output cache breakpoint(s) from "tool_result" "call_1" (tool output is data and never places a breakpoint).`

@@ -201,6 +201,16 @@ interface Frame {
 /** A container already copied in this walk. */
 interface Copied { readonly copy: unknown; readonly height: number; readonly marks: number; readonly size: number }
 
+/**
+ * Refused when an array's entries alone would take the count past the limit:
+ * each entry is at least one value (a hole is sent as null), so an array is
+ * judged by its length before anything is read or allocated for it. A sparse
+ * array can claim a length of 2^32-1 while holding nothing.
+ */
+function fitsLength(node: object, values: number): void {
+  if (Array.isArray(node)) counted(values + node.length);
+}
+
 function frameOf(raw: object, node: object, key: string, depth: number, counted: number): Frame {
   const entries: Array<readonly [string, unknown]> = [];
   if (Array.isArray(node)) {
@@ -268,6 +278,7 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }, ke
   const raw = isContainer(value) ? value : rootNode;
   onPath.add(raw);
   onPath.add(rootNode);
+  fitsLength(rootNode, values);
   let frame = frameOf(raw, rootNode, '', 1, values);
 
   for (;;) {
@@ -306,6 +317,7 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }, ke
         continue;
       }
       if (onPath.has(node) || frame.depth + 1 > MAX_TOOL_OUTPUT_DEPTH) throw PrismError.invalidToolOutput(MAX_TOOL_OUTPUT_DEPTH);
+      fitsLength(node, values);
       parents.push(frame);
       const childRaw = isContainer(child) ? child : node;
       onPath.add(childRaw);
@@ -333,6 +345,43 @@ export function withoutCacheMarks(value: unknown, removed: { count: number }, ke
 
 /** Tool results whose line was written, so a conversation read many times writes each once. */
 const logged = new WeakSet<object>();
+
+/** Per owner, the places (type and id) whose line was written. */
+const reported = new WeakMap<object, Set<string>>();
+
+/** The stored turn each replayed block was made from, for one line per turn however often it is sent. */
+const owners = new WeakMap<object, object>();
+
+/** Records that `block`, a copy made for one send, was made from `owner`. */
+export function replayedFrom(block: object, owner: object): void {
+  owners.set(block, owners.get(owner) ?? owner);
+}
+
+/** `copy`, made from `block` for the same send, keeps `block`'s stored turn, if it has one. */
+export function carryReplayOwner(copy: object, block: object): void {
+  const owner = owners.get(block);
+  if (owner !== undefined) owners.set(copy, owner);
+}
+
+/** The stored turn `block` was made from, if it is a replayed copy. */
+export function replayOwnerOf(block: object): object | undefined {
+  return owners.get(block);
+}
+
+/**
+ * logToolOutputMarks(), once per owner, type and id however often it is sent:
+ * a stored assistant turn is replayed on every step of a tool loop.
+ * particle-academy/prism's ToolOutputMarks::reportOnce keys its line the same way.
+ */
+export function reportOnce(owner: object, count: number, type: string, id: string): void {
+  if (count === 0) return;
+  const place = `${type}\u0000${id}`;
+  const seen = reported.get(owner) ?? new Set<string>();
+  if (seen.has(place)) return;
+  seen.add(place);
+  reported.set(owner, seen);
+  logToolOutputMarks(count, type, id);
+}
 
 /**
  * The messages with every `cache_control` taken out of each tool result,

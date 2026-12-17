@@ -9,6 +9,7 @@ import { replayableMessages } from '../../../value-objects/messages/replayable-m
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
 import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
+import { replayedFrom } from '../../../cache-marks.js';
 import { CacheStability } from '../../../enums.js';
 import type { CacheMarkOrigin } from '../cache-control.js';
 import { UNCACHEABLE_TYPES, cacheControlOf, hintCacheControl, markFinalBlock } from '../cache-control.js';
@@ -445,6 +446,9 @@ function mapAssistantMessage(
     const content: JsonValue[] = stored.map((block) => {
       const sent = replayableToolUse(block);
       if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
+      // Made from the stored turn: its tool output's line is written once per
+      // turn, however often the turn is sent.
+      if (isJsonObject(sent)) replayedFrom(sent, message);
       return sent;
     });
     // The blocks are replayed as stored, but they need not hold the turn's
