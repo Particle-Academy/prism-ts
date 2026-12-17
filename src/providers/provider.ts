@@ -1,6 +1,6 @@
 import { PrismError } from '../errors.js';
-import { warnDroppedCacheMarks } from '../cache-marks.js';
-import type { CacheMarkReport, DroppedCacheMark } from '../cache-marks.js';
+import { warnDroppedCacheMarks, withSteps } from '../cache-marks.js';
+import type { CacheMarkReport, DroppedCacheMarkInput } from '../cache-marks.js';
 import type { TextRequest } from '../text/request.js';
 import type { TextResponse } from '../text/response.js';
 import type { EmbeddingsRequest } from '../embeddings/request.js';
@@ -59,10 +59,11 @@ export abstract class Provider {
    * Report what a request dropped, when it dropped anything. Called for every
    * provider before a request is sent, with the marks stripped from its tool
    * output (TextRequest.droppedCacheMarks()), so a provider added later
-   * reports them too.
+   * reports them too. A mark handed in without a `step` is delivered with
+   * step 0.
    */
-  reportCacheMarksDropped(dropped: readonly DroppedCacheMark[]): void {
-    if (dropped.length > 0) this.cacheMarkReport(dropped);
+  reportCacheMarksDropped(dropped: readonly DroppedCacheMarkInput[]): void {
+    if (dropped.length > 0) this.cacheMarkReport(withSteps(dropped));
   }
 
   /**

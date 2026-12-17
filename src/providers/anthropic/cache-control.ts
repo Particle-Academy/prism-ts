@@ -19,7 +19,7 @@ type Rank = 'short' | 'long' | 'unknown';
 
 // The mark vocabulary is shared by every provider (tool output is data on all
 // of them); re-exported here for the Anthropic modules and earlier imports.
-export type { CacheMarkOrigin, CacheMarkReport, DroppedBreakpoint, DroppedCacheMark, StrippedToolOutputMark } from '../../cache-marks.js';
+export type { CacheMarkOrigin, CacheMarkReport, DroppedBreakpoint, DroppedCacheMark, DroppedCacheMarkInput, StrippedToolOutputMark } from '../../cache-marks.js';
 export { CACHE_MARK_DROPPED_WARNING, toolOutputLine, warnDroppedCacheMarks } from '../../cache-marks.js';
 
 /** Anything carrying provider options: a message or a tool. */

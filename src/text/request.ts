@@ -3,8 +3,8 @@ import { getByPath } from '../json.js';
 import { ToolChoice } from '../enums.js';
 import type { Tool } from '../tool.js';
 import type { Message } from '../value-objects/messages/index.js';
-import { withoutToolOutputMarks } from '../cache-marks.js';
-import type { CacheMarkReport, DroppedCacheMark } from '../cache-marks.js';
+import { withoutToolOutputMarks, withSteps } from '../cache-marks.js';
+import type { CacheMarkReport, DroppedCacheMark, DroppedCacheMarkInput } from '../cache-marks.js';
 import type { SystemMessage } from '../value-objects/messages/index.js';
 import type { ProviderTool } from '../value-objects/provider-tool.js';
 
@@ -152,9 +152,13 @@ export class TextRequest {
     return true;
   }
 
-  /** Reports what was held, with `more` after it, in one call; see holdCacheMarkReport(). */
-  reportHeldCacheMarks(more: readonly DroppedCacheMark[]): void {
-    const marks = [...(this.#held ?? []), ...more];
+  /**
+   * Reports what was held, with `more` after it, in one call; see
+   * holdCacheMarkReport(). A mark in `more` without a `step` is delivered
+   * with step 0.
+   */
+  reportHeldCacheMarks(more: readonly DroppedCacheMarkInput[]): void {
+    const marks = [...(this.#held ?? []), ...withSteps(more)];
     this.#held = null;
     this.#reported = true;
     this.#deliver(marks);

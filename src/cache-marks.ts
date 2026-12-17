@@ -50,8 +50,21 @@ export interface StrippedToolOutputMark {
   readonly step: number;
 }
 
-/** A mark dropped from the request, and why. */
+/** A mark dropped from the request, and why. Delivered marks always carry `step`. */
 export type DroppedCacheMark = DroppedBreakpoint | StrippedToolOutputMark;
+
+/**
+ * A mark as a caller may hand one in (Provider.reportCacheMarksDropped(),
+ * TextRequest.reportHeldCacheMarks()): `step` may be left out, and is then 0.
+ */
+export type DroppedCacheMarkInput =
+  | (Omit<DroppedBreakpoint, 'step'> & { readonly step?: number })
+  | (Omit<StrippedToolOutputMark, 'step'> & { readonly step?: number });
+
+/** `marks` as they are delivered: each with its `step`, 0 when it had none. */
+export function withSteps(marks: readonly DroppedCacheMarkInput[]): DroppedCacheMark[] {
+  return marks.map((mark) => ({ ...mark, step: mark.step ?? 0 }) as DroppedCacheMark);
+}
 
 /**
  * Receives what a request dropped, only when something was, before the
