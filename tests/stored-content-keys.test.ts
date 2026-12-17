@@ -165,7 +165,10 @@ describe('legitimate stored replays still go out unchanged', () => {
     ]);
 
     expect(code).toBeNull();
-    expect((body.messages as JsonObject[])[1]).toEqual({ role: 'assistant', content: blocks });
+    // The reply's own mark is dropped (the provider's content never carries
+    // the host's caching intent); everything else goes as stored.
+    const { cache_control: _dropped, ...toolUse } = blocks[2]!;
+    expect((body.messages as JsonObject[])[1]).toEqual({ role: 'assistant', content: [blocks[0], blocks[1], toolUse] });
   });
 
   it('openai: stored output items with status and item ids', async () => {

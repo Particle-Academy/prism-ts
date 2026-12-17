@@ -443,7 +443,7 @@ function mapAssistantMessage(
     const stored = replayContentBlocks(replay);
     refuseAmbiguousStoredContent(stored);
     refuseRoleKeys(stored);
-    const content: JsonValue[] = stored.map((block) => {
+    const content: JsonValue[] = stored.map(withoutOwnMark).map((block) => {
       const sent = replayableToolUse(block);
       if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
       // Made from the stored turn: its tool output's line is written once per
@@ -489,7 +489,7 @@ function mapAssistantMessage(
     refuseAmbiguousStoredContent(thinking.filter(isJsonObject));
     refuseRoleKeys(thinking.filter(isJsonObject));
     // One at a time: spreading stored blocks (any number) into one call throws past ~150k.
-    for (const block of thinking) content.push(block);
+    for (const block of thinking) content.push(withoutOwnMark(block));
   } else if (typeof thinking === 'string' && typeof signature === 'string') {
     content.push({ type: 'thinking', thinking, signature });
   }
@@ -572,4 +572,22 @@ function stringifyToolOutput(result: ToolResultValue): string {
 
 function describeMessage(message: unknown): string {
   return isJsonObject(message) && typeof message.type === 'string' ? message.type : typeof message;
+}
+
+/**
+ * A replayed block without the `cache_control` it was stored with. A replayed
+ * reply is the provider's content: its own marks never carry the host's
+ * caching intent, so they go before the caller's `cacheType` is placed. ONLY
+ * that key goes; every other field, a thinking block's signature among them,
+ * stays as stored, key order included, as Anthropic refuses altered thinking.
+ */
+function withoutOwnMark<T extends JsonValue>(block: T): T {
+  if (!isJsonObject(block) || !Object.prototype.hasOwnProperty.call(block, 'cache_control')) return block;
+  const copy: JsonObject = {};
+  for (const [key, value] of Object.entries(block)) {
+    // Defined, not assigned: a key named `__proto__` stays a key.
+    if (key !== 'cache_control') Object.defineProperty(copy, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+
+  return copy as T;
 }

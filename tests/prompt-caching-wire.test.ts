@@ -362,7 +362,6 @@ describe('G-391.2 marks Anthropic would refuse are refused locally, sending noth
     ['a top-level cache_control with an extra key', [new UserMessage('q')], { cache_control: { type: 'ephemeral', scope: 'org' } }],
     ['a top-level cache_control with an unknown ttl', [new UserMessage('q')], { cache_control: { type: 'ephemeral', ttl: '24h' } }],
     ['a tool_result_cache_type that is not ephemeral', [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', {})]), new ToolResultMessage([new ToolResult('a', 'f', {}, 'x')])], { tool_result_cache_type: 'forever' }],
-    ['a stored block holding a mark with an unknown ttl', [new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'text', text: 'r', cache_control: { type: 'ephemeral', ttl: '24h' } }] }), new UserMessage('n')], {}],
   ] as const)('%s', async (_label, messages, providerOptions) => {
     expectRefused(await send([...messages], { providerOptions: providerOptions as JsonObject }), 'invalid_cache_control');
   });
@@ -370,6 +369,24 @@ describe('G-391.2 marks Anthropic would refuse are refused locally, sending noth
   it('refuses a tool or system prompt mark Anthropic would refuse', async () => {
     expectRefused(await send([new UserMessage('q')], { tools: [tool('a', ephemeral('1d'))] }), 'invalid_cache_control');
     expectRefused(await send([new UserMessage('q')], { system: [new SystemMessage('s').withProviderOptions({ cacheType: 'ephemeral', cacheTtl: 3600 })] }), 'invalid_cache_control');
+  });
+
+  // A replayed reply's own marks are dropped before anything is judged: the
+  // provider's content never carries the host's caching intent, so even a
+  // mark Anthropic would refuse is not the caller's to be refused for.
+  it('drops a stored block own mark, even one with an unknown ttl, and sends the rest', async () => {
+    const result = await send([new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'text', text: 'r', cache_control: { type: 'ephemeral', ttl: '24h' } }] }), new UserMessage('n')]);
+    expectSentClean(result);
+    expect(((result.body.messages as JsonObject[])[1]!.content as JsonObject[])[0]).toEqual({ type: 'text', text: 'r' });
+  });
+
+  // Tool input is data: a cache_control key inside a replayed tool_use's
+  // input is sent byte for byte, never stripped.
+  it('sends a cache_control inside a replayed tool_use input as it is', async () => {
+    const input = { cache_control: { type: 'ephemeral' }, q: 1 };
+    const result = await send([new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input }, { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] }] }), new UserMessage('n')]);
+    const blocks = (result.body.messages as JsonObject[])[1]!.content as JsonObject[];
+    expect(JSON.stringify(blocks[0]!.input)).toBe(JSON.stringify(input));
   });
 
   it('treats a null stored mark as no mark, removing it from the copy sent and never from the caller\'s block', async () => {

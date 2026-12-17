@@ -302,6 +302,8 @@ On Anthropic:
   non-ASCII code point, two keys equal once A-Z alone is lower-cased, or a
   case variant of a structural key (`ID`, `Call_Id`), is refused with
   `unreplayable_stored_content` before anything is sent.
+  A replayed reply is sent without the `cache_control` it was stored with
+  (only that key, at the top of each block; the rest as stored).
 - Every mark dropped or stripped is reported before the request is sent: to
   the provider's `onCacheMarksDropped` hook when set (Anthropic, OpenAI,
   Mistral, and per call on a compatible provider; one entry per mark,
