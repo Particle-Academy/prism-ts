@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AssistantMessage, Prism, ToolCall, ToolResult, ToolResultMessage, UserMessage } from '../src/index.js';
-import type { HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, ToolResultValue } from '../src/index.js';
+import { AssistantMessage, ObjectSchema, Prism, StringSchema, SystemMessage, ToolCall, ToolResult, ToolResultMessage, UserMessage } from '../src/index.js';
+import type { DroppedCacheMark, HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, ToolResultValue } from '../src/index.js';
 import { withoutCacheMarks } from '../src/cache-marks.js';
 
 // What the walk returns is what the encoder sends: the walk asks for a toJSON
@@ -331,4 +331,130 @@ describe('a replayed reply', () => {
       expect(JSON.stringify(blocks)).toBe(held);
     });
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// The dropped-marks hook, one delivery shape in all three languages: called
+// once for each request with drops, before it is sent, with that request's
+// marks, each carrying its `step` (0 here: this core makes one request per
+// call and runs no tools); never with an empty list; a hook that throws sends
+// nothing; droppedCacheMarks() is everything reported in the call.
+// ---------------------------------------------------------------------------
+
+const STRUCTURED_OK = { id: 'c', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: '{"a":"x"}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+const markedOutput = (): JsonObject => ({ rows: [{ text: 'a', cache_control: MARK }, { text: 'b', cache_control: MARK }] });
+const conversation = (output: JsonObject = markedOutput()) => [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, output)])];
+const TOOL_OUTPUT_MARK = { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'call_1', step: 0 };
+
+function recording(reply: object): { transport: HttpTransport; streamTransport: HttpStreamTransport; requests: HttpRequest[] } {
+  const requests: HttpRequest[] = [];
+  return {
+    requests,
+    transport: (request) => { requests.push(request); return Promise.resolve({ status: 200, headers: {}, body: reply as JsonObject, rawBody: JSON.stringify(reply) }); },
+    streamTransport: (request) => { requests.push(request); return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { /* an empty stream */ })() }); },
+  };
+}
+
+async function drain(run: () => AsyncGenerator<unknown>): Promise<void> {
+  try { for await (const _event of run()) { /* drained */ } } catch (error) { if ((error as { code?: string }).code === 'invalid_tool_output') throw error; }
+}
+
+describe('the dropped-marks hook', () => {
+  const calls: DroppedCacheMark[][] = [];
+  const hook = (dropped: readonly DroppedCacheMark[]): void => { calls.push([...dropped]); };
+
+  it.each(['text', 'stream', 'structured'] as const)('hears one call per request, every mark at step 0, in the shared shape (%s)', async (mode) => {
+    calls.length = 0;
+    const wire = recording(mode === 'structured' ? STRUCTURED_OK : CHAT_OK);
+    const config = { apiKey: 'k', transport: wire.transport, streamTransport: wire.streamTransport };
+    if (mode === 'structured') {
+      await Prism.structured().using('mistral', 'mistral-large-latest', config).withSchema(new ObjectSchema('result', 'Result', [new StringSchema('a', 'A')])).withMessages(conversation()).withOnCacheMarksDropped(hook).asStructured();
+    } else {
+      const pending = Prism.text().using('mistral', 'mistral-large-latest', config).withMessages(conversation()).withOnCacheMarksDropped(hook);
+      if (mode === 'text') await pending.asText();
+      else await drain(() => pending.asStream());
+    }
+
+    expect(wire.requests).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(calls[0])).toBe(JSON.stringify([TOOL_OUTPUT_MARK, TOOL_OUTPUT_MARK]));
+  });
+
+  it('is never called for a request with nothing dropped', async () => {
+    calls.length = 0;
+    const wire = recording(CHAT_OK);
+    await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport: wire.transport }).withMessages(conversation({ rows: [{ text: 'a' }] })).withOnCacheMarksDropped(hook).asText();
+
+    expect(wire.requests).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
+
+  it('hears tool output and a budget drop of one request in ONE call, before the send', async () => {
+    calls.length = 0;
+    const wire = recording(ANTHROPIC_OK);
+    let sentBeforeHook = -1;
+    await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport: wire.transport })
+      .withSystemPrompt(new SystemMessage('s').withProviderOptions({ cacheType: 'ephemeral' }))
+      .withProviderOptions({ cache_control: { type: 'ephemeral', ttl: '1h' } })
+      .withMessages(conversation())
+      .withOnCacheMarksDropped((dropped) => { sentBeforeHook = wire.requests.length; hook(dropped); })
+      .asText();
+
+    expect(wire.requests).toHaveLength(1);
+    expect(sentBeforeHook).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(calls[0])).toBe(JSON.stringify([TOOL_OUTPUT_MARK, TOOL_OUTPUT_MARK, { origin: 'automatic', location: 'cache_control', reason: 'ttl_order', step: 0 }]));
+  });
+
+  it('leaves droppedCacheMarks() holding everything the call reported, breakpoints included', async () => {
+    calls.length = 0;
+    const wire = recording(ANTHROPIC_OK);
+    const request = Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport: wire.transport })
+      .withSystemPrompt(new SystemMessage('s').withProviderOptions({ cacheType: 'ephemeral' }))
+      .withProviderOptions({ cache_control: { type: 'ephemeral', ttl: '1h' } })
+      .withMessages(conversation()).toRequest();
+    request.reportCacheMarksTo(hook);
+    const { resolveProvider } = await import('../src/index.js');
+    await resolveProvider('anthropic', { apiKey: 'k', transport: wire.transport }).text(request);
+
+    expect(calls).toHaveLength(1);
+    expect(request.droppedCacheMarks()).toEqual(calls.flat());
+    expect(request.droppedCacheMarks()).toEqual(calls.flat());
+  });
+
+  it.each(['mistral', 'anthropic'] as const)('sends nothing when it throws, and the caller gets its error unchanged (%s)', async (provider) => {
+    const wire = recording(provider === 'anthropic' ? ANTHROPIC_OK : CHAT_OK);
+    const thrown = new Error('the hook said no');
+    const error = await Prism.text().using(provider, provider === 'anthropic' ? 'claude-sonnet-5-5' : 'mistral-large-latest', { apiKey: 'k', transport: wire.transport })
+      .withMessages(conversation()).withOnCacheMarksDropped(() => { throw thrown; })
+      .asText().then(() => null, (caught: unknown) => caught);
+
+    expect(error).toBe(thrown);
+    expect(wire.requests).toHaveLength(0);
+  });
+
+  it('the provider-level hook still hears the same shape', async () => {
+    calls.length = 0;
+    const wire = recording(CHAT_OK);
+    await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport: wire.transport, onCacheMarksDropped: hook }).withMessages(conversation()).asText();
+
+    expect(JSON.stringify(calls)).toBe(JSON.stringify([[TOOL_OUTPUT_MARK, TOOL_OUTPUT_MARK]]));
+  });
+
+  it('keeps the log line once per tool result, hook or not', async () => {
+    const messages = conversation();
+    const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    try {
+      for (let send = 0; send < 2; send += 1) {
+        const wire = recording(CHAT_OK);
+        await Prism.text().using('mistral', 'mistral-large-latest', { apiKey: 'k', transport: wire.transport }).withMessages(messages).withOnCacheMarksDropped(() => undefined).asText();
+      }
+      const lines = warned.mock.calls.filter((call) => JSON.stringify(call[1]).includes('PRISM_CACHE_MARK_DROPPED')).map((call) => String(call[0]));
+
+      expect(lines).toEqual([phpLine(2, 'tool_result', 'call_1')]);
+    } finally {
+      warned.mockRestore();
+    }
+  });
 });
