@@ -45,7 +45,7 @@ const ROUTES: readonly Route[] = [
   { name: 'anthropic', provider: 'anthropic', model: 'claude-sonnet-5-5', config: { apiKey: 'k' }, reply: ANTHROPIC_OK },
 ];
 
-/** Five content parts, each carrying a mark: what a hostile or careless tool returns. */
+/** Five content parts, each carrying a mark: what any tool may return. */
 const markedParts = (): JsonObject[] => Array.from({ length: 5 }, (_unused, index) => ({ type: 'text', text: `part ${index}`, cache_control: { type: 'ephemeral' } }));
 
 interface Sent { error: unknown; requests: HttpRequest[]; reports: DroppedCacheMark[][] }

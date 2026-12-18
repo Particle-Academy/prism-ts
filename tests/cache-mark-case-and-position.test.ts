@@ -244,10 +244,10 @@ describe('only the input of a tool call block is exempt', () => {
 
   it('a block with a tool_use_id and no input is all tool output', async () => {
     const heard: DroppedCacheMark[] = [];
-    const sent = await replayed([{ type: 'evil_use', tool_use_id: 'x', content: [{ type: 'text', text: 't', cache_control: { ...MARK } }] }], (dropped) => { heard.push(...dropped); });
+    const sent = await replayed([{ type: 'custom_use', tool_use_id: 'x', content: [{ type: 'text', text: 't', cache_control: { ...MARK } }] }], (dropped) => { heard.push(...dropped); });
 
     expect(keysFoldingToTheMark(sent)).toBe(0);
-    expect(JSON.stringify(heard)).toBe(JSON.stringify([toolOutputMark('evil_use', 'x')]));
+    expect(JSON.stringify(heard)).toBe(JSON.stringify([toolOutputMark('custom_use', 'x')]));
   });
 });
 

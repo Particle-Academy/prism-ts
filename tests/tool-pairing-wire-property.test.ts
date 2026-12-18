@@ -28,13 +28,13 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 //   - no two tool_use blocks, and no two tool_results, share an id;
 //   - a tool_result whose result names no call of the request goes out under
 //     the id it names; any other goes out under a tool_use with the name and
-//     input of a call with the id it names (never a stored decoy's), whatever
+//     input of a call with the id it names (never a stray stored entry's), whatever
 //     wire id that call was given;
 //   - no call (by name and input) and no result is dropped.
 // Both: a malformed call (arguments that cannot be parsed) that no result
 // answers is never sent, so never with made-up arguments; once answered it is
 // sent with {}. The same holds for STORED function_call items and tool_use
-// blocks with malformed arguments (a call's own, or a decoy's): read only
+// blocks with malformed arguments (a call's own, or a stray entry's): read only
 // from the wire, every function_call or tool_use sent with {} (no valid
 // argument drawn here is {}) has an output or tool_result sent under its
 // call_id or id, after it.
@@ -43,7 +43,7 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // (a call whose arguments cannot be read counts under {} too): a call sent
 // beyond that count is one no ToolCall made (see unansweredBeyondMade()).
 // Both: a well-formed conversation (fresh, distinct ids; result ids that
-// agree with their calls; no decoys or stray results) is never refused, and
+// agree with their calls; no stray entries or stray results) is never refused, and
 // nothing is sent before a refusal.
 //
 // A refusal of an ill-formed conversation is always acceptable; what is sent
@@ -51,7 +51,7 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // (mulberry32): calls in the shapes OpenAI Responses and the stream store them
 // in, with ids from a small colliding pool; stored OpenAI output_items and
 // Anthropic content_blocks (thinking, text, a subset of the turn's calls, a
-// fallback block) holding some of the calls, plus decoys sharing a call's id
+// fallback block) holding some of the calls, plus stray entries sharing a call's id
 // or its name and arguments; stray result ids; and stray results naming no
 // call or another call; calls no result answers; and malformed arguments.
 // Adopted from the 0111cb5 audit's fuzz, which found two calls sharing an
@@ -157,11 +157,8 @@ const INJECTIONS: JsonObject[] = [
 
 /**
  * A drawn call. `args` is what it must be sent with once answered: {} for a call whose arguments are malformed.
- * `storedNames` are the names of the stored content of its own message that shares its id and has its
- * arguments: such content holds the call (by id and arguments, never by name), so the call may go out
- * under that stored name.
  */
-interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; malformed: boolean; stored: boolean; storedCallId: string | null; storedNames: string[] }
+interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; malformed: boolean; stored: boolean; storedCallId: string | null }
 /** A result as sent: its content, and the id and result id it carries. Which call it answers is read from these fields alone. */
 interface Truth { content: string; toolCallId: string; resultId: string | null }
 
@@ -233,7 +230,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       const allCalls: Drawn[] = [];
       // Whether a user message's attributes try to rewrite its structure.
       let injected = false;
-      // Whether stored content holds malformed arguments (a call's or a decoy's).
+      // Whether stored content holds malformed arguments (a call's or a stray entry's).
       let storedMalformed = false;
       for (let step = 0; step < 1 + Math.floor(rnd() * 2); step += 1) {
         // Now and then, attributes that would make the user message an
@@ -255,7 +252,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           // with {} once answered, and must be refused while unanswered.
           const malformed = !clean && rnd() < 0.15;
           const stored = rnd() < 0.5;
-          calls.push({ call: new ToolCall(id, name, malformed ? '{bad' : args, rid), shape, name, args: malformed ? {} : args, malformed, stored, storedCallId: shape === 'itemid' ? (clean ? fresh('call_') : pick(POOL)) : null, storedNames: [] });
+          calls.push({ call: new ToolCall(id, name, malformed ? '{bad' : args, rid), shape, name, args: malformed ? {} : args, malformed, stored, storedCallId: shape === 'itemid' ? (clean ? fresh('call_') : pick(POOL)) : null });
         }
         const items: JsonObject[] = [];
         if (rnd() < 0.6) {
@@ -272,7 +269,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           }
           if (!clean && rnd() < 0.3) {
             const target = pick(calls);
-            // A decoy, sometimes with malformed arguments of its own.
+            // A stray entry, sometimes with malformed arguments of its own.
             const bad = rnd() < 0.3;
             if (bad) storedMalformed = true;
             items.push({ type: 'function_call', id: pick(POOL), call_id: pick([...POOL, target.call.resultId ?? target.call.id]), name: target.name, arguments: bad ? '{bad' : '{"d":1}' });
@@ -282,7 +279,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         const additional: JsonObject = items.length > 0 ? { output_items: items } : {};
         if (rnd() < 0.6) {
           // Anthropic content_blocks: thinking, text, some of the turn's own
-          // tool_use blocks, decoys, and perhaps a fallback block (only the
+          // tool_use blocks, stray entries, and perhaps a fallback block (only the
           // blocks from the last fallback block on are replayed).
           const blocks: JsonObject[] = [];
           if (rnd() < 0.4) blocks.push({ type: 'thinking', thinking: 'Thinking.', signature: 'sig' });
@@ -293,10 +290,10 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             blocks.push({ type: 'tool_use', id: drawn.call.id, name: drawn.name, input: drawn.malformed ? '{bad' : drawn.args });
           }
           if (!clean && rnd() < 0.5) {
-            // A decoy: a call's id with other input or another name, or a
+            // A stray entry: a call's id with other input or another name, or a
             // call's name and input under another id.
             const target = pick(calls);
-            // A decoy's input is malformed now and then, too.
+            // A stray entry's input is malformed now and then, too.
             const kind = pick(['input', 'name', 'id', 'malformed'] as const);
             const input = target.malformed ? { d: 2 } : target.args;
             if (kind === 'malformed') storedMalformed = true;
@@ -311,18 +308,6 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (rnd() < 0.25) blocks.splice(Math.floor(rnd() * (blocks.length + 1)), 0, { type: 'fallback' });
           if (rnd() < 0.5) shuffled(blocks, rnd);
           additional.content_blocks = blocks;
-        }
-        // The names stored content of this message may send each call under:
-        // a stored tool_use or function_call sharing an id with it and holding
-        // its arguments.
-        for (const drawn of calls) {
-          const own = drawn.malformed ? null : JSON.stringify(drawn.args);
-          const sharesId = (entry: JsonObject): boolean => entry.id === drawn.call.id || (entry.type === 'function_call' && entry.call_id === (drawn.call.resultId ?? drawn.call.id));
-          for (const entry of [...items, ...((additional.content_blocks ?? []) as JsonObject[])]) {
-            if (entry.type !== 'tool_use' && entry.type !== 'function_call') continue;
-            const stored = entry.type === 'tool_use' ? JSON.stringify(entry.input) : String(entry.arguments);
-            if (own !== null && sharesId(entry) && typeof entry.name === 'string' && stored === own) drawn.storedNames.push(entry.name);
-          }
         }
         messages.push(new AssistantMessage('t', calls.map((drawn) => drawn.call), additional));
         const results = calls.flatMap((drawn, k) => {
@@ -359,11 +344,10 @@ describe('G-416 wire property: what is sent pairs every result with its own call
 
       const at = `conversation ${i} (replay: PRISM_WIRE_PROPERTY_SEED=${seed} PRISM_WIRE_PROPERTY_EXAMPLES=${i + 1})`;
       const text = (value: unknown): string => JSON.stringify(value);
-      // A call on the wire: its arguments, under its own name or, when stored
-      // content with its id and arguments holds it, the stored name (decoys
-      // here are named `other`; a stored block may also carry another call's
-      // name, see Drawn.storedNames).
-      const isCall = (name: unknown, args: string, drawn: Drawn): boolean => (name === drawn.name || name === 'other' || drawn.storedNames.includes(String(name))) && args === text(drawn.args);
+      // A call on the wire: its own name and its arguments. Stored content
+      // holds a call only with its id, name and arguments, so a call never
+      // goes out under another name.
+      const isCall = (name: unknown, args: string, drawn: Drawn): boolean => name === drawn.name && args === text(drawn.args);
       for (const provider of ['openai', 'anthropic'] as const) {
         const out = await send(provider, messages);
         if (injected && !('refused' in out && out.refused === 'reserved_message_attribute')) { fails.push(`${at} ${provider}: attributes rewriting a message were not refused`); continue; }

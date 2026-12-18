@@ -23,7 +23,7 @@ import type { HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonV
  * three cores read the same file.
  */
 const RAW = readFileSync(new URL('./fixtures/wire-id-vectors.json', import.meta.url));
-const PINNED = '75d28fe84922fe2e9b8397c900ff05ca9159e799f97141ceae9c0236f581238b';
+const PINNED = '8a2525c69c880a86c251703efaad92c93ba46935f7a41ebdef78db8b381a47f4';
 
 interface VectorCall { id: string; name: string; arguments: JsonObject; call_id?: string }
 interface VectorResult { id: string; content: string; call_id?: string; name?: string; arguments?: JsonObject }

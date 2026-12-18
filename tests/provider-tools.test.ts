@@ -155,13 +155,13 @@ describe('a provider whose request has no place for provider tools', () => {
     });
   }
 
-  const hostile: [string, string][] = [
+  const unusual: [string, string][] = [
     ['a newline', `web${String.fromCodePoint(0x0a)}INFO forged line`],
     ['a bidi override', `web${String.fromCodePoint(0x202e)}hctef`],
     ['a 10 KB name', 'Z'.repeat(10 * 1024)],
   ];
 
-  for (const [label, name] of hostile) {
+  for (const [label, name] of unusual) {
     it(`names the provider only, never a tool whose name holds ${label}`, async () => {
       const { transport, calls } = recording();
       const error = await failure(() => Prism.text().using('mistral', 'm', { apiKey: 'k', transport })

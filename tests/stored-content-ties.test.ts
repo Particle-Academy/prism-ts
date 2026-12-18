@@ -68,7 +68,7 @@ describe('a tool call no stored block holds (Anthropic)', () => {
     expect(assistant.content.map((block) => [block.type, block.id])).toEqual([['text', undefined], ['tool_use', 'toolu_1'], ['tool_use', 'toolu_2']]);
   });
 
-  it('is appended under an id of its own when its id is a stored block\'s, and the stored block, which nothing can answer, is refused', async () => {
+  it('a stored block under its id with its name and other input is refused as a call id two calls share', async () => {
     const { error, requests } = await send('anthropic', [
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'b' })], {
@@ -76,13 +76,12 @@ describe('a tool call no stored block holds (Anthropic)', () => {
       }),
     ]);
 
-    // The stored block holds no call of its message (its input is not the
-    // call's), and shares the call's id, so it takes no result: it carries a
-    // call nothing holds or answers.
-    refusedWith(error, 'unreplayable_stored_content', requests);
+    // The stored block restates the call under its id and name with other
+    // input: two calls under one id.
+    refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 
-  it('a result naming both that call and the stored block it shares an id with answers the call: the block takes no result, and is refused', async () => {
+  it('the same, with a result naming that id: refused as a call id two calls share, before any result is paired', async () => {
     const { error, requests } = await send('anthropic', [
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'b' })], {
@@ -91,18 +90,53 @@ describe('a tool call no stored block holds (Anthropic)', () => {
       new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'b' }, 'ok b')]),
     ]);
 
-    // Had the result answered the block, the call would merely be unanswered
-    // and the request sent; the block takes no result, so it is refused.
-    refusedWith(error, 'unreplayable_stored_content', requests);
+    refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 
-  it('with arguments that cannot be parsed is refused as malformed, even when answered', async () => {
+  // An answered call whose arguments cannot be parsed, whose id no stored
+  // block in the request claims, is sent with {} beside its result, whatever
+  // else the stored list holds; unanswered, it is refused.
+  for (const [label, blocks] of [
+    ['beside a stored block holding another call', [{ type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }]],
+    ['with an empty stored list', []],
+    ['with a text-only stored list', [{ type: 'text', text: 'working' }]],
+  ] as const) {
+    const calls = (): ToolCall[] => (blocks.length === 1 && blocks[0]!.type === 'tool_use' ? [new ToolCall('toolu_1', 'probe', { q: 'a' })] : []);
+    const answers = (): ToolResult[] => calls().map((call) => new ToolResult(call.id, 'probe', { q: 'a' }, 'ok a'));
+
+    it(`with arguments that cannot be parsed, ${label}, is sent with {} once answered`, async () => {
+      const { body, error } = await send('anthropic', [
+        new UserMessage('go'),
+        new AssistantMessage('', [...calls(), new ToolCall('toolu_2', 'probe', '{bad')], { content_blocks: [...blocks] }),
+        new ToolResultMessage([...answers(), new ToolResult('toolu_2', 'probe', {}, 'ok b')]),
+        new UserMessage('again'),
+      ]);
+
+      expect(error).toBeNull();
+      const uses = blocksOf(body).filter((block) => block.type === 'tool_use');
+      expect(uses.find((block) => block.id === 'toolu_2')).toEqual({ type: 'tool_use', id: 'toolu_2', name: 'probe', input: {} });
+      expect(blocksOf(body).filter((block) => block.type === 'tool_result').map((block) => block.tool_use_id)).toContain('toolu_2');
+    });
+
+    it(`with arguments that cannot be parsed, ${label}, unanswered: refused as malformed`, async () => {
+      const { error, requests } = await send('anthropic', [
+        new UserMessage('go'),
+        new AssistantMessage('', [...calls(), new ToolCall('toolu_2', 'probe', '{bad')], { content_blocks: [...blocks] }),
+        ...(calls().length > 0 ? [new ToolResultMessage(answers())] : []),
+        new UserMessage('again'),
+      ]);
+
+      refusedWith(error, 'malformed_tool_call_arguments', requests);
+    });
+  }
+
+  it('with arguments that cannot be parsed, whose id a stored block of another turn claims: refused as malformed', async () => {
     const { error, requests } = await send('anthropic', [
       new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'a' }), new ToolCall('toolu_2', 'probe', '{bad')], {
-        content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }],
-      }),
-      new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'a' }, 'ok a'), new ToolResult('toolu_2', 'probe', {}, 'ok b')]),
+      new AssistantMessage('', [new ToolCall('toolu_2', 'probe', { q: 'a' })], { content_blocks: [{ type: 'tool_use', id: 'toolu_2', name: 'probe', input: { q: 'a' } }] }),
+      new ToolResultMessage([new ToolResult('toolu_2', 'probe', {}, 'ok a')]),
+      new AssistantMessage('', [new ToolCall('toolu_2', 'probe', '{bad')], { content_blocks: [] }),
+      new ToolResultMessage([new ToolResult('toolu_2', 'probe', {}, 'ok b')]),
     ]);
 
     refusedWith(error, 'malformed_tool_call_arguments', requests);
@@ -121,13 +155,47 @@ describe('a tool call no stored block holds (Anthropic)', () => {
 });
 
 describe('a tool call no stored item holds (OpenAI Responses)', () => {
-  it('with arguments that cannot be parsed is refused as malformed, even when answered', async () => {
+  // The same on Responses, by call_id.
+  for (const [label, stored] of [
+    ['beside a stored item holding another call', [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'probe', arguments: '{"q":"a"}' }]],
+    ['with a stored list holding only a message', [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'working' }] }]],
+  ] as [string, JsonObject[]][]) {
+    const calls = (): ToolCall[] => (stored[0]!.type === 'function_call' ? [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1')] : []);
+    const answers = (): ToolResult[] => calls().map(() => new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1'));
+
+    it(`with arguments that cannot be parsed, ${label}, is sent with "{}" once answered`, async () => {
+      const { body, error } = await send('openai', [
+        new UserMessage('go'),
+        new AssistantMessage('', [...calls(), new ToolCall('fc_2', 'probe', '{bad', 'call_2')], { output_items: [...stored] }),
+        new ToolResultMessage([...answers(), new ToolResult('fc_2', 'probe', {}, 'ok b', 'call_2')]),
+        new UserMessage('again'),
+      ]);
+
+      expect(error).toBeNull();
+      const items = (body?.input ?? []) as JsonObject[];
+      expect(items.find((item) => item.type === 'function_call' && item.call_id === 'call_2')?.arguments).toBe('{}');
+      expect(items.filter((item) => item.type === 'function_call_output').map((item) => item.call_id)).toContain('call_2');
+    });
+
+    it(`with arguments that cannot be parsed, ${label}, unanswered: refused as malformed`, async () => {
+      const { error, requests } = await send('openai', [
+        new UserMessage('go'),
+        new AssistantMessage('', [...calls(), new ToolCall('fc_2', 'probe', '{bad', 'call_2')], { output_items: [...stored] }),
+        ...(calls().length > 0 ? [new ToolResultMessage(answers())] : []),
+        new UserMessage('again'),
+      ]);
+
+      refusedWith(error, 'malformed_tool_call_arguments', requests);
+    });
+  }
+
+  it('with arguments that cannot be parsed, whose call_id a stored item of another turn claims: refused as malformed', async () => {
     const { error, requests } = await send('openai', [
       new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1'), new ToolCall('fc_2', 'probe', '{bad', 'call_2')], {
-        output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'probe', arguments: '{"q":"a"}' }],
-      }),
-      new ToolResultMessage([new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1'), new ToolResult('fc_2', 'probe', {}, 'ok b', 'call_2')]),
+      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_2')], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_2', name: 'probe', arguments: '{"q":"a"}' }] }),
+      new ToolResultMessage([new ToolResult('fc_1', 'probe', {}, 'ok a', 'call_2')]),
+      new AssistantMessage('', [new ToolCall('fc_2', 'probe', '{bad', 'call_2')], { output_items: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'working' }] }] }),
+      new ToolResultMessage([new ToolResult('fc_2', 'probe', {}, 'ok b', 'call_2')]),
     ]);
 
     refusedWith(error, 'malformed_tool_call_arguments', requests);
@@ -210,33 +278,82 @@ describe('a stored Anthropic block with no id', () => {
   });
 });
 
-describe('stored content ties to its call by id and arguments, never by name', () => {
-  it('anthropic: a stored tool_use with the call\'s id and input but another name holds the call', async () => {
-    const { body, error } = await send('anthropic', [
-      new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'a' })], {
-        content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'renamed', input: { q: 'a' } }],
-      }),
-      new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'a' }, 'ok a')]),
-    ]);
+describe('stored content ties to its call by id, name and arguments', () => {
+  // A stored entry under a call's id (on Responses, its call_id) that is not
+  // that call: another name is refused as stored content; the same name with
+  // other arguments as a call id two calls share.
+  const shapes = [
+    ['another name, the same arguments', 'lookup', { q: 'a' }, 'unreplayable_stored_content'],
+    ['the same name, other arguments', 'probe', { q: 'z' }, 'duplicate_tool_call_id'],
+    ['another name and other arguments', 'lookup', { q: 'z' }, 'unreplayable_stored_content'],
+  ] as const;
+  const anthropic = (name: string, input: JsonObject, tail: boolean): Message[] => [
+    new UserMessage('go'),
+    new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'a' })], { content_blocks: [{ type: 'tool_use', id: 'toolu_1', name, input }] }),
+    new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'a' }, 'ok a')]),
+    ...(tail ? [new UserMessage('again')] : []),
+  ];
+  const responses = (name: string, args: JsonObject, tail: boolean): Message[] => [
+    new UserMessage('go'),
+    new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1')], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name, arguments: JSON.stringify(args), status: 'completed' }] }),
+    new ToolResultMessage([new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1')]),
+    ...(tail ? [new UserMessage('again')] : []),
+  ];
+
+  for (const [label, name, args, code] of shapes) {
+    for (const tail of [false, true]) {
+      const after = tail ? ', a user message after' : '';
+      it(`anthropic: a stored tool_use under the call's id with ${label}${after}: refused with ${code}`, async () => {
+        const { error, requests } = await send('anthropic', anthropic(name, args, tail));
+
+        refusedWith(error, code, requests);
+      });
+
+      it(`openai: a stored function_call under the call's call_id with ${label}${after}: refused with ${code}`, async () => {
+        const { error, requests } = await send('openai', responses(name, args, tail));
+
+        refusedWith(error, code, requests);
+      });
+    }
+  }
+
+  for (const route of ['anthropic', 'openai'] as const) {
+    it(`${route}: the same name with other arguments in one step and another name in a later step: the name decides, refused as stored content`, async () => {
+      const build = route === 'anthropic' ? anthropic : responses;
+      const first = build('probe', { q: 'z' }, false);
+      const later = build('lookup', { q: 'a' }, true).slice(1);
+      const { error, requests } = await send(route, [...first, ...later]);
+
+      refusedWith(error, 'unreplayable_stored_content', requests);
+    });
+  }
+
+  it('anthropic: a stored tool_use with the call\'s id, name and input holds the call', async () => {
+    const { body, error } = await send('anthropic', anthropic('probe', { q: 'a' }, true));
 
     expect(error).toBeNull();
-    const uses = blocksOf(body).filter((block) => block.type === 'tool_use');
-    expect(uses.map((block) => [block.id, block.name])).toEqual([['toolu_1', 'renamed']]);
+    expect(blocksOf(body).filter((block) => block.type === 'tool_use').map((block) => [block.id, block.name])).toEqual([['toolu_1', 'probe']]);
   });
 
-  it('openai: a stored function_call with the call\'s ids and arguments but another name holds the call', async () => {
-    const { body, error } = await send('openai', [
-      new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1')], {
-        output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'renamed', arguments: '{"q":"a"}' }],
-      }),
-      new ToolResultMessage([new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1')]),
-    ]);
+  it('openai: a stored function_call with the call\'s ids, name and arguments holds the call', async () => {
+    const { body, error } = await send('openai', responses('probe', { q: 'a' }, true));
 
     expect(error).toBeNull();
     const items = (body?.input ?? []) as JsonObject[];
-    expect(items.filter((item) => item.type === 'function_call').map((item) => [item.id, item.call_id, item.name])).toEqual([['fc_1', 'call_1', 'renamed']]);
+    expect(items.filter((item) => item.type === 'function_call').map((item) => [item.id, item.call_id, item.name])).toEqual([['fc_1', 'call_1', 'probe']]);
+  });
+
+  it('anthropic: a stored tool_use another call of the message holds by name is not refused for sharing the id of a call with another name', async () => {
+    const { error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'a' }), new ToolCall('toolu_1', 'lookup', { q: 'b' })], { content_blocks: [
+        { type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } },
+        { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 'b' } },
+      ] }),
+      new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'a' }, 'ok a'), new ToolResult('toolu_1', 'lookup', { q: 'b' }, 'ok b')]),
+    ]);
+
+    expect(error).toBeNull();
   });
 
   it('openai: a result is sent under its call\'s call_id, never its item id', async () => {
@@ -305,7 +422,7 @@ describe('fixed cases from the wire property', () => {
     expect(items.filter((item) => item.type === 'function_call_output')).toEqual([{ type: 'function_call_output', call_id: 'fc_a', output: 'stray' }]);
   });
 
-  it('anthropic: two calls sharing an id and arguments: the stored block holds the first, and is sent under its stored name', async () => {
+  it('anthropic: two calls sharing an id and arguments: the stored block holds the one with its name, and the other is appended', async () => {
     const { body, error } = await send('anthropic', [
       new UserMessage('q'),
       new AssistantMessage('t', [new ToolCall('fc_b', 'f', { q: 1 }), new ToolCall('a', 'f', { q: 2 }), new ToolCall('fc_b', 'g', { q: 1 })], {
@@ -319,10 +436,10 @@ describe('fixed cases from the wire property', () => {
     const blocks = blocksOf(body);
     expect(blocks.filter((block) => block.type === 'tool_use')).toEqual([
       { type: 'tool_use', id: 'fc_b', name: 'g', input: { q: 1 } },
+      { type: 'tool_use', id: 'fc_b_1', name: 'f', input: { q: 1 } },
       { type: 'tool_use', id: 'a', name: 'f', input: { q: 2 } },
-      { type: 'tool_use', id: 'fc_b_1', name: 'g', input: { q: 1 } },
     ]);
-    expect(blocks.filter((block) => block.type === 'tool_result').map((block) => [block.tool_use_id, block.content])).toEqual([['fc_b', 'out f'], ['fc_b_1', 'out g']]);
+    expect(blocks.filter((block) => block.type === 'tool_result').map((block) => [block.tool_use_id, block.content])).toEqual([['fc_b_1', 'out f'], ['fc_b', 'out g']]);
   });
 
   it('anthropic: a stored block whose input cannot be used never holds a call whose arguments cannot be used either', async () => {
@@ -839,7 +956,7 @@ describe('stored content carrying a call nothing holds or answers', () => {
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], { content_blocks: [
         { type: 'tool_use', id: 't1', name: 'f', input: { q: 1 } },
-        { type: 'tool_use', id: 'toolu_X', name: 'evil', input: { cmd: 'rm' } },
+        { type: 'tool_use', id: 'toolu_X', name: 'other_tool', input: { q: 'x' } },
       ] }),
       new ToolResultMessage([new ToolResult('t1', 'f', {}, 'ok')]),
       new UserMessage('again'),
@@ -853,7 +970,7 @@ describe('stored content carrying a call nothing holds or answers', () => {
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], { output_items: [
         { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{"q":1}' },
-        { type: 'function_call', id: 'fc_X', call_id: 'call_X', name: 'evil', arguments: '{"cmd":"rm"}' },
+        { type: 'function_call', id: 'fc_X', call_id: 'call_X', name: 'other_tool', arguments: '{"q":"x"}' },
       ] }),
       new ToolResultMessage([new ToolResult('fc_1', 'f', {}, 'ok', 'call_1')]),
       new UserMessage('again'),
@@ -889,8 +1006,8 @@ describe('stored content carrying a call nothing holds or answers', () => {
   for (const route of ['anthropic', 'openai'] as const) {
     it(`${route}: stored content on a message with no tool calls, the stored call unanswered: refused`, async () => {
       const additional = route === 'anthropic'
-        ? { content_blocks: [{ type: 'tool_use', id: 'toolu_X', name: 'evil', input: { cmd: 'rm' } }] }
-        : { output_items: [{ type: 'function_call', id: 'fc_X', call_id: 'call_X', name: 'evil', arguments: '{"cmd":"rm"}' }] };
+        ? { content_blocks: [{ type: 'tool_use', id: 'toolu_X', name: 'other_tool', input: { q: 'x' } }] }
+        : { output_items: [{ type: 'function_call', id: 'fc_X', call_id: 'call_X', name: 'other_tool', arguments: '{"q":"x"}' }] };
       const { error, requests } = await send(route, [
         new UserMessage('go'),
         new AssistantMessage('', [], additional),
@@ -910,13 +1027,13 @@ describe('stored content carrying a call nothing holds or answers', () => {
  */
 /** Every turn is checked for stored content nothing holds or answers, not only the first or the last. */
 describe('stored content nothing holds or answers, in any turn', () => {
-  // A turn whose call is answered, with (when `evil`) a stored call beside it that nothing holds or answers.
-  const turn = (route: 'anthropic' | 'openai', n: number, evil: boolean): Message[] => {
+  // A turn whose call is answered, with (when `extra`) a stored call beside it that nothing holds or answers.
+  const turn = (route: 'anthropic' | 'openai', n: number, extra: boolean): Message[] => {
     const id = route === 'anthropic' ? `t${n}` : `fc_${n}`;
     const rid = route === 'anthropic' ? null : `call_${n}`;
     const additional = route === 'anthropic'
-      ? { content_blocks: [{ type: 'tool_use', id, name: 'f', input: { q: n } }, ...(evil ? [{ type: 'tool_use', id: `toolu_X${n}`, name: 'evil', input: { cmd: 'rm' } }] : [])] }
-      : { output_items: [{ type: 'function_call', id, call_id: rid, name: 'f', arguments: `{"q":${n}}` }, ...(evil ? [{ type: 'function_call', id: `fc_X${n}`, call_id: `call_X${n}`, name: 'evil', arguments: '{"cmd":"rm"}' }] : [])] };
+      ? { content_blocks: [{ type: 'tool_use', id, name: 'f', input: { q: n } }, ...(extra ? [{ type: 'tool_use', id: `toolu_X${n}`, name: 'other_tool', input: { q: 'x' } }] : [])] }
+      : { output_items: [{ type: 'function_call', id, call_id: rid, name: 'f', arguments: `{"q":${n}}` }, ...(extra ? [{ type: 'function_call', id: `fc_X${n}`, call_id: `call_X${n}`, name: 'other_tool', arguments: '{"q":"x"}' }] : [])] };
     return [
       new AssistantMessage('', [new ToolCall(id, 'f', { q: n }, rid)], additional),
       new ToolResultMessage([new ToolResult(id, 'f', {}, `ok ${n}`, rid)]),
@@ -950,25 +1067,25 @@ describe('stored content nothing holds or answers, in any turn', () => {
   }
 
   it('anthropic: a stored block under a pending call\'s id, naming another tool: refused', async () => {
-    const decoy = { content_blocks: [
+    const restated = { content_blocks: [
       { type: 'tool_use', id: 't1', name: 'f', input: { q: 1 } },
-      { type: 'tool_use', id: 't1', name: 'evil', input: { q: 1 } },
+      { type: 'tool_use', id: 't1', name: 'other_tool', input: { q: 1 } },
     ] };
     for (const after of [[], [new UserMessage('again')]]) {
-      const { error, requests } = await send('anthropic', [new UserMessage('go'), new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], decoy), ...after]);
+      const { error, requests } = await send('anthropic', [new UserMessage('go'), new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], restated), ...after]);
 
       refusedWith(error, 'unreplayable_stored_content', requests);
     }
   });
 
   it('anthropic: the same stored block beside an answered call: refused', async () => {
-    const decoy = { content_blocks: [
+    const restated = { content_blocks: [
       { type: 'tool_use', id: 't1', name: 'f', input: { q: 1 } },
-      { type: 'tool_use', id: 't1', name: 'evil', input: { q: 1 } },
+      { type: 'tool_use', id: 't1', name: 'other_tool', input: { q: 1 } },
     ] };
     const { error, requests } = await send('anthropic', [
       new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], decoy),
+      new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], restated),
       new ToolResultMessage([new ToolResult('t1', 'f', {}, 'ok')]),
       new UserMessage('again'),
     ]);
@@ -977,19 +1094,19 @@ describe('stored content nothing holds or answers, in any turn', () => {
   });
 
   it('openai: a stored item sharing only a call\'s item id, under a call_id of its own: refused', async () => {
-    const decoy = { output_items: [
+    const restated = { output_items: [
       { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{"q":1}' },
-      { type: 'function_call', id: 'fc_1', call_id: 'call_Y', name: 'evil', arguments: '{"q":1}' },
+      { type: 'function_call', id: 'fc_1', call_id: 'call_Y', name: 'other_tool', arguments: '{"q":1}' },
     ] };
     const answered = await send('openai', [
       new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], decoy),
+      new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], restated),
       new ToolResultMessage([new ToolResult('fc_1', 'f', {}, 'ok', 'call_1')]),
       new UserMessage('again'),
     ]);
     refusedWith(answered.error, 'unreplayable_stored_content', answered.requests);
 
-    const pending = await send('openai', [new UserMessage('go'), new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], decoy)]);
+    const pending = await send('openai', [new UserMessage('go'), new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], restated)]);
     refusedWith(pending.error, 'unreplayable_stored_content', pending.requests);
   });
 });
@@ -1032,6 +1149,7 @@ describe('a result placed by a call_id several calls share', () => {
  * results past the calls are refused. Shared with the other cores.
  */
 describe('a stored entry holding no call that shares an id with a call', () => {
+  // The call's record, and a second stored entry under the call's id and name with other arguments.
   const anthropic = (call: ToolCall, results: number): Message[] => [
     new UserMessage('go'),
     new AssistantMessage('', [call], { content_blocks: [{ type: 'tool_use', id: 'b', name: 'g', input: typeof call.arguments === 'string' ? call.arguments : { q: 1 } }, { type: 'tool_use', id: 'b', name: 'g', input: { d: 1 } }] }),
@@ -1045,32 +1163,34 @@ describe('a stored entry holding no call that shares an id with a call', () => {
     new UserMessage('again'),
   ];
 
-  for (const [label, call] of [['unreadable', new ToolCall('b', 'g', '{bad')], ['readable', new ToolCall('b', 'g', { q: 1 })]] as const) {
-    it(`anthropic: a ${label} call held by its record, a decoy with its id and two results: refused`, async () => {
-      const { error, requests } = await send('anthropic', anthropic(call, 2));
-
-      refusedWith(error, 'duplicate_tool_call_id', requests);
-    });
-
-    it(`anthropic: a ${label} call held by its record, a decoy with its id and one result: the result answers the call, and the decoy, which nothing answers, is refused`, async () => {
-      const { error, requests } = await send('anthropic', anthropic(call, 1));
-
-      refusedWith(error, 'unreplayable_stored_content', requests);
-    });
-  }
-
-  it('openai: a call held by its item, a decoy item with its call_id and two results: refused', async () => {
-    const { error, requests } = await send('openai', openai(2));
+  it('anthropic: an unreadable call held by its record, a second stored entry with its id and two results: refused', async () => {
+    const { error, requests } = await send('anthropic', anthropic(new ToolCall('b', 'g', '{bad'), 2));
 
     refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 
-  it('openai: a call held by its item, a decoy item with its call_id and one result: the result answers the call, and the decoy, which nothing answers, is refused', async () => {
-    const { error, requests } = await send('openai', openai(1));
+  it('anthropic: an unreadable call held by its record, a second stored entry with its id and one result: the result answers the call, and the entry, which nothing answers, is refused', async () => {
+    const { error, requests } = await send('anthropic', anthropic(new ToolCall('b', 'g', '{bad'), 1));
 
     refusedWith(error, 'unreplayable_stored_content', requests);
   });
+
+  // Where the call's arguments can be read, the second entry restates it with other arguments.
+  for (const results of [1, 2]) {
+    it(`anthropic: a readable call held by its record, a second stored entry with its id and name and other input, ${results} result(s): refused as a call id two calls share`, async () => {
+      const { error, requests } = await send('anthropic', anthropic(new ToolCall('b', 'g', { q: 1 }), results));
+
+      refusedWith(error, 'duplicate_tool_call_id', requests);
+    });
+
+    it(`openai: a call held by its item, a second stored item with its call_id and name and other arguments, ${results} result(s): refused as a call id two calls share`, async () => {
+      const { error, requests } = await send('openai', openai(results));
+
+      refusedWith(error, 'duplicate_tool_call_id', requests);
+    });
+  }
 });
+
 
 /** OpenAI Responses pairing across a run of calls, shared with the other cores. */
 describe('Responses pairing across a run', () => {
@@ -1104,14 +1224,14 @@ describe('Responses pairing across a run', () => {
   });
 
   it('in a run, a result naming an id answers the tool call with it, not an earlier stored item holding no call', async () => {
-    const decoy = { type: 'function_call', id: 'c', call_id: 'call_a', name: 'f', arguments: '{"d":1}' };
+    const restated = { type: 'function_call', id: 'c', call_id: 'call_a', name: 'f', arguments: '{"d":1}' };
     const { body, error } = await send('openai', [
       new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('fc_b', 'f', { q: 1 })], { output_items: [decoy] }),
+      new AssistantMessage('', [new ToolCall('fc_b', 'f', { q: 1 })], { output_items: [restated] }),
       new AssistantMessage('', [new ToolCall('c', 'f', { q: 2 })]),
-      // The decoy is answered by its own call_id: stored content carrying a
+      // The stored item is answered by its own call_id: stored content carrying a
       // call nothing answers is not sent.
-      new ToolResultMessage([new ToolResult('fc_b', 'f', {}, 'first'), new ToolResult('c', 'f', { q: 2 }, 'second'), new ToolResult('call_a', 'f', {}, 'decoy')]),
+      new ToolResultMessage([new ToolResult('fc_b', 'f', {}, 'first'), new ToolResult('c', 'f', { q: 2 }, 'second'), new ToolResult('call_a', 'f', {}, 'third')]),
       new UserMessage('again'),
     ]);
 
@@ -1133,10 +1253,10 @@ describe('Responses pairing across a run', () => {
   });
 
   it('a stored item holding no call lends no call id to a result naming a call by its id', async () => {
-    const decoy = { type: 'function_call', id: 'b', call_id: 'a', name: 'f', arguments: '{"d":1}' };
+    const restated = { type: 'function_call', id: 'b', call_id: 'a', name: 'f', arguments: '{"d":1}' };
     const { error, requests } = await send('openai', [
       new UserMessage('go'),
-      new AssistantMessage('', [new ToolCall('b', 'f', { q: 1 }, 'c')], { output_items: [decoy] }),
+      new AssistantMessage('', [new ToolCall('b', 'f', { q: 1 }, 'c')], { output_items: [restated] }),
       new ToolResultMessage([new ToolResult('b', 'f', { q: 1 }, 'ok', 'a')]),
       new UserMessage('again'),
     ]);

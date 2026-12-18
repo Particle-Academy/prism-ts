@@ -22,7 +22,7 @@ import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from 
 // calls, with or without stored provider content, then one result per call.
 // Ids come from a small pool (so repeated, empty and provider-shaped `call_*`
 // / `fc_*` ids occur, in any order) or are made distinct. Stored content
-// holds some of the turn's own calls and, sometimes, a decoy: a stored call
+// holds some of the turn's own calls and, sometimes, a stray entry: a stored call
 // sharing an id with one of the turn's calls but with another name or other
 // arguments, which must never stand in for that call. Each conversation is
 // sent through Prism.text().withMessages() to every provider with a recording
@@ -38,7 +38,7 @@ import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from 
 // ids repeated across turns, or within one, never stop a request: a
 // conversation with none of the hazards below MUST be sent, on every
 // provider. A hazard (a result a turn late, a result naming no call, an empty
-// id, a stored decoy, unusable arguments, and on OpenAI a result id that
+// id, a stray stored entry, unusable arguments, and on OpenAI a result id that
 // disagrees with its call) may be refused, with nothing sent. Every request
 // that IS sent is checked against the ground truth the generator knows, read
 // off the wire alone: no two calls or results share an id, each turn sends
@@ -98,7 +98,7 @@ interface Delivered { key: string; content: string }
 
 interface Shape {
   steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean;
-  partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; decoy: boolean;
+  partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; stray: boolean;
   malformed: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; late: boolean; identical: boolean;
 }
 
@@ -140,7 +140,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
   const messages: Message[] = [];
   const shape: Shape = {
     steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false,
-    partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, decoy: false,
+    partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, stray: false,
     malformed: false, droppedResultId: false, wrongResultId: false, ghost: false, late: false, identical: false,
   };
   const expected: Expected[] = [];
@@ -184,14 +184,14 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
      * name or its own. (Stored content with a call's id and arguments is that
      * call, whatever its name.)
      */
-    const decoyOf = (call: ToolCall): { name: string; args: JsonObject } => (rng.chance(0.5)
-      ? { name: 'other', args: { q: `decoy-other-${step}` } }
-      : { name: call.name, args: { q: `decoy-${step}` } });
+    const strayOf = (call: ToolCall): { name: string; args: JsonObject } => (rng.chance(0.5)
+      ? { name: 'other', args: { q: `stray-other-${step}` } }
+      : { name: call.name, args: { q: `stray-${step}` } });
 
     const anthropicHeld = new Set<ToolCall>();
     if (rng.chance(0.6)) {
       // Anthropic blocks: text, thinking, a fallback block, some of the turn's
-      // own tool_use blocks and perhaps a decoy, in a random order.
+      // own tool_use blocks and perhaps a stray entry, in a random order.
       const blocks: JsonObject[] = [];
       const own = new Map<JsonObject, ToolCall>();
       for (const call of calls) {
@@ -202,9 +202,9 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       }
       if (rng.chance(0.3)) {
         const target = rng.pick(calls);
-        const decoy = decoyOf(target);
-        blocks.push({ type: 'tool_use', id: target.id, name: decoy.name, input: decoy.args });
-        shape.decoy = true;
+        const stray = strayOf(target);
+        blocks.push({ type: 'tool_use', id: target.id, name: stray.name, input: stray.args });
+        shape.stray = true;
       }
       if (text !== '') blocks.push({ type: 'text', text });
       if (rng.chance(0.4)) { blocks.push({ type: 'thinking', thinking: 'Thinking.', signature: 'sig' }); shape.thinking = true; }
@@ -227,7 +227,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     const openaiHeld = new Set<ToolCall>();
     if (rng.chance(0.6)) {
       // OpenAI output items: reasoning, the message, some of the turn's own
-      // calls and perhaps a decoy. A call with no result id is stored in
+      // calls and perhaps a stray entry. A call with no result id is stored in
       // either shape: the stream's (the call's id is the item's call_id) or
       // under its item id with a call_id the call does not know.
       const own: JsonObject[] = [];
@@ -258,18 +258,18 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         emitted.push({ call, wire: item.call_id, itemId: item.id });
       }
       if (rng.chance(0.3)) {
-        // A decoy shares the target's call_id, or, for a call with no result
+        // A stray entry shares the target's call_id, or, for a call with no result
         // id, its item id.
         const target = rng.pick(calls);
-        const decoy = decoyOf(target);
+        const stray = strayOf(target);
         const byItemId = target.resultId === null && rng.chance(0.5);
         const item = byItemId
-          ? { type: 'function_call', id: target.id, call_id: `d_${target.id}`, name: decoy.name, arguments: JSON.stringify(decoy.args) }
-          : { type: 'function_call', id: `fd_${target.id}`, call_id: target.resultId ?? target.id, name: decoy.name, arguments: JSON.stringify(decoy.args) };
+          ? { type: 'function_call', id: target.id, call_id: `d_${target.id}`, name: stray.name, arguments: JSON.stringify(stray.args) }
+          : { type: 'function_call', id: `fd_${target.id}`, call_id: target.resultId ?? target.id, name: stray.name, arguments: JSON.stringify(stray.args) };
         own.push(item);
         emitted.push({ call: null, wire: item.call_id, itemId: item.id });
-        turn.openai.push({ key: String(item.call_id), name: decoy.name, args: canonical(decoy.args) });
-        shape.decoy = true;
+        turn.openai.push({ key: String(item.call_id), name: stray.name, args: canonical(stray.args) });
+        shape.stray = true;
       }
       const items: JsonObject[] = [];
       if (rng.chance(0.5)) items.push({ type: 'reasoning', id: `rs_${step}`, summary: [] });
@@ -328,7 +328,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
 
   // What may stop a request, per provider. Result ids are on OpenAI's wire
   // only, so one that disagrees with its call is a hazard there alone.
-  const common = shape.late || shape.ghost || shape.empty || shape.decoy || shape.malformed;
+  const common = shape.late || shape.ghost || shape.empty || shape.stray || shape.malformed;
   const hazard = { anthropic: common, openai: common || shape.wrongResultId, mistral: common };
 
   return { messages, shape, expected, answers, hazard };
@@ -477,8 +477,8 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
     // id, that each provider really sent.
     const malformedSent = { anthropic: 0, openai: 0, mistral: 0 };
     const repeatedSent = { anthropic: 0, openai: 0, mistral: 0 };
-    // Conversations with a stored decoy (which nothing can answer) refused as such.
-    const decoysRefused = { anthropic: 0, openai: 0, mistral: 0 };
+    // Conversations with a stray stored entry (which nothing can answer) refused as such.
+    const strayRefused = { anthropic: 0, openai: 0, mistral: 0 };
     for (let i = 0; i < examples; i += 1) {
       const seed = (base + i) >>> 0;
       const { messages, shape, expected, answers, hazard } = generate(seed);
@@ -490,10 +490,10 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
         if (refused !== null || body === null) {
           // Only a hazard may stop a request, and nothing may be sent first.
           problems = hazard[provider] && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), ${hazard[provider] ? 'a hazard' : 'with no hazard'}`];
-          // Stored content carrying a call nothing holds or answers: only a decoy is.
+          // Stored content carrying a call nothing holds or answers: only a stray entry is.
           if (refused === 'unreplayable_stored_content') {
-            if (!shape.decoy || provider === 'mistral') problems.push(`refused as unreplayable stored content with no decoy`);
-            else decoysRefused[provider] += 1;
+            if (!shape.stray || provider === 'mistral') problems.push(`refused as unreplayable stored content with no stray entry`);
+            else strayRefused[provider] += 1;
           }
           if (problems.length === 0) refusedRight += 1;
         } else {
@@ -507,15 +507,15 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
     }
     // The generator reaches every shape it is meant to.
     if (examples >= DEFAULT_EXAMPLES) {
-      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'decoy', 'droppedResultId', 'wrongResultId', 'ghost', 'late', 'identical', 'malformed'] as const) {
+      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'stray', 'droppedResultId', 'wrongResultId', 'ghost', 'late', 'identical', 'malformed'] as const) {
         expect(seen.some(({ shape }) => shape[key]), key).toBe(true);
       }
       expect(seen.some(({ shape }) => shape.steps > 1), 'several steps').toBe(true);
       expect(seen.some(({ shape }) => !shape.blocks && !shape.items), 'no stored provider content').toBe(true);
-      // A decoy shares a call's id, or is answered by no result: it carries a
+      // A stray entry shares a call's id, or is answered by no result: it carries a
       // call nothing holds or answers, and is refused as such.
-      expect(decoysRefused.openai, 'OpenAI decoys refused as unreplayable stored content').toBeGreaterThan(0);
-      expect(decoysRefused.anthropic, 'Anthropic decoys refused as unreplayable stored content').toBeGreaterThan(0);
+      expect(strayRefused.openai, 'OpenAI stray entries refused as unreplayable stored content').toBeGreaterThan(0);
+      expect(strayRefused.anthropic, 'Anthropic stray entries refused as unreplayable stored content').toBeGreaterThan(0);
       expect(seen.some(({ shape, sent }) => shape.items && shape.noResultId && sent.openai), 'OpenAI calls with no result id, sent').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.itemIdShape && shape.droppedResultId && sent.openai), 'OpenAI results with no result id resolved through a held call, sent').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.ghost && sent.openai), 'an OpenAI result naming no call, passed through').toBe(true);

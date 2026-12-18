@@ -156,8 +156,9 @@ describe('a tool call whose arguments could not be parsed', () => {
   }
 
   // The replay path: the stored provider content does not hold the call, so
-  // the call is sent after it (G-416). Unanswered and unusable, it must fail
-  // the same way rather than be dropped from the request.
+  // the call is sent after it. Unanswered and unusable, it must fail the same
+  // way rather than be dropped from the request; answered, with no stored
+  // entry claiming its id, it is sent with {} as with no stored content.
   const storedContent: ['anthropic' | 'openai', JsonObject][] = [
     ['anthropic', { content_blocks: [{ type: 'text', text: 'Checking.' }] }],
     ['openai', { output_items: [{ id: 'msg_0', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Checking.' }] }] }],
@@ -177,15 +178,19 @@ describe('a tool call whose arguments could not be parsed', () => {
       expect(calls).toHaveLength(0);
     });
 
-    it(`${provider}: replaying ${Object.keys(stored)[0]} refuses a call it does not hold, with unusable arguments, even once answered`, async () => {
+    it(`${provider}: replaying ${Object.keys(stored)[0]} sends a call it does not hold, with unusable arguments, with {} once answered`, async () => {
       const { transport, calls } = recording(provider);
 
-      await expect(Prism.text().using(provider, 'm', { transport }).withMessages([
+      expect(await failureOf(() => Prism.text().using(provider, 'm', { transport }).withMessages([
         new UserMessage('Weather?'),
         new AssistantMessage('Checking.', [new ToolCall('call_1', 'weather', MALFORMED, 'call_1')], stored),
         new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'Tool call arguments are not valid JSON', 'call_1')]),
-      ]).asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'malformed_tool_call_arguments');
-      expect(calls).toHaveLength(0);
+      ]).asText())).toBeNull();
+      const body = JSON.parse(String(calls[0]?.body ?? '{}')) as { messages?: { content: unknown }[]; input?: JsonObject[] };
+      const sent = provider === 'anthropic'
+        ? (body.messages ?? []).flatMap((message) => (Array.isArray(message.content) ? message.content as JsonObject[] : [])).filter((block) => block.type === 'tool_use').map((block) => block.input)
+        : (body.input ?? []).filter((item) => item.type === 'function_call').map((item) => item.arguments);
+      expect(sent).toEqual([provider === 'anthropic' ? {} : '{}']);
     });
   }
 
@@ -460,10 +465,11 @@ describe('a tool call whose arguments could not be parsed', () => {
     ]],
   ];
 
-  // Stored content carrying a call that shares the id of a call it does not
-  // hold takes no result, so nothing can ever answer it: refused.
-  const storedDecoys: ['anthropic' | 'openai', string, (UserMessage | AssistantMessage | ToolResultMessage)[]][] = [
-    ['openai', 'stored items repeat a call_id', [
+  // Stored content restating a call under its id without being it: the same
+  // name with other arguments is a call id two calls share, another name is
+  // refused as stored content.
+  const storedRestatements: ['anthropic' | 'openai', string, string, (UserMessage | AssistantMessage | ToolResultMessage)[]][] = [
+    ['openai', 'stored items repeat a call_id', 'duplicate_tool_call_id', [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1')], {
         output_items: [
@@ -472,7 +478,7 @@ describe('a tool call whose arguments could not be parsed', () => {
         ],
       }),
     ]],
-    ['anthropic', 'a stored tool_use shares an id with a different call', [
+    ['anthropic', 'a stored tool_use shares an id with a different call', 'unreplayable_stored_content', [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 })], {
         content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'other', input: { secret: 's' } }],
@@ -480,12 +486,12 @@ describe('a tool call whose arguments could not be parsed', () => {
     ]],
   ];
 
-  for (const [route, label, history] of storedDecoys) {
+  for (const [route, label, code, history] of storedRestatements) {
     it(`${route}: refuses a request where ${label}, sending nothing`, async () => {
       const { transport, calls } = recording(route);
 
       await expect(Prism.text().using(route, 'm', { transport }).withMessages(history).asText()).rejects.toSatisfy(
-        (error: unknown) => error instanceof PrismError && error.code === 'unreplayable_stored_content' && !/secret/.test(error.message),
+        (error: unknown) => error instanceof PrismError && error.code === code && !/secret/.test(error.message),
       );
       expect(calls).toHaveLength(0);
     });
