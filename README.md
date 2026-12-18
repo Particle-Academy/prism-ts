@@ -250,10 +250,18 @@ result's id, or its id and tool name, names exactly one call; otherwise they
 keep the order you gave them. Results naming one id then answer that id's calls
 strictly in order. When which call a result
 answers cannot be known (an id with fewer results than calls, or more, a result
-whose tool name or arguments belong to another call with its id, or a result
-for an earlier turn) the request is refused with `duplicate_tool_call_id`
-before anything is sent. A tool call or result with an empty id is refused with
+whose tool name or arguments are not those of the call it pairs with where that
+call's id appears more than once in the request, or a result for an earlier
+turn) the request is refused with `duplicate_tool_call_id` before anything is
+sent. A tool call or result with an empty id is refused with
 `invalid_tool_call_id`.
+
+A streamed OpenAI Responses tool call has a different shape from a complete
+one, and from the PHP reference's streamed call. Read whole, a call's `id` is
+its item id and its `resultId` is its `call_id`. Streamed, the `ToolCall`'s
+`id` is its `call_id` and it has no `resultId`; the item id is the
+`ToolCallEvent`'s `messageId`. The reference gives a streamed call the
+complete shape. Both shapes are sent and paired by their `call_id`.
 
 Provider tools (`withProviderTools()`) are sent on Anthropic and OpenAI
 Responses. Mistral and OpenAI Chat Completions have no mapping for them and

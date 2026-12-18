@@ -148,6 +148,9 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
   const tried = new Map<string, number>();
   const out = [...messages];
   let latest: Latest | null = null;
+  // The ids (and on Responses the call_ids) more than one call of the whole
+  // request carries: a result for such a call must not contradict it.
+  const repeated = repeatedCallIds(messages, resultIds);
 
   const reserve = (id: string): void => {
     if (id === '') return;
@@ -277,7 +280,7 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
         // the map's own pairing to decide, unless on Responses it carries a
         // call_id, which it pairs by.
         if (result.toolCallId === '' && !(resultIds && result.toolCallResultId !== null && result.toolCallResultId !== '')) return result;
-        const entry = pairedCall(latest, result, resultIds);
+        const entry = pairedCall(latest, result, resultIds, repeated);
         if (entry === null) {
           // Names no call of the message it answers: sent under its own id,
           // unless an id it names was already sent, when it could answer
@@ -365,7 +368,7 @@ interface Latest {
  *   Responses, its call_id) and its own id, name or arguments are not those
  *   of the call it takes in order.
  */
-function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolean): Entry | null {
+function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolean, repeated: ReadonlySet<string> = new Set()): Entry | null {
   if (latest === null) return null;
   const rid = result.toolCallResultId;
   const byCallId = resultIds && rid !== null && rid !== '';
@@ -380,7 +383,7 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
     if (found !== undefined && ((ownId !== '' && ownId !== found.id && ownId !== found.resultId) || contradicts(result, found))) throw PrismError.duplicateToolCallId();
   }
   // An empty id is no id: such a result names its call by its call_id alone.
-  if (result.toolCallId === '' && sharing !== undefined) return answeredByCallId(latest, sharing, result);
+  if (result.toolCallId === '' && sharing !== undefined) return answeredByCallId(latest, sharing, result, repeated);
   let key = result.toolCallId;
   let named = key === '' ? [] : latest.byKey.get(key) ?? [];
   // On Responses a result pairs by its call_id: one whose id names no call of
@@ -390,7 +393,7 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   const viaResultId = named.length === 0 && byResultId !== undefined;
   if (viaResultId && byResultId !== undefined) {
     // Calls with no id of their own are found by their call_id alone.
-    if (byResultId === '' && sharing !== undefined) return answeredByCallId(latest, sharing, result);
+    if (byResultId === '' && sharing !== undefined) return answeredByCallId(latest, sharing, result, repeated);
     key = byResultId;
     named = latest.byKey.get(key) ?? [];
     // Placed by its call_id alone: every call sharing it must be answered (see refuseUnpaired()).
@@ -410,10 +413,12 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   if (taken >= named.length) throw PrismError.duplicateToolCallId();
   const chosen = named[taken]!;
   const stated = chosen.call ?? chosen.states ?? null;
-  // Where an id is shared, a result must not contradict the call it takes.
-  // A lone call's arguments are never compared; found only by its call_id,
-  // a result naming another tool does not answer it.
-  if (named.length > 1 && stated !== null && contradicts(result, stated)) throw PrismError.duplicateToolCallId();
+  // Where an id is shared (in its turn, or anywhere in the request), a
+  // result must not contradict the call it takes. Only the arguments of a
+  // call whose ids appear once in the whole request are never compared;
+  // found only by its call_id, a result naming another tool does not answer it.
+  const shared = named.length > 1 || (chosen.call !== null && repeatsIn(repeated, chosen.call, resultIds));
+  if (shared && stated !== null && contradicts(result, stated)) throw PrismError.duplicateToolCallId();
   if (viaResultId && stated !== null && namesOtherTool(result, stated)) throw PrismError.duplicateToolCallId();
   latest.answered.set(key, taken + 1);
   if (chosen.call !== null) latest.answeredCalls.add(chosen.call);
@@ -431,9 +436,9 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
  *   answered, when the result contradicts the call, or when the call has an
  *   id whose results are not yet up to it (they take its calls in order)
  */
-function answeredByCallId(latest: Latest, sharing: readonly ToolCall[], result: ToolResult): Entry {
+function answeredByCallId(latest: Latest, sharing: readonly ToolCall[], result: ToolResult, repeated: ReadonlySet<string>): Entry {
   const found = sharing.find((call) => !latest.answeredCalls.has(call));
-  if (found === undefined || namesOtherTool(result, found) || (sharing.length > 1 && contradicts(result, found))) throw PrismError.duplicateToolCallId();
+  if (found === undefined || namesOtherTool(result, found) || ((sharing.length > 1 || repeatsIn(repeated, found, true)) && contradicts(result, found))) throw PrismError.duplicateToolCallId();
   const calls = (latest.byKey.get(found.id) ?? []).filter((entry) => entry.call !== null);
   const entry = calls.find((candidate) => candidate.call === found)!;
   if (found.id !== '') {
@@ -445,6 +450,31 @@ function answeredByCallId(latest: Latest, sharing: readonly ToolCall[], result: 
   latest.placedByCallId.add(found.resultId!);
   latest.answeredCalls.add(found);
   return entry;
+}
+
+/** The ids (and, with `resultIds`, call_ids, kept apart) more than one tool call of the request carries. */
+function repeatedCallIds(messages: readonly Message[], resultIds: boolean): Set<string> {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  const count = (id: string | null): void => {
+    if (id === null || id === '') return;
+    if (seen.has(id)) repeated.add(id);
+    seen.add(id);
+  };
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    for (const call of message.toolCalls) {
+      count(call.id);
+      // On Responses a call is also sent under its call_id (its result id, else its id).
+      if (resultIds) count(`\u0000${call.resultId ?? call.id}`);
+    }
+  }
+  return repeated;
+}
+
+/** Whether `call`'s id (or, with `resultIds`, its call_id) is one more than one call of the request carries. */
+function repeatsIn(repeated: ReadonlySet<string>, call: ToolCall, resultIds: boolean): boolean {
+  return repeated.has(call.id) || (resultIds && repeated.has(`\u0000${call.resultId ?? call.id}`));
 }
 
 /** Whether a result names a tool that is not the call's (a result naming none says nothing). */
