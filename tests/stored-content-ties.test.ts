@@ -714,6 +714,44 @@ describe('a result for a lone call', () => {
 });
 
 /**
+ * A result placed by its call_id alone (its own id names no call, or is
+ * empty) where several calls share that call_id: every call sharing it must
+ * be answered, or which one each result answers cannot be known. Shared with
+ * the other cores.
+ */
+describe('a result placed by a call_id several calls share', () => {
+  const step = (calls: ToolCall[], results: ToolResult[]): Message[] => [
+    new UserMessage('go'), new AssistantMessage('', calls), new ToolResultMessage(results), new UserMessage('again'),
+  ];
+  const withItemIds = [new ToolCall('fc_1', 'f', { q: '1' }, 'call_a'), new ToolCall('fc_2', 'f', { q: '2' }, 'call_a')];
+  for (const [label, messages] of [
+    ['two calls with item ids, one result with an empty id', step(withItemIds, [new ToolResult('', 'f', {}, 'R', 'call_a')])],
+    ['two calls with item ids, one result whose id is the call_id', step(withItemIds, [new ToolResult('call_a', 'f', {}, 'R', 'call_a')])],
+    ['a call with an empty item id first, then one with an item id, one result with an empty id', step([new ToolCall('', 'f', { q: '1' }, 'call_a'), new ToolCall('x', 'f', { q: '2' }, 'call_a')], [new ToolResult('', 'f', {}, 'R', 'call_a')])],
+    ['a call with an item id first, then one with an empty item id, one result with an empty id', step([new ToolCall('x', 'f', { q: '1' }, 'call_a'), new ToolCall('', 'f', { q: '2' }, 'call_a')], [new ToolResult('', 'f', {}, 'R', 'call_a')])],
+  ] as const) {
+    it(`openai: ${label}: refused`, async () => {
+      const { error, requests } = await send('openai', messages as unknown as Message[]);
+
+      refusedWith(error, 'duplicate_tool_call_id', requests);
+    });
+  }
+
+  it('openai: two calls with item ids, each answered by a result placed by the call_id: sent, each on its own call', async () => {
+    const { body, error } = await send('openai', step(withItemIds, [new ToolResult('', 'f', {}, 'R1', 'call_a'), new ToolResult('', 'f', {}, 'R2', 'call_a')]));
+
+    expect(error).toBeNull();
+    expect(responsesWire(body)).toEqual(['call_a', 'call_a_1', 'call_a=R1', 'call_a_1=R2']);
+  });
+
+  it('openai: two calls with item ids, one answered by its own id: sent (a result naming its call is placed by it)', async () => {
+    const { error } = await send('openai', step(withItemIds, [new ToolResult('fc_1', 'f', {}, 'R', 'call_a')]));
+
+    expect(error).toBeNull();
+  });
+});
+
+/**
  * A stored block or item holding no call that shares an id with a call of its
  * message takes no result: a result naming that id answers the call, and
  * results past the calls are refused. Shared with the other cores.
