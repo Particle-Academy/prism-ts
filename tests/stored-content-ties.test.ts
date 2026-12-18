@@ -714,6 +714,80 @@ describe('a result for a lone call', () => {
 });
 
 /**
+ * Stored content carrying a call that no tool call of its message holds and
+ * no result answers is a call the host never saw and never answered: refused
+ * before anything is sent. Shared with the other cores.
+ */
+describe('stored content carrying a call nothing holds or answers', () => {
+  it('anthropic: a stored tool_use beside the record of the turn\'s call, unanswered: refused', async () => {
+    const { error, requests } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], { content_blocks: [
+        { type: 'tool_use', id: 't1', name: 'f', input: { q: 1 } },
+        { type: 'tool_use', id: 'toolu_X', name: 'evil', input: { cmd: 'rm' } },
+      ] }),
+      new ToolResultMessage([new ToolResult('t1', 'f', {}, 'ok')]),
+      new UserMessage('again'),
+    ]);
+
+    refusedWith(error, 'unreplayable_stored_content', requests);
+  });
+
+  it('openai: a stored function_call beside the record of the turn\'s call, unanswered: refused', async () => {
+    const { error, requests } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], { output_items: [
+        { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{"q":1}' },
+        { type: 'function_call', id: 'fc_X', call_id: 'call_X', name: 'evil', arguments: '{"cmd":"rm"}' },
+      ] }),
+      new ToolResultMessage([new ToolResult('fc_1', 'f', {}, 'ok', 'call_1')]),
+      new UserMessage('again'),
+    ]);
+
+    refusedWith(error, 'unreplayable_stored_content', requests);
+  });
+
+  it('anthropic: stored blocks on a message with no tool calls, the stored call answered: sent', async () => {
+    const { body, error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { content_blocks: [{ type: 'tool_use', id: 'toolu_X', name: 'f', input: { q: 1 } }] }),
+      new ToolResultMessage([new ToolResult('toolu_X', 'f', {}, 'ok')]),
+      new UserMessage('again'),
+    ]);
+
+    expect(error).toBeNull();
+    expect(blocksOf(body).filter((block) => block.type === 'tool_result').map((block) => block.tool_use_id)).toEqual(['toolu_X']);
+  });
+
+  it('openai: stored items on a message with no tool calls, the stored call answered: sent', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { output_items: [{ type: 'function_call', id: 'fc_X', call_id: 'call_X', name: 'f', arguments: '{"q":1}' }] }),
+      new ToolResultMessage([new ToolResult('call_X', 'f', {}, 'ok')]),
+      new UserMessage('again'),
+    ]);
+
+    expect(error).toBeNull();
+    expect(responsesWire(body)).toEqual(['call_X', 'call_X=ok']);
+  });
+
+  for (const route of ['anthropic', 'openai'] as const) {
+    it(`${route}: stored content on a message with no tool calls, the stored call unanswered: refused`, async () => {
+      const additional = route === 'anthropic'
+        ? { content_blocks: [{ type: 'tool_use', id: 'toolu_X', name: 'evil', input: { cmd: 'rm' } }] }
+        : { output_items: [{ type: 'function_call', id: 'fc_X', call_id: 'call_X', name: 'evil', arguments: '{"cmd":"rm"}' }] };
+      const { error, requests } = await send(route, [
+        new UserMessage('go'),
+        new AssistantMessage('', [], additional),
+        new UserMessage('again'),
+      ]);
+
+      refusedWith(error, 'unreplayable_stored_content', requests);
+    });
+  }
+});
+
+/**
  * A result placed by its call_id alone (its own id names no call, or is
  * empty) where several calls share that call_id: every call sharing it must
  * be answered, or which one each result answers cannot be known. Shared with
