@@ -720,6 +720,75 @@ describe('a call id repeated across steps', () => {
   }
 });
 
+/** Stored content holding no call counts by its ids when finding the ids that repeat in the request. */
+describe('a stored entry holding no call whose id repeats in another step', () => {
+  // Step one: a stored tool_use holding no call, answered. Step two: a call under the same id.
+  const anthropic = (first: JsonObject, second: JsonObject): Message[] => [
+    new UserMessage('go'),
+    new AssistantMessage('', [], { content_blocks: [{ type: 'tool_use', id: 'c1', name: 'probe', input: { q: 'a' } }] }),
+    new ToolResultMessage([new ToolResult('c1', 'probe', first, 'ok a')]),
+    new AssistantMessage('', [new ToolCall('c1', 'probe', { q: 'b' })]),
+    new ToolResultMessage([new ToolResult('c1', 'probe', second, 'ok b')]),
+    new UserMessage('again'),
+  ];
+  // The same on Responses: a stored function_call holding no call, then a call under its call_id.
+  const responses = (first: JsonObject, second: JsonObject): Message[] => [
+    new UserMessage('go'),
+    new AssistantMessage('', [], { output_items: [{ type: 'function_call', id: 'fc_s', call_id: 'call_x', name: 'probe', arguments: '{"q":"a"}' }] }),
+    new ToolResultMessage([new ToolResult('fc_s', 'probe', first, 'ok a', 'call_x')]),
+    new AssistantMessage('', [new ToolCall('fc_2', 'probe', { q: 'b' }, 'call_x')]),
+    new ToolResultMessage([new ToolResult('fc_2', 'probe', second, 'ok b', 'call_x')]),
+    new UserMessage('again'),
+  ];
+
+  it("anthropic: the later step's result stating the stored entry's arguments is refused", async () => {
+    const { error, requests } = await send('anthropic', anthropic({}, { q: 'a' }));
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it("anthropic: the stored entry's result stating the later call's arguments is refused", async () => {
+    const { error, requests } = await send('anthropic', anthropic({ q: 'b' }, {}));
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it('anthropic: results stating their own arguments, or none, are sent', async () => {
+    expect((await send('anthropic', anthropic({}, { q: 'b' }))).error).toBeNull();
+    expect((await send('anthropic', anthropic({ q: 'a' }, { q: 'b' }))).error).toBeNull();
+    expect((await send('anthropic', anthropic({}, {}))).error).toBeNull();
+  });
+
+  it("openai: the later step's result stating the stored item's arguments is refused", async () => {
+    const { error, requests } = await send('openai', responses({}, { q: 'a' }));
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it("openai: the stored item's result stating the later call's arguments is refused", async () => {
+    const { error, requests } = await send('openai', responses({ q: 'b' }, {}));
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it('openai: results stating their own arguments, or none, are sent', async () => {
+    expect((await send('openai', responses({}, { q: 'b' }))).error).toBeNull();
+    expect((await send('openai', responses({ q: 'a' }, { q: 'b' }))).error).toBeNull();
+    expect((await send('openai', responses({}, {}))).error).toBeNull();
+  });
+
+  it("a stored entry whose id appears once in the request leaves its result's arguments uncompared", async () => {
+    const lone = [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { content_blocks: [{ type: 'tool_use', id: 'c1', name: 'probe', input: { q: 'a' } }] }),
+      new ToolResultMessage([new ToolResult('c1', 'probe', { q: 'zz' }, 'ok a')]),
+      new UserMessage('again'),
+    ];
+
+    expect((await send('anthropic', lone)).error).toBeNull();
+  });
+});
+
 /** A lone call's arguments are never compared with its result's. Shared with the other cores. */
 describe('a result for a lone call', () => {
   it('anthropic: stating other arguments, by its id: sent', async () => {
