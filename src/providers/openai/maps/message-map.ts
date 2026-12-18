@@ -232,16 +232,34 @@ function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]
   return call.wire;
 }
 
+/** A call's raw arguments as text: the string as given, or an object's JSON text (null when it has none). */
+function rawText(args: unknown): string | null {
+  if (typeof args === 'string') return args;
+  try {
+    return JSON.stringify(args) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Whether a replayed function_call is this call: the same canonical
- * arguments, whatever its name. Arguments that cannot be read never match. The call's
+ * arguments, whatever its name; for arguments that cannot be read, the
+ * identical record (the same name and raw text). The call's
  * own arguments are read as the mapper sends them, so an unanswered call with
  * unusable arguments still fails with `malformed_tool_call_arguments`.
  */
-function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: boolean): boolean {
-  // Arguments that cannot be parsed are no arguments, on either side: such an
-  // item holds no call, and such a call is held by no item (it is appended).
-  if (toolCall.hasMalformedArguments() || storedMalformed) return false;
+function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: ToolCall | null): boolean {
+  // Arguments that cannot be parsed are no arguments: such a call is held
+  // only by the provider's identical record of it, an item with its tool
+  // name and the very same raw argument text (the ids were matched by the
+  // caller), and such an item holds no other call. A {} placeholder is no
+  // record.
+  if (toolCall.hasMalformedArguments() || storedMalformed !== null) {
+    if (!toolCall.hasMalformedArguments() || storedMalformed === null) return false;
+    const text = rawText(storedMalformed.arguments);
+    return item.name === toolCall.name && text !== null && text === rawText(toolCall.arguments);
+  }
   const expected = canonicalJson(toolCall.parsedArguments());
   try {
     if (typeof item.arguments !== 'string') return false;
@@ -412,7 +430,7 @@ function readStoredCalls(replay: readonly JsonValue[], toolCalls: readonly ToolC
   const held = new Map<number, JsonObject>();
   const claim = (at: number, toolCall: ToolCall, matches: (item: (typeof unclaimed)[number]) => boolean): void => {
     // Only an item with a usable call_id can stand for a call on the wire.
-    const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall, malformedStored.has(item)));
+    const found = unclaimed.findIndex((item) => typeof item.call_id === 'string' && item.call_id !== '' && matches(item) && isSameCall(item, toolCall, malformedStored.get(item) ?? null));
     if (found === -1) return;
     held.set(at, unclaimed.splice(found, 1)[0]!);
   };

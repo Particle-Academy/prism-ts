@@ -413,16 +413,19 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   refuseRoleKeys(stored);
   const unclaimed = stored.flatMap((block, at) => {
     const sent = replayableToolUse(block);
-    // Input that could not be used is no input: such a block holds no call.
     return block.type === 'tool_use' ? [{ at, sent, usable: sent === block }] : [];
   });
   const held = new Map<number, number>();
   for (const [at, toolCall] of message.toolCalls.entries()) {
-    // Arguments that cannot be used are no arguments: such a call is held by no block.
-    if (toolCall.hasMalformedArguments()) continue;
-    const input = sentInput(toolCall);
-    if (input === null) continue;
-    const found = unclaimed.findIndex(({ sent, usable }) => usable && sent.id === toolCall.id && sameInput(sent.input, input));
+    // A call with unusable arguments is held only by the identical record
+    // of it (see isIdenticalRecord()); any other call by a usable block with
+    // its id and input.
+    const malformed = toolCall.hasMalformedArguments();
+    const input = malformed ? null : sentInput(toolCall);
+    if (!malformed && input === null) continue;
+    const found = unclaimed.findIndex(({ at: place, sent, usable }) => (malformed
+      ? !usable && isIdenticalRecord(stored[place]!, toolCall)
+      : usable && sent.id === toolCall.id && sameInput(sent.input, input!)));
     if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
   }
   const heldBlocks = new Set(held.values());
@@ -494,6 +497,28 @@ function sentInput(toolCall: ToolCall): JsonObject | null {
     return toolCall.hasMalformedArguments() ? {} : toolCall.parsedArguments();
   } catch {
     return null;
+  }
+}
+
+/**
+ * Whether a stored tool_use block whose input could not be used is the
+ * provider's own record of `toolCall`, a call whose arguments could not be
+ * used: its id, its tool name and its raw input are the call's own, the
+ * same string or the same JSON text. Nothing else ties such a call to a
+ * stored block, a {} placeholder included.
+ */
+function isIdenticalRecord(block: JsonObject, toolCall: ToolCall): boolean {
+  return block.id === toolCall.id && block.name === toolCall.name && sameRawText(block.input, toolCall.arguments);
+}
+
+/** Whether two raw argument values are the same text: the same string, or objects whose JSON text is the same. */
+function sameRawText(stored: unknown, given: unknown): boolean {
+  if (typeof stored === 'string' || typeof given === 'string') return stored === given;
+  try {
+    const text = JSON.stringify(stored);
+    return text !== undefined && text === JSON.stringify(given);
+  } catch {
+    return false;
   }
 }
 
@@ -581,13 +606,15 @@ function mapAssistantMessage(
     const stored = replayContentBlocks(replay);
     refuseAmbiguousStoredContent(stored);
     refuseRoleKeys(stored);
-    // Stored tool_use blocks whose input could not be used: they hold no call.
-    const unusable = new Set<JsonValue>();
+    // Stored tool_use blocks whose input could not be used, each with the
+    // block as stored: such a block holds only the call it is the identical
+    // record of.
+    const unusable = new Map<JsonValue, JsonObject>();
     const content: JsonValue[] = stored.map(withoutOwnMark).map((block) => {
       const sent = replayableToolUse(block);
       if (sent !== block && isJsonObject(sent) && isJsonObject(block)) {
         standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
-        unusable.add(sent);
+        unusable.set(sent, block);
       }
       // Made from the stored turn: its tool output's line is written once per
       // turn, however often the turn is sent.
@@ -604,18 +631,23 @@ function mapAssistantMessage(
     // never stands in for a different call. Each block holds one call at
     // most. A block that shares an id with a call but is not that call holds
     // nothing: the call is appended, under a wire id of its own (see
-    // withWireIds()). Arguments that cannot be used are no arguments, on
-    // either side: a block whose input could not be used holds no call, and a
-    // call whose arguments could not be used is held by no block. An
-    // appended call whose arguments cannot be used is refused, answered or
-    // not: no stored block vouches for it.
-    const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use' && !unusable.has(entry));
+    // withWireIds()). Arguments that cannot be used are no arguments: a call
+    // whose arguments could not be used is held only by the provider's
+    // identical record of it (its id, its tool name and the very same raw
+    // input; see isIdenticalRecord()), and a block whose input could not be
+    // used holds no other call. An appended call whose arguments cannot be
+    // used is refused, answered or not: no stored block vouches for it.
+    const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
     for (const [at, toolCall] of message.toolCalls.entries()) {
       const input = toolCall.parsedArguments();
-      const malformed = sources[at]?.hasMalformedArguments() === true;
-      const found = malformed ? -1 : unclaimed.findIndex((block) => block.id === toolCall.id && sameInput(block.input, input));
-      if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
       const source = sources[at];
+      const malformed = source?.hasMalformedArguments() === true;
+      const found = unclaimed.findIndex((block) => {
+        const record = unusable.get(block);
+        if (malformed || record !== undefined) return malformed && record !== undefined && isIdenticalRecord(record, source!);
+        return block.id === toolCall.id && sameInput(block.input, input);
+      });
+      if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
       if (source !== undefined && source.hasMalformedArguments()) {
         // Reading the arguments throws the precise refusal.
         source.parsedArguments();
