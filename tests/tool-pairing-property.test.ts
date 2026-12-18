@@ -451,7 +451,9 @@ function groundTruth(provider: Provider, body: JsonObject, expected: Expected[],
     if (provider === 'openai' && answer.toolCallId === '' && answer.resultId !== null) {
       const byCallId = expected[answer.step]!.openai.filter((candidate) => candidate.key === answer.resultId);
       const under = (sent.calls[answer.step] ?? []).filter((candidate) => byCallId.some((wanted) => wanted.name === candidate.name && wanted.args === candidate.args)).map((candidate) => candidate.key);
-      const right = byCallId.length === 0 ? [answer.resultId] : under;
+      // Among those, only under its own call (by name and arguments).
+      const own = (sent.calls[answer.step] ?? []).filter((candidate) => candidate.name === answer.call!.name && candidate.args === canonical(argsOf(answer.call!))).map((candidate) => candidate.key);
+      const right = byCallId.length === 0 ? [answer.resultId] : under.filter((key) => own.includes(key));
       if (delivered.length !== 1 || !right.includes(delivered[0]!.key)) problems.push(`${answer.content}, naming only ${answer.resultId}, sent under [${delivered.map((d) => d.key).join(', ')}], its calls under [${right.join(', ')}]`);
       continue;
     }

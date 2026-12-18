@@ -639,6 +639,29 @@ describe('Responses calls with no item id whose call_id repeats', () => {
     refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 
+  it('fewer results than calls sharing it are refused: which call each answers cannot be known', async () => {
+    const { error, requests } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('', 'f', { q: '1' }, 'call_a'), new ToolCall('', 'f', { q: '2' }, 'call_a')]),
+      new ToolResultMessage([new ToolResult('', 'f', {}, 'R1', 'call_a')]),
+      new UserMessage('again'),
+    ]);
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it('calls with different call_ids, one answered: sent, the other left unanswered', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('', 'f', { q: '1' }, 'call_a'), new ToolCall('', 'f', { q: '2' }, 'call_b')]),
+      new ToolResultMessage([new ToolResult('', 'f', {}, 'R1', 'call_a')]),
+      new UserMessage('again'),
+    ]);
+
+    expect(error).toBeNull();
+    expect(responsesWire(body)).toEqual(['call_a', 'call_b', 'call_a=R1']);
+  });
+
   it('more results than calls sharing it are refused', async () => {
     const { error, requests } = await send('openai', [
       new UserMessage('go'),
