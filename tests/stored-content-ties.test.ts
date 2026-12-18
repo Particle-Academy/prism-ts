@@ -672,6 +672,54 @@ describe('Responses calls with no item id whose call_id repeats', () => {
   });
 });
 
+/**
+ * Where a call's id repeats anywhere in the request (another step too, renamed
+ * on the wire), a result must not contradict the call it pairs with; only an
+ * id that appears once in the whole request leaves its result's arguments
+ * uncompared. Shared with the other cores.
+ */
+describe('a call id repeated across steps', () => {
+  const steps = (route: 'anthropic' | 'openai', second: JsonObject): Message[] => {
+    const rid = (callId: string): string | null => (route === 'openai' ? callId : null);
+    return [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('c1', 'probe', { q: 'a' }, rid('call_a'))]),
+      new ToolResultMessage([new ToolResult('c1', 'probe', { q: 'a' }, 'ok a', rid('call_a'))]),
+      new AssistantMessage('', [new ToolCall('c1', 'probe', { q: 'b' }, rid('call_b'))]),
+      new ToolResultMessage([new ToolResult('c1', 'probe', second, 'ok again', rid('call_b'))]),
+      new UserMessage('again'),
+    ];
+  };
+
+  for (const route of ['anthropic', 'openai'] as const) {
+    it(`${route}: the later step's result stating the earlier call's arguments is refused`, async () => {
+      const { error, requests } = await send(route, steps(route, { q: 'a' }));
+
+      refusedWith(error, 'duplicate_tool_call_id', requests);
+    });
+
+    it(`${route}: the later step's result stating its own call's arguments is sent`, async () => {
+      const { error } = await send(route, steps(route, { q: 'b' }));
+
+      expect(error).toBeNull();
+    });
+
+    it(`${route}: the later step's result stating no arguments is sent`, async () => {
+      const { error } = await send(route, steps(route, {}));
+
+      expect(error).toBeNull();
+    });
+
+    it(`${route}: a result naming another tool than its call, where the id repeats in another step, is refused`, async () => {
+      const messages = steps(route, {});
+      messages[4] = new ToolResultMessage([new ToolResult('c1', 'other', {}, 'ok again', route === 'openai' ? 'call_b' : null)]);
+      const { error, requests } = await send(route, messages);
+
+      refusedWith(error, 'duplicate_tool_call_id', requests);
+    });
+  }
+});
+
 /** A lone call's arguments are never compared with its result's. Shared with the other cores. */
 describe('a result for a lone call', () => {
   it('anthropic: stating other arguments, by its id: sent', async () => {
