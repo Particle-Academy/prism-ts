@@ -239,9 +239,9 @@ function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]
  * unusable arguments still fails with `malformed_tool_call_arguments`.
  */
 function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: boolean): boolean {
-  // Arguments that cannot be parsed match only arguments that cannot either:
-  // both go out as {} once answered, or are refused.
-  if (toolCall.hasMalformedArguments() || storedMalformed) return toolCall.hasMalformedArguments() && storedMalformed;
+  // Arguments that cannot be parsed are no arguments, on either side: such an
+  // item holds no call, and such a call is held by no item (it is appended).
+  if (toolCall.hasMalformedArguments() || storedMalformed) return false;
   const expected = canonicalJson(toolCall.parsedArguments());
   try {
     if (typeof item.arguments !== 'string') return false;

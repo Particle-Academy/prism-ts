@@ -379,7 +379,8 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
  * @throws PrismError code `invalid_tool_call_id`
  */
 function replayableToolUse(block: JsonObject): JsonObject {
-  if (block.type === 'tool_result' && (!isWellFormedId(block.tool_use_id) || block.tool_use_id === '')) throw PrismError.invalidToolCallId();
+  // A result block, a server one included, is sent under the id of the use it answers.
+  if ((block.type === 'tool_result' || isServerToolResult(block)) && (!isWellFormedId(block.tool_use_id) || block.tool_use_id === '')) throw PrismError.invalidToolCallId();
   // A server tool use is sent under its id, and a server result follows it by that id.
   if (isServerToolUse(block) && (!isWellFormedId(block.id) || block.id === '')) throw PrismError.invalidToolCallId();
   if (block.type !== 'tool_use') return block;
@@ -412,13 +413,16 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   refuseRoleKeys(stored);
   const unclaimed = stored.flatMap((block, at) => {
     const sent = replayableToolUse(block);
-    return block.type === 'tool_use' ? [{ at, sent }] : [];
+    // Input that could not be used is no input: such a block holds no call.
+    return block.type === 'tool_use' ? [{ at, sent, usable: sent === block }] : [];
   });
   const held = new Map<number, number>();
   for (const [at, toolCall] of message.toolCalls.entries()) {
+    // Arguments that cannot be used are no arguments: such a call is held by no block.
+    if (toolCall.hasMalformedArguments()) continue;
     const input = sentInput(toolCall);
     if (input === null) continue;
-    const found = unclaimed.findIndex(({ sent }) => sent.id === toolCall.id && sameInput(sent.input, input));
+    const found = unclaimed.findIndex(({ sent, usable }) => usable && sent.id === toolCall.id && sameInput(sent.input, input));
     if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
   }
   const heldBlocks = new Set(held.values());
@@ -577,9 +581,14 @@ function mapAssistantMessage(
     const stored = replayContentBlocks(replay);
     refuseAmbiguousStoredContent(stored);
     refuseRoleKeys(stored);
+    // Stored tool_use blocks whose input could not be used: they hold no call.
+    const unusable = new Set<JsonValue>();
     const content: JsonValue[] = stored.map(withoutOwnMark).map((block) => {
       const sent = replayableToolUse(block);
-      if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
+      if (sent !== block && isJsonObject(sent) && isJsonObject(block)) {
+        standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
+        unusable.add(sent);
+      }
       // Made from the stored turn: its tool output's line is written once per
       // turn, however often the turn is sent.
       if (isJsonObject(sent)) replayedFrom(sent, message);
@@ -595,12 +604,16 @@ function mapAssistantMessage(
     // never stands in for a different call. Each block holds one call at
     // most. A block that shares an id with a call but is not that call holds
     // nothing: the call is appended, under a wire id of its own (see
-    // withWireIds()). An appended call whose arguments cannot be used is
-    // refused, answered or not: no stored block vouches for it.
-    const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
+    // withWireIds()). Arguments that cannot be used are no arguments, on
+    // either side: a block whose input could not be used holds no call, and a
+    // call whose arguments could not be used is held by no block. An
+    // appended call whose arguments cannot be used is refused, answered or
+    // not: no stored block vouches for it.
+    const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use' && !unusable.has(entry));
     for (const [at, toolCall] of message.toolCalls.entries()) {
       const input = toolCall.parsedArguments();
-      const found = unclaimed.findIndex((block) => block.id === toolCall.id && sameInput(block.input, input));
+      const malformed = sources[at]?.hasMalformedArguments() === true;
+      const found = malformed ? -1 : unclaimed.findIndex((block) => block.id === toolCall.id && sameInput(block.input, input));
       if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
       const source = sources[at];
       if (source !== undefined && source.hasMalformedArguments()) {
