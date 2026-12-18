@@ -158,6 +158,8 @@ describe('anthropic: stored blocks are stand-ins, whatever the conversation-leve
       new UserMessage('q'),
       new AssistantMessage('t', [new ToolCall('toolu_x', 'f', BAD)], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: {} }] }),
       new ToolResultMessage([new ToolResult('toolu_x', 'f', {}, 'answer')]), new UserMessage('end'),
-    ])).toEqual({ code: 'duplicate_tool_call_id', requests: 0 });
+      // The {} block takes no result (a call shares its id); the call is
+      // appended, and an appended call with unusable arguments is refused.
+    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
   });
 });

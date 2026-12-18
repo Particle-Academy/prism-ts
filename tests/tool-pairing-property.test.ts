@@ -444,10 +444,15 @@ function groundTruth(provider: Provider, body: JsonObject, expected: Expected[],
       if (delivered.length > 1) problems.push(`${answer.content} sent ${delivered.length} times`);
       continue;
     }
-    // On Responses an empty id is no id: such a result names no call by it,
-    // only by its result id, and goes out once under that.
+    // On Responses an empty id is no id: such a result names its call by its
+    // result id (call_id) alone. It goes out once: under a call of its turn
+    // sent under that call_id (renamed or not), by name and arguments; or,
+    // when no call of its turn has it, under that call_id as it is.
     if (provider === 'openai' && answer.toolCallId === '' && answer.resultId !== null) {
-      if (delivered.length !== 1 || delivered[0]!.key !== answer.resultId) problems.push(`${answer.content}, naming only ${answer.resultId}, sent under [${delivered.map((d) => d.key).join(', ')}]`);
+      const byCallId = expected[answer.step]!.openai.filter((candidate) => candidate.key === answer.resultId);
+      const under = (sent.calls[answer.step] ?? []).filter((candidate) => byCallId.some((wanted) => wanted.name === candidate.name && wanted.args === candidate.args)).map((candidate) => candidate.key);
+      const right = byCallId.length === 0 ? [answer.resultId] : under;
+      if (delivered.length !== 1 || !right.includes(delivered[0]!.key)) problems.push(`${answer.content}, naming only ${answer.resultId}, sent under [${delivered.map((d) => d.key).join(', ')}], its calls under [${right.join(', ')}]`);
       continue;
     }
     const call = answer.call;

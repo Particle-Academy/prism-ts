@@ -1656,7 +1656,10 @@ describe('the 02a47ed audit: a call is answered only by what the wire carries', 
         new ToolResultMessage([result('fc_1', 'out', 'call_1')]), new UserMessage('end'),
       ]);
 
-      expect(['duplicate_tool_call_id', 'unresolved_tool_result']).toContain(code);
+      // The stored item shares the call's call_id, so it takes no result:
+      // either the stored item with unusable arguments is left unanswered,
+      // or the call with them is appended. Either is refused as such.
+      expect(code).toBe('malformed_tool_call_arguments');
       expect(requests).toBe(0);
     }
   });
