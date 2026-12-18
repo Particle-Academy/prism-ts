@@ -366,7 +366,7 @@ async function attempt(provider: string, messages: Message[]): Promise<{ body: J
   try {
     await Prism.text().using(provider, MODELS[provider]!, { apiKey: 'sk-test', transport }).withMessages(messages).asText();
   } catch (error) {
-    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result', 'invalid_tool_call_id', 'malformed_tool_call_arguments'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
+    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result', 'invalid_tool_call_id', 'malformed_tool_call_arguments', 'unreplayable_stored_content'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
     throw error;
   }
   return { body: JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject, refused: null, requests: calls.length };
@@ -477,6 +477,8 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
     // id, that each provider really sent.
     const malformedSent = { anthropic: 0, openai: 0, mistral: 0 };
     const repeatedSent = { anthropic: 0, openai: 0, mistral: 0 };
+    // Conversations with a stored decoy (which nothing can answer) refused as such.
+    const decoysRefused = { anthropic: 0, openai: 0, mistral: 0 };
     for (let i = 0; i < examples; i += 1) {
       const seed = (base + i) >>> 0;
       const { messages, shape, expected, answers, hazard } = generate(seed);
@@ -488,6 +490,11 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
         if (refused !== null || body === null) {
           // Only a hazard may stop a request, and nothing may be sent first.
           problems = hazard[provider] && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), ${hazard[provider] ? 'a hazard' : 'with no hazard'}`];
+          // Stored content carrying a call nothing holds or answers: only a decoy is.
+          if (refused === 'unreplayable_stored_content') {
+            if (!shape.decoy || provider === 'mistral') problems.push(`refused as unreplayable stored content with no decoy`);
+            else decoysRefused[provider] += 1;
+          }
           if (problems.length === 0) refusedRight += 1;
         } else {
           problems = groundTruth(provider, body, expected, answers);
@@ -505,7 +512,10 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
       }
       expect(seen.some(({ shape }) => shape.steps > 1), 'several steps').toBe(true);
       expect(seen.some(({ shape }) => !shape.blocks && !shape.items), 'no stored provider content').toBe(true);
-      expect(seen.some(({ shape, sent }) => shape.items && shape.decoy && sent.openai), 'an OpenAI decoy that is sent, not refused').toBe(true);
+      // A decoy shares a call's id, or is answered by no result: it carries a
+      // call nothing holds or answers, and is refused as such.
+      expect(decoysRefused.openai, 'OpenAI decoys refused as unreplayable stored content').toBeGreaterThan(0);
+      expect(decoysRefused.anthropic, 'Anthropic decoys refused as unreplayable stored content').toBeGreaterThan(0);
       expect(seen.some(({ shape, sent }) => shape.items && shape.noResultId && sent.openai), 'OpenAI calls with no result id, sent').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.itemIdShape && shape.droppedResultId && sent.openai), 'OpenAI results with no result id resolved through a held call, sent').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.ghost && sent.openai), 'an OpenAI result naming no call, passed through').toBe(true);

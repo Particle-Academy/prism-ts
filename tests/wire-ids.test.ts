@@ -931,7 +931,7 @@ describe('replayed provider content', () => {
     expect(wireOf('openai', calls[0]).calls.map((call) => [call.id, call.callId])).toEqual([['k', 'k'], ['k_1', 'k_1']]);
   });
 
-  it('anthropic: a stored tool_use that holds no call keeps its id, and a call with that id is sent under another', async () => {
+  it('anthropic: a stored tool_use that holds no call and shares a call\'s id takes no result, so it is refused', async () => {
     const history: Message[] = [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'weather', { city: 'Paris' })], {
@@ -940,8 +940,9 @@ describe('replayed provider content', () => {
     ];
     const { calls, error } = await send('anthropic', history);
 
-    expect(error).toBeNull();
-    expect(wireOf('anthropic', calls[0]).calls.map((call) => call.id)).toEqual(['toolu_1', 'toolu_1_1']);
+    expect(error).toBeInstanceOf(PrismError);
+    expect((error as PrismError).code).toBe('unreplayable_stored_content');
+    expect(calls).toHaveLength(0);
   });
 
   const replays: [Route, JsonObject][] = [
@@ -952,6 +953,8 @@ describe('replayed provider content', () => {
     it(`${route}: replayed content holding no call that sends an id an earlier message sent goes out under a wire id of its own`, async () => {
       const history = turns([['c1']]);
       history.push(new AssistantMessage('', [new ToolCall('c2', 'weather', { city: 'Rome' })], stored));
+      // The stored call is answered: stored content carrying a call nothing answers is not sent.
+      history.push(new ToolResultMessage([new ToolResult('c1', 'other', {}, 'stored answer')]));
       const { calls, error } = await send(route, history);
 
       expect(error).toBeNull();

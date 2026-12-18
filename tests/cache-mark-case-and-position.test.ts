@@ -112,10 +112,18 @@ describe('on replayed stored content, the mark key in another case at the top le
   });
 });
 
+/** A tool result message answering each stored client tool_use among `blocks`, or none. */
+function answering(blocks: readonly JsonObject[]): ToolResultMessage[] {
+  const uses = blocks.filter((block) => block.type === 'tool_use' && typeof block.id === 'string');
+  return uses.length === 0 ? [] : [new ToolResultMessage(uses.map((block) => new ToolResult(String(block.id), String(block.name ?? ''), {}, 'ok')))];
+}
+
 async function replayed(blocks: JsonObject[], hook?: (dropped: readonly DroppedCacheMark[]) => void): Promise<JsonObject[]> {
   const wire = recording(ANTHROPIC_OK);
   const pending = Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport: wire.transport })
-    .withMessages([new UserMessage('q'), new AssistantMessage('a', [], { content_blocks: blocks } as never)]);
+    // A stored tool_use is answered, as stored content carrying a call nothing
+    // answers is not sent.
+    .withMessages([new UserMessage('q'), new AssistantMessage('a', [], { content_blocks: blocks } as never), ...answering(blocks)]);
   if (hook) pending.withOnCacheMarksDropped(hook);
   await pending.asText();
   const body = JSON.parse(wire.requests[0]!.body!) as { messages: Array<{ content: JsonObject[] }> };

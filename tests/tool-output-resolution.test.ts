@@ -414,7 +414,8 @@ it('does not judge a key inside an opaque value', async () => {
     return Promise.resolve({ status: 200, headers: {}, body: ANTHROPIC_OK as JsonObject, rawBody: JSON.stringify(ANTHROPIC_OK) });
   };
   await Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport })
-    .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { 'café': 1, 'ıd': 2, ID: 3 } }] }), new UserMessage('n')])
+    // The stored tool_use is answered: stored content carrying a call nothing answers is not sent.
+    .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { 'café': 1, 'ıd': 2, ID: 3 } }] }), new ToolResultMessage([new ToolResult('toolu_1', 'lookup', {}, 'ok')]), new UserMessage('n')])
     .asText().catch(() => undefined);
 
   expect(requests).toHaveLength(1);

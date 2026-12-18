@@ -46,7 +46,8 @@ export function mapMessages(
   // each answers (see withResultsInCallOrder()), then every call and result
   // under its wire ids; the checks below are the
   // backstop, and a request with no repeats is the same messages.
-  const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true, reasoningIds: true });
+  const unanswered = { found: false };
+  const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true, reasoningIds: true, unanswered });
   refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
   const emitted: Emitted[] = [];
@@ -94,6 +95,9 @@ export function mapMessages(
   for (const { item, toolResult, step } of outputs) item.call_id = resolveResultCallId(toolResult, step);
   refuseDuplicateCallIds(items);
   replayMalformedOnlyWhenAnswered(items, emitted, outputs.map(({ item }) => item));
+  // A stored function_call no call holds and no result answers: a call the
+  // host never saw and never answered.
+  if (unanswered.found) throw PrismError.unreplayableStoredContent();
 
   return items;
 }

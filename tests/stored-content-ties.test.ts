@@ -68,8 +68,8 @@ describe('a tool call no stored block holds (Anthropic)', () => {
     expect(assistant.content.map((block) => [block.type, block.id])).toEqual([['text', undefined], ['tool_use', 'toolu_1'], ['tool_use', 'toolu_2']]);
   });
 
-  it('is appended under an id of its own when its id is a stored block\'s', async () => {
-    const { body, error } = await send('anthropic', [
+  it('is appended under an id of its own when its id is a stored block\'s, and the stored block, which nothing can answer, is refused', async () => {
+    const { error, requests } = await send('anthropic', [
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'b' })], {
         content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }],
@@ -77,14 +77,13 @@ describe('a tool call no stored block holds (Anthropic)', () => {
     ]);
 
     // The stored block holds no call of its message (its input is not the
-    // call's): it keeps its id, and the call is appended after it under one
-    // of its own.
-    expect(error).toBeNull();
-    expect(blocksOf(body).filter((block) => block.type === 'tool_use').map((block) => [block.id, block.input])).toEqual([['toolu_1', { q: 'a' }], ['toolu_1_1', { q: 'b' }]]);
+    // call's), and shares the call's id, so it takes no result: it carries a
+    // call nothing holds or answers.
+    refusedWith(error, 'unreplayable_stored_content', requests);
   });
 
-  it('a result naming both that call and the stored block it shares an id with answers the call: the block takes no result', async () => {
-    const { body, error } = await send('anthropic', [
+  it('a result naming both that call and the stored block it shares an id with answers the call: the block takes no result, and is refused', async () => {
+    const { error, requests } = await send('anthropic', [
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'b' })], {
         content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }],
@@ -92,10 +91,9 @@ describe('a tool call no stored block holds (Anthropic)', () => {
       new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'b' }, 'ok b')]),
     ]);
 
-    expect(error).toBeNull();
-    const blocks = blocksOf(body);
-    const result = blocks.find((block) => block.type === 'tool_result')!;
-    expect(blocks.find((block) => block.type === 'tool_use' && block.id === result.tool_use_id)!.input).toEqual({ q: 'b' });
+    // Had the result answered the block, the call would merely be unanswered
+    // and the request sent; the block takes no result, so it is refused.
+    refusedWith(error, 'unreplayable_stored_content', requests);
   });
 
   it('with arguments that cannot be parsed is refused as malformed, even when answered', async () => {
@@ -851,15 +849,10 @@ describe('a stored entry holding no call that shares an id with a call', () => {
       refusedWith(error, 'duplicate_tool_call_id', requests);
     });
 
-    it(`anthropic: a ${label} call held by its record, a decoy with its id and one result: the result answers the call`, async () => {
-      const { body, error } = await send('anthropic', anthropic(call, 1));
+    it(`anthropic: a ${label} call held by its record, a decoy with its id and one result: the result answers the call, and the decoy, which nothing answers, is refused`, async () => {
+      const { error, requests } = await send('anthropic', anthropic(call, 1));
 
-      expect(error).toBeNull();
-      const blocks = blocksOf(body);
-      const uses = blocks.filter((block) => block.type === 'tool_use');
-      const result = blocks.find((block) => block.type === 'tool_result')!;
-      const answered = uses.find((block) => block.id === result.tool_use_id)!;
-      expect(answered.input).not.toEqual({ d: 1 });
+      refusedWith(error, 'unreplayable_stored_content', requests);
     });
   }
 
@@ -869,14 +862,10 @@ describe('a stored entry holding no call that shares an id with a call', () => {
     refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 
-  it('openai: a call held by its item, a decoy item with its call_id and one result: the result answers the call', async () => {
-    const { body, error } = await send('openai', openai(1));
+  it('openai: a call held by its item, a decoy item with its call_id and one result: the result answers the call, and the decoy, which nothing answers, is refused', async () => {
+    const { error, requests } = await send('openai', openai(1));
 
-    expect(error).toBeNull();
-    const items = (body?.input ?? []) as JsonObject[];
-    const output = items.find((item) => item.type === 'function_call_output')!;
-    const answered = items.find((item) => item.type === 'function_call' && item.call_id === output.call_id)!;
-    expect(answered.arguments).toBe('{"q":1}');
+    refusedWith(error, 'unreplayable_stored_content', requests);
   });
 });
 
@@ -917,7 +906,9 @@ describe('Responses pairing across a run', () => {
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('fc_b', 'f', { q: 1 })], { output_items: [decoy] }),
       new AssistantMessage('', [new ToolCall('c', 'f', { q: 2 })]),
-      new ToolResultMessage([new ToolResult('fc_b', 'f', {}, 'first'), new ToolResult('c', 'f', { q: 2 }, 'second')]),
+      // The decoy is answered by its own call_id: stored content carrying a
+      // call nothing answers is not sent.
+      new ToolResultMessage([new ToolResult('fc_b', 'f', {}, 'first'), new ToolResult('c', 'f', { q: 2 }, 'second'), new ToolResult('call_a', 'f', {}, 'decoy')]),
       new UserMessage('again'),
     ]);
 

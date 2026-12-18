@@ -78,7 +78,8 @@ export function mapMessagesWithMarks(given: readonly Message[], options: Message
   // each answers (see withResultsInCallOrder()), then every call and result
   // under its wire ids; the duplicate check below is
   // the backstop, and a request with no repeats is the same messages.
-  const messages = withWireIds(withResultsInCallOrder(given), { stored: storedWireIds });
+  const unanswered = { found: false };
+  const messages = withWireIds(withResultsInCallOrder(given), { stored: storedWireIds, unanswered });
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
   // The blocks each message put in the request, by its position.
@@ -130,6 +131,9 @@ export function mapMessagesWithMarks(given: readonly Message[], options: Message
 
   refuseDuplicateIds(items);
   refuseUnansweredStandIns(items, standIns);
+  // A stored tool_use no call holds and no result answers: a call the host
+  // never saw and never answered.
+  if (unanswered.found) throw PrismError.unreplayableStoredContent();
   refuseMisplacedSystemMessages(items, systemItems);
 
   return { items, origins: placeMarks(messages, items, contributed, options) };

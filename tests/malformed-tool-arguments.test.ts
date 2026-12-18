@@ -207,12 +207,13 @@ describe('a tool call whose arguments could not be parsed', () => {
   });
 
   /** The function_call items an OpenAI request carries, for one assistant turn replaying `outputItems`. */
-  async function functionCalls(toolCalls: ToolCall[], outputItems: JsonObject[]): Promise<JsonObject[]> {
+  async function functionCalls(toolCalls: ToolCall[], outputItems: JsonObject[], results: ToolResult[] = []): Promise<JsonObject[]> {
     const { transport, calls } = recording('openai');
 
     expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
       new UserMessage('Weather?'),
       new AssistantMessage('', toolCalls, { output_items: outputItems }),
+      ...(results.length > 0 ? [new ToolResultMessage(results)] : []),
     ]).asText())).toBeNull();
 
     return (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input.filter((item) => item.type === 'function_call');
@@ -313,15 +314,6 @@ describe('a tool call whose arguments could not be parsed', () => {
     ['two calls share a result id', [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1'), new ToolCall('y', 'w', { b: 2 }, 'c1')]),
-    ]],
-    ['stored items repeat a call_id', [
-      new UserMessage('Weather?'),
-      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1')], {
-        output_items: [
-          { type: 'function_call', id: 'fc1', call_id: 'c1', name: 'w', arguments: '{"a":1}' },
-          { type: 'function_call', id: 'fc2', call_id: 'c1', name: 'w', arguments: '{"secret":"s"}' },
-        ],
-      }),
     ]],
     ['calls in two turns share a call_id', [
       new UserMessage('Weather?'),
@@ -466,13 +458,38 @@ describe('a tool call whose arguments could not be parsed', () => {
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 }), new ToolCall('toolu_1', 'w', { b: 2 })]),
     ]],
-    ['a stored tool_use shares an id with a different call', [
+  ];
+
+  // Stored content carrying a call that shares the id of a call it does not
+  // hold takes no result, so nothing can ever answer it: refused.
+  const storedDecoys: ['anthropic' | 'openai', string, (UserMessage | AssistantMessage | ToolResultMessage)[]][] = [
+    ['openai', 'stored items repeat a call_id', [
+      new UserMessage('Weather?'),
+      new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1')], {
+        output_items: [
+          { type: 'function_call', id: 'fc1', call_id: 'c1', name: 'w', arguments: '{"a":1}' },
+          { type: 'function_call', id: 'fc2', call_id: 'c1', name: 'w', arguments: '{"secret":"s"}' },
+        ],
+      }),
+    ]],
+    ['anthropic', 'a stored tool_use shares an id with a different call', [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 })], {
         content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'other', input: { secret: 's' } }],
       }),
     ]],
   ];
+
+  for (const [route, label, history] of storedDecoys) {
+    it(`${route}: refuses a request where ${label}, sending nothing`, async () => {
+      const { transport, calls } = recording(route);
+
+      await expect(Prism.text().using(route, 'm', { transport }).withMessages(history).asText()).rejects.toSatisfy(
+        (error: unknown) => error instanceof PrismError && error.code === 'unreplayable_stored_content' && !/secret/.test(error.message),
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
 
   for (const [label, history] of anthropicSent) {
     it(`anthropic: sends a request where ${label} with every tool_use under an id of its own`, async () => {
@@ -529,6 +546,8 @@ describe('a tool call whose arguments could not be parsed', () => {
       new AssistantMessage('', [new ToolCall('fc1', 'w', { a: 1 }, 'r1')], {
         output_items: [{ type: 'function_call', id: 'fc1', call_id: 'OTHER', name: 'w', arguments: '{"a":1}' }],
       }),
+      // The stored call is answered: stored content carrying a call nothing answers is not sent.
+      new ToolResultMessage([new ToolResult('OTHER', 'w', {}, 'ok')]),
     ]);
 
     expect(await failureOf(() => pending.asText())).toBeNull();
@@ -540,6 +559,7 @@ describe('a tool call whose arguments could not be parsed', () => {
     const sent = await functionCalls(
       [new ToolCall('fc1', 'w', { a: 1 }, 'r1')],
       [{ type: 'function_call', id: 'fc_other', call_id: 'OTHER', name: 'w', arguments: '{"a":1}' }],
+      [new ToolResult('OTHER', 'w', {}, 'ok')],
     );
 
     expect(sent.filter((item) => item.call_id === 'r1')).toHaveLength(1);

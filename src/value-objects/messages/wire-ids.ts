@@ -114,6 +114,12 @@ export interface WireIdOptions {
   /** The map's reading of an assistant message's replayed content, or null for none. */
   readonly stored?: (message: AssistantMessage) => StoredWireIds | null;
   /**
+   * Set when replayed content carries a call that no tool call of its
+   * message holds and no result answers: the map refuses the request with
+   * `unreplayable_stored_content` once its own checks have run.
+   */
+  readonly unanswered?: { found: boolean };
+  /**
    * Whether a turn is a run of calls that only a result ends (OpenAI
    * Responses, as the reference reads it), rather than one assistant message.
    */
@@ -249,8 +255,8 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
       if (entries.length === 0) continue;
 
       const continues: boolean = options.runs === true && inRun && latest !== null;
-      if (!continues) refuseUnpaired(latest);
-      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), answeredCalls: new Set(), placedByCallId: new Set(), stored: new Set(), answered: new Map() };
+      if (!continues) refuseUnpaired(latest, options.unanswered);
+      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), answeredCalls: new Set(), placedByCallId: new Set(), answeredStored: new Set(), stored: new Set(), answered: new Map() };
       for (const entry of entries) {
         const list = latest.byKey.get(entry.key);
         if (list === undefined) latest.byKey.set(entry.key, [entry]);
@@ -306,7 +312,7 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
     }
   }
 
-  refuseUnpaired(latest);
+  refuseUnpaired(latest, options.unanswered);
 
   return out;
 }
@@ -339,6 +345,8 @@ interface Latest {
   readonly answeredCalls: Set<ToolCall>;
   /** The call_ids results were placed by alone (their own id naming no call, or empty). */
   readonly placedByCallId: Set<string>;
+  /** The replayed content holding no call that a result answered. */
+  readonly answeredStored: Set<Entry>;
   readonly stored: Set<string>;
   readonly answered: Map<string, number>;
 }
@@ -409,6 +417,7 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   if (viaResultId && stated !== null && namesOtherTool(result, stated)) throw PrismError.duplicateToolCallId();
   latest.answered.set(key, taken + 1);
   if (chosen.call !== null) latest.answeredCalls.add(chosen.call);
+  else latest.answeredStored.add(chosen);
   return chosen;
 }
 
@@ -493,8 +502,10 @@ function sortedJson(value: unknown): string | null {
  * share, every one of them must be answered.
  *
  * @throws PrismError code `duplicate_tool_call_id`
+ * Replayed content carrying a call no tool call holds and no result answers
+ * is reported through `unanswered`.
  */
-function refuseUnpaired(latest: Latest | null): void {
+function refuseUnpaired(latest: Latest | null, unanswered?: { found: boolean }): void {
   if (latest === null) return;
   for (const [key, taken] of latest.answered) {
     const named = latest.byKey.get(key) ?? [];
@@ -507,6 +518,12 @@ function refuseUnpaired(latest: Latest | null): void {
   for (const callId of latest.placedByCallId) {
     const sharing = latest.sharing.get(callId) ?? [];
     if (sharing.length > 1 && sharing.some((call) => !latest.answeredCalls.has(call))) throw PrismError.duplicateToolCallId();
+  }
+  // Replayed content carrying a call that no tool call of its message holds
+  // and no result answers is a call the host never saw and never answered:
+  // it is not sent (the map refuses it, after its own checks).
+  for (const named of latest.byKey.values()) {
+    if (unanswered !== undefined && named.some((entry) => entry.call === null && !latest.answeredStored.has(entry))) unanswered.found = true;
   }
 }
 
