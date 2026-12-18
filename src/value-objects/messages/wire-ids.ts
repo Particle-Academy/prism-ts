@@ -250,7 +250,7 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
 
       const continues: boolean = options.runs === true && inRun && latest !== null;
       if (!continues) refuseUnpaired(latest);
-      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), answeredCalls: new Set(), stored: new Set(), answered: new Map() };
+      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), answeredCalls: new Set(), byCallIdAnswered: new Set(), stored: new Set(), answered: new Map() };
       for (const entry of entries) {
         const list = latest.byKey.get(entry.key);
         if (list === undefined) latest.byKey.set(entry.key, [entry]);
@@ -337,6 +337,8 @@ interface Latest {
   readonly sharing: Map<string, ToolCall[]>;
   /** The calls a result has answered, whichever way it found them. */
   readonly answeredCalls: Set<ToolCall>;
+  /** The call_ids results with an empty id answered calls with no id of their own by. */
+  readonly byCallIdAnswered: Set<string>;
   readonly stored: Set<string>;
   readonly answered: Map<string, number>;
 }
@@ -427,6 +429,9 @@ function answeredByCallId(latest: Latest, sharing: readonly ToolCall[], result: 
     const taken = latest.answered.get(found.id) ?? 0;
     if (calls[taken] !== entry) throw PrismError.duplicateToolCallId();
     latest.answered.set(found.id, taken + 1);
+  } else {
+    // Calls with no id are counted by their call_id (see refuseUnpaired()).
+    latest.byCallIdAnswered.add(found.resultId!);
   }
   latest.answeredCalls.add(found);
   return entry;
@@ -482,7 +487,8 @@ function sortedJson(value: unknown): string | null {
 /**
  * Refused when some id of the turn has results, but fewer than it has calls:
  * which call each answers cannot be known. Content holding no call counts
- * only where no call has its id (it takes no result where one does).
+ * only where no call has its id (it takes no result where one does). On
+ * Responses, calls with no id are counted by their call_id.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
@@ -492,6 +498,12 @@ function refuseUnpaired(latest: Latest | null): void {
     const named = latest.byKey.get(key) ?? [];
     const calls = named.filter((entry) => entry.call !== null).length;
     if (taken < (calls > 0 ? calls : named.length)) throw PrismError.duplicateToolCallId();
+  }
+  // Calls with no id of their own, answered by their call_id: every one
+  // under a call_id some result answered so must be answered.
+  for (const callId of latest.byCallIdAnswered) {
+    const unanswered = (latest.sharing.get(callId) ?? []).some((call) => call.id === '' && !latest.answeredCalls.has(call));
+    if (unanswered) throw PrismError.duplicateToolCallId();
   }
 }
 
