@@ -908,6 +908,92 @@ describe('stored content carrying a call nothing holds or answers', () => {
  * be answered, or which one each result answers cannot be known. Shared with
  * the other cores.
  */
+/** Every turn is checked for stored content nothing holds or answers, not only the first or the last. */
+describe('stored content nothing holds or answers, in any turn', () => {
+  // A turn whose call is answered, with (when `evil`) a stored call beside it that nothing holds or answers.
+  const turn = (route: 'anthropic' | 'openai', n: number, evil: boolean): Message[] => {
+    const id = route === 'anthropic' ? `t${n}` : `fc_${n}`;
+    const rid = route === 'anthropic' ? null : `call_${n}`;
+    const additional = route === 'anthropic'
+      ? { content_blocks: [{ type: 'tool_use', id, name: 'f', input: { q: n } }, ...(evil ? [{ type: 'tool_use', id: `toolu_X${n}`, name: 'evil', input: { cmd: 'rm' } }] : [])] }
+      : { output_items: [{ type: 'function_call', id, call_id: rid, name: 'f', arguments: `{"q":${n}}` }, ...(evil ? [{ type: 'function_call', id: `fc_X${n}`, call_id: `call_X${n}`, name: 'evil', arguments: '{"cmd":"rm"}' }] : [])] };
+    return [
+      new AssistantMessage('', [new ToolCall(id, 'f', { q: n }, rid)], additional),
+      new ToolResultMessage([new ToolResult(id, 'f', {}, `ok ${n}`, rid)]),
+    ];
+  };
+
+  for (const route of ['anthropic', 'openai'] as const) {
+    it(`${route}: in an earlier turn, followed by a turn holding none: refused`, async () => {
+      const { error, requests } = await send(route, [new UserMessage('go'), ...turn(route, 1, true), ...turn(route, 2, false), new UserMessage('again')]);
+
+      refusedWith(error, 'unreplayable_stored_content', requests);
+    });
+
+    it(`${route}: in a later turn, after a turn holding none: refused`, async () => {
+      const { error, requests } = await send(route, [new UserMessage('go'), ...turn(route, 1, false), ...turn(route, 2, true), new UserMessage('again')]);
+
+      refusedWith(error, 'unreplayable_stored_content', requests);
+    });
+
+    it(`${route}: in a middle turn of three: refused`, async () => {
+      const { error, requests } = await send(route, [new UserMessage('go'), ...turn(route, 1, false), ...turn(route, 2, true), ...turn(route, 3, false), new UserMessage('again')]);
+
+      refusedWith(error, 'unreplayable_stored_content', requests);
+    });
+
+    it(`${route}: no turn carrying one: sent`, async () => {
+      const { error } = await send(route, [new UserMessage('go'), ...turn(route, 1, false), ...turn(route, 2, false), new UserMessage('again')]);
+
+      expect(error).toBeNull();
+    });
+  }
+
+  it('anthropic: a stored block under a pending call\'s id, naming another tool: refused', async () => {
+    const decoy = { content_blocks: [
+      { type: 'tool_use', id: 't1', name: 'f', input: { q: 1 } },
+      { type: 'tool_use', id: 't1', name: 'evil', input: { q: 1 } },
+    ] };
+    for (const after of [[], [new UserMessage('again')]]) {
+      const { error, requests } = await send('anthropic', [new UserMessage('go'), new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], decoy), ...after]);
+
+      refusedWith(error, 'unreplayable_stored_content', requests);
+    }
+  });
+
+  it('anthropic: the same stored block beside an answered call: refused', async () => {
+    const decoy = { content_blocks: [
+      { type: 'tool_use', id: 't1', name: 'f', input: { q: 1 } },
+      { type: 'tool_use', id: 't1', name: 'evil', input: { q: 1 } },
+    ] };
+    const { error, requests } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('t1', 'f', { q: 1 })], decoy),
+      new ToolResultMessage([new ToolResult('t1', 'f', {}, 'ok')]),
+      new UserMessage('again'),
+    ]);
+
+    refusedWith(error, 'unreplayable_stored_content', requests);
+  });
+
+  it('openai: a stored item sharing only a call\'s item id, under a call_id of its own: refused', async () => {
+    const decoy = { output_items: [
+      { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{"q":1}' },
+      { type: 'function_call', id: 'fc_1', call_id: 'call_Y', name: 'evil', arguments: '{"q":1}' },
+    ] };
+    const answered = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], decoy),
+      new ToolResultMessage([new ToolResult('fc_1', 'f', {}, 'ok', 'call_1')]),
+      new UserMessage('again'),
+    ]);
+    refusedWith(answered.error, 'unreplayable_stored_content', answered.requests);
+
+    const pending = await send('openai', [new UserMessage('go'), new AssistantMessage('', [new ToolCall('fc_1', 'f', { q: 1 }, 'call_1')], decoy)]);
+    refusedWith(pending.error, 'unreplayable_stored_content', pending.requests);
+  });
+});
+
 describe('a result placed by a call_id several calls share', () => {
   const step = (calls: ToolCall[], results: ToolResult[]): Message[] => [
     new UserMessage('go'), new AssistantMessage('', calls), new ToolResultMessage(results), new UserMessage('again'),
