@@ -685,6 +685,38 @@ describe('the minted-id vectors', () => {
     expect(new Set(CORPUS.core.minted.vectors.map((vector) => vector.provider))).toEqual(new Set(['openai-chat', 'mistral', 'openai-responses', 'anthropic']));
   });
 
+  // A Responses function call received without an item id keeps none: only
+  // its call_id is minted, and it is replayed without an `id` key.
+  for (const [label, item] of [
+    ['no item id', { type: 'function_call', call_id: 'call_x', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }],
+    ['an item id of ""', { type: 'function_call', id: '', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }],
+  ] as const) {
+    for (const delivery of ['complete', 'streamed'] as const) {
+      it(`openai (${delivery}): a function call with ${label} is given no item id, and is sent without one`, async () => {
+        const vector = { id: 'no-item-id', title: label, provider: 'openai-responses', delivery: [delivery], response: { tool_calls: [item as JsonObject] }, expected: { shape: { unique_in_step: true, replay: 'sent' } } } as unknown as MintedVector;
+        const read = await readCalls('openai', vector, delivery);
+
+        expect(read).toHaveLength(1);
+        expect(read[0]!.item).toBe('');
+        if ('call_id' in item) expect(read[0]!.pairing).toBe('call_x');
+        else expect(read[0]!.pairing).toMatch(/^openai_[0-9A-HJKMNP-TV-Z]{26}$/);
+        // Replayed as history (a complete call is its item id, answered under
+        // its call_id): no item id is sent.
+        const call = read[0]!.call;
+        const { calls, error } = await send('openai', [
+          new UserMessage('go'),
+          new AssistantMessage('', [call]),
+          new ToolResultMessage([new ToolResult(call.id, call.name, {}, 'ok', delivery === 'complete' ? call.resultId : null)]),
+        ]);
+        expect(error).toBeNull();
+        const items = (JSON.parse(String(calls[0]!.body)) as { input: JsonObject[] }).input.filter((entry) => entry.type === 'function_call');
+        expect(items).toHaveLength(1);
+        expect('id' in items[0]!).toBe(false);
+        expect(items[0]!.call_id).toBe(read[0]!.pairing);
+      });
+    }
+  }
+
   for (const vector of CORPUS.core.minted.vectors) {
     const route = ROUTE_OF[vector.provider];
     for (const delivery of vector.delivery) {
