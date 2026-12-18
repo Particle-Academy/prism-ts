@@ -469,6 +469,11 @@ export function reportOnce(owner: object, count: number, type: string, id: strin
   logToolOutputMarks(count, type, id);
 }
 
+/** A list's items, read once; anything but an array is no list. */
+function listOf<T>(value: readonly T[]): readonly T[] {
+  return Array.isArray(value) ? value : [];
+}
+
 /**
  * `value` with every array and plain object in it frozen, walked without
  * recursion (a shared value is frozen once). Only for the plain copies
@@ -534,10 +539,14 @@ export function withoutToolOutputMarks(messages: readonly Message[], log = false
         logToolOutputMarks(removed.count, 'tool_result', id);
       }
     }
-    const fresh = new ToolResultMessage(toolResults, message.toolApprovalResponses);
+    // The message and its lists are frozen too: replacing a tool result in
+    // the list, or the list itself, is the same write one level up.
+    const fresh = new ToolResultMessage(Object.freeze(toolResults), Object.freeze([...listOf(message.toolApprovalResponses)]));
 
     // Options carried by the base class, so a subclass cannot stand in its own message.
-    return message instanceof ToolResultMessage ? ToolResultMessage.prototype.carryOptionsTo.call(message, fresh) as ToolResultMessage : fresh;
+    const carried = message instanceof ToolResultMessage ? ToolResultMessage.prototype.carryOptionsTo.call(message, fresh) as ToolResultMessage : fresh;
+    Object.freeze(carried);
+    return carried;
   });
 
   return { messages: result, dropped };
