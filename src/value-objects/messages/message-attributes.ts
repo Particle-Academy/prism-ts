@@ -39,15 +39,39 @@ export function refuseNonSystemPrompts(systemPrompts: readonly SystemMessage[]):
 }
 
 /**
- * A key as a lenient decoder may read it: compatibility-normalised (NFKC maps
- * the long s to s and the Kelvin sign to K, as Go's case-insensitive field
- * matching folds them) and lower-cased.
+ * Where full case folding differs from toLowerCase(), or Turkic casing keeps a
+ * letter apart from i: the dotted capital I and the dotless i, the long s, the
+ * sharp s in both cases, and the final sigma.
  */
-const folded = (key: string): string => key.normalize('NFKC').toLowerCase();
+const FULL_FOLD: Readonly<Record<string, string>> = {
+  '\u0130': 'i',
+  '\u0131': 'i',
+  '\u017f': 's',
+  '\u00df': 'ss',
+  '\u1e9e': 'ss',
+  '\u03c2': '\u03c3',
+};
+const FULL_FOLD_PATTERN = /[\u0130\u0131\u017f\u00df\u1e9e\u03c2]/g;
+const fullFold = (text: string): string => text.replace(FULL_FOLD_PATTERN, (letter) => FULL_FOLD[letter] ?? letter);
+
+/**
+ * A key as a decoder matching keys without regard to case or form may read
+ * it. A pure-ASCII key is lower-cased. Any other key is put in NFKC (the long
+ * s to s, the Kelvin sign to K, fullwidth letters to ASCII), fully case folded
+ * (toLowerCase() and FULL_FOLD, with an i followed by a combining dot above
+ * read as i) and put in NFKC again, so a key that differs from another only by
+ * case or compatibility form folds onto it.
+ */
+export function foldKey(key: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (/^[\u0000-\u007f]*$/.test(key)) return key.toLowerCase();
+  const folded = fullFold(fullFold(key.normalize('NFKC')).toLowerCase()).replace(/i\u0307/g, 'i');
+  return folded.normalize('NFKC');
+}
 
 /**
  * Refuses a message whose additional attributes set a reserved field, before
- * anything is mapped or sent, matching keys after case folding (`Role`,
+ * anything is mapped or sent, matching keys after foldKey() (`Role`,
  * `ROLE` and `TOOL_CALLſ` are reserved too: a decoder matching keys without
  * regard to case would read them as the field). The error names no field or
  * value.
@@ -57,7 +81,7 @@ const folded = (key: string): string => key.normalize('NFKC').toLowerCase();
 export function refuseReservedAttributes(messages: readonly Message[]): void {
   for (const message of messages) {
     if (message.type !== 'user') continue;
-    if (Object.keys(message.additionalAttributes).some((key) => RESERVED.has(folded(key)))) throw PrismError.reservedMessageAttribute();
+    if (Object.keys(message.additionalAttributes).some((key) => RESERVED.has(foldKey(key)))) throw PrismError.reservedMessageAttribute();
   }
 }
 
@@ -114,7 +138,7 @@ function unambiguousType(type: unknown): boolean {
  * Refuses replayed stored blocks or items (Anthropic content and thinking
  * blocks, OpenAI output items) that a lenient decoder could read differently
  * from what the checks here read:
- *   - two keys of one object that fold alike (NFKC, lower case; `id` and
+ *   - two keys of one object that fold alike (see foldKey(); `id` and
  *     `ID`, where a case-insensitive decoder takes the last), or a key that
  *     folds to a structural key without being it (`ID`, `CALL_ID`, `Type`);
  *   - a `type` that is not a plain lower-case name, or is a variant of a
@@ -135,7 +159,7 @@ export function refuseAmbiguousStoredContent(objects: readonly JsonObject[]): vo
   for (const object of objects) {
     const seen = new Set<string>();
     for (const key of Object.keys(object)) {
-      const form = folded(key);
+      const form = foldKey(key);
       if (seen.has(form) || (STRUCTURAL.has(form) && key !== form)) throw PrismError.unreplayableStoredContent();
       seen.add(form);
     }
