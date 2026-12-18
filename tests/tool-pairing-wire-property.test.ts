@@ -38,6 +38,10 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // from the wire, every function_call or tool_use sent with {} (no valid
 // argument drawn here is {}) has an output or tool_result sent under its
 // call_id or id, after it.
+// Both: the client calls sent with no answer, counted by their arguments,
+// never outnumber the tool calls the conversation made with those arguments
+// (a call whose arguments cannot be read counts under {} too): a call sent
+// beyond that count is one no ToolCall made (see unansweredBeyondMade()).
 // Both: a well-formed conversation (fresh, distinct ids; result ids that
 // agree with their calls; no decoys or stray results) is never refused, and
 // nothing is sent before a refusal.
@@ -161,6 +165,52 @@ interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: str
 /** A result as sent: its content, and the id and result id it carries. Which call it answers is read from these fields alone. */
 interface Truth { content: string; toolCallId: string; resultId: string | null }
 
+/** A value as JSON with every object's keys sorted; a string is read as the JSON it holds, or kept apart as raw text when it holds none. */
+function canonical(value: unknown): string {
+  let read = value;
+  if (typeof value === 'string') {
+    try {
+      read = JSON.parse(value) as unknown;
+    } catch {
+      return `RAW:${value}`;
+    }
+  }
+  return JSON.stringify(read, (_key, inner: unknown) => {
+    if (inner === null || typeof inner !== 'object' || Array.isArray(inner)) return inner;
+    const sorted: Record<string, unknown> = {};
+    for (const name of Object.keys(inner).sort()) Object.defineProperty(sorted, name, { value: (inner as Record<string, unknown>)[name], enumerable: true });
+    return sorted;
+  });
+}
+
+/**
+ * The unanswered-call oracle, read only from the messages handed in and the
+ * body sent, never from the pairing rule: the client calls sent with no
+ * answer, counted by their arguments, never outnumber the tool calls the
+ * conversation made with those arguments. A call whose arguments cannot be
+ * read may go out as {}, so it counts under {} as well. A call sent beyond
+ * that count is one no ToolCall made: fabricated from stored content.
+ */
+function unansweredBeyondMade(messages: readonly Message[], sent: readonly { id: unknown; args: unknown }[], answered: ReadonlySet<unknown>): string[] {
+  const made = new Map<string, number>();
+  const add = (key: string): void => { made.set(key, (made.get(key) ?? 0) + 1); };
+  for (const message of messages) {
+    if (!(message instanceof AssistantMessage)) continue;
+    for (const call of message.toolCalls) {
+      const key = canonical(call.arguments);
+      add(key);
+      if (!key.startsWith('{')) add('{}');
+    }
+  }
+  const unanswered = new Map<string, number>();
+  for (const call of sent) {
+    if (answered.has(call.id)) continue;
+    const key = canonical(call.args);
+    unanswered.set(key, (unanswered.get(key) ?? 0) + 1);
+  }
+  return [...unanswered].filter(([key, n]) => n > (made.get(key) ?? 0)).map(([key, n]) => `${n} unanswered call(s) sent with ${key}, made ${made.get(key) ?? 0}`);
+}
+
 describe('G-416 wire property: what is sent pairs every result with its own call', () => {
   const seeds = process.env.PRISM_WIRE_PROPERTY_SEED === undefined || process.env.PRISM_WIRE_PROPERTY_SEED === ''
     ? DEFAULT_SEEDS
@@ -168,7 +218,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
   const examples = setting('PRISM_WIRE_PROPERTY_EXAMPLES', DEFAULT_EXAMPLES);
 
   it(`holds for ${examples} conversations from each of seeds ${seeds.join(', ')}, on openai and anthropic`, async () => {
-    const stats = { sent: 0, refused: 0, cleanSent: 0, storedMalformedSent: 0, storedMalformedRefused: 0, injectedRefused: 0 };
+    const stats = { sent: 0, refused: 0, cleanSent: 0, storedMalformedSent: 0, storedMalformedRefused: 0, injectedRefused: 0, unansweredChecked: 0 };
     const fails: string[] = [];
 
     for (const seed of seeds) {
@@ -379,6 +429,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           // a function_call an output is sent under, after it, may carry them.
           for (const item of calls) if (argsOf(item) === '{}' && !outputs.some((output) => output.call_id === item.call_id && input.indexOf(output) > input.indexOf(item))) fails.push(`${at} openai: ${text(item)} sent with {} though no output answers it`);
           for (const t of truth) if (!outputs.some((output) => output.output === t.content)) fails.push(`${at} openai: a result was dropped`);
+          const outputCallIds = new Set(outputs.map((output) => output.call_id));
+          stats.unansweredChecked += calls.filter((item) => !outputCallIds.has(item.call_id)).length;
+          for (const found of unansweredBeyondMade(messages, calls.map((item) => ({ id: item.call_id, args: item.arguments })), outputCallIds)) fails.push(`${at} openai: ${found}`);
         } else {
           const blocks = (out.body.messages as JsonObject[]).flatMap((message) => (Array.isArray(message.content) ? message.content as JsonObject[] : []));
           const uses = blocks.filter((block) => block.type === 'tool_use');
@@ -403,6 +456,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           }
           for (const t of truth) if (!results.some((result) => result.content === t.content)) fails.push(`${at} anthropic: a result was dropped`);
           for (const use of uses) if (text(use.input) === '{}' && !results.some((result) => result.tool_use_id === use.id && blocks.indexOf(result) > blocks.indexOf(use))) fails.push(`${at} anthropic: ${text(use)} sent with {} though no tool_result answers it`);
+          const resultUseIds = new Set(results.map((result) => result.tool_use_id));
+          stats.unansweredChecked += uses.filter((use) => !resultUseIds.has(use.id)).length;
+          for (const found of unansweredBeyondMade(messages, uses.map((use) => ({ id: use.id, args: use.input })), resultUseIds)) fails.push(`${at} anthropic: ${found}`);
         }
       }
     }
@@ -419,6 +475,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       expect(stats.storedMalformedSent, 'conversations with stored malformed arguments, sent').toBeGreaterThan(0);
       expect(stats.storedMalformedRefused, 'conversations with stored malformed arguments, refused as malformed').toBeGreaterThan(0);
       expect(stats.injectedRefused, 'conversations with rewriting attributes, refused').toBeGreaterThan(0);
+      // The unanswered-call oracle has unanswered calls to count.
+      expect(stats.unansweredChecked, 'unanswered calls sent, checked against the calls made').toBeGreaterThan(0);
     }
   }, 120_000);
 
