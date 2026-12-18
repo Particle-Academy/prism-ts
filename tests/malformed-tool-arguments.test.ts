@@ -1552,7 +1552,7 @@ describe('the 02a47ed audit: a call is answered only by what the wire carries', 
       ], 'malformed_tool_call_arguments');
     });
 
-    it(`${route}: C4, two calls of one turn with empty ids, one malformed, both answered, are refused as having no id`, async () => {
+    it(`${route}: two calls of one turn with empty ids, one malformed, both answered, are refused as having no id`, async () => {
       await refuses(route, [
         new UserMessage('q'), new AssistantMessage('', [call('', BAD), call('', { q: 2 })]),
         new ToolResultMessage([result('', 'o1'), result('', 'o2')]), new UserMessage('end'),
@@ -1597,7 +1597,7 @@ describe('the 02a47ed audit: a call is answered only by what the wire carries', 
     ], 'unresolved_tool_result');
   });
 
-  it('openai: X1, a result with no result id naming two calls with empty ids is refused as having no id', async () => {
+  it('openai: a result with no result id naming two calls with empty ids is refused as having no id', async () => {
     await refuses('openai', [
       new UserMessage('q'), new AssistantMessage('', [call('', { q: 1 }, 'r1'), call('', { q: 2 }, 'r2')]),
       new ToolResultMessage([result('', 'o')]), new UserMessage('end'),

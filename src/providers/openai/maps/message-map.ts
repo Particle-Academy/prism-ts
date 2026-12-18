@@ -423,7 +423,7 @@ function readStoredCalls(replay: readonly JsonValue[], toolCalls: readonly ToolC
   });
   // The items are replayed as stored, but they need not hold every call of
   // the turn. Each call not among them goes after them, so every
-  // function_call_output that follows has its function_call (G-416).
+  // function_call_output that follows has its function_call.
   // A stored function_call holds a call only when it IS that call: the same
   // name and the same canonical arguments (as replayed), so a stored item
   // never stands in for a different call. Among those, a call with a result
