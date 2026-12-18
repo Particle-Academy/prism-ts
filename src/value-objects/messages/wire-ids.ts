@@ -93,6 +93,13 @@ export interface StoredWireIds {
   /** By the call's position, the position in the stored content of what holds it. */
   readonly heldAt: ReadonlyMap<number, number>;
   readonly unheld: readonly UnheldContent[];
+  /**
+   * Whether content holding no call states one under the id (on Responses,
+   * the call_id) of a call of its message without being that call: `name`
+   * when no call with that id has its tool name, `arguments` when those that
+   * do have other arguments. Null (or absent) for none.
+   */
+  readonly conflict?: 'name' | 'arguments' | null;
   rewrite(wires: readonly WireCall[], unheld: readonly ReadonlyMap<string, string>[]): Readonly<JsonObject>;
 }
 
@@ -158,6 +165,13 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
   // content stating one, of the whole request carries: a result for such a
   // call or content must not contradict it.
   const repeated = repeatedCallIds(messages, resultIds, storedOf);
+  // Stored content restating a call of its message under that call's id,
+  // but not as that call, is refused before any result is paired: another
+  // tool name as stored content, the same name with other arguments as a
+  // call id two calls share. The name decides first, over the whole request.
+  const conflicts = messages.flatMap((message) => (message.type === 'assistant' ? [storedOf(message)?.conflict ?? null] : []));
+  if (conflicts.includes('name')) throw PrismError.unreplayableStoredContent();
+  if (conflicts.includes('arguments')) throw PrismError.duplicateToolCallId();
 
   const reserve = (id: string): void => {
     if (id === '') return;

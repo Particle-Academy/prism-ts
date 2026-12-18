@@ -47,7 +47,12 @@ export function mapMessages(
   // under its wire ids; the checks below are the
   // backstop, and a request with no repeats is the same messages.
   const unanswered = { found: false };
+  // The call_ids stored function_calls anywhere in the request claim, and
+  // each message's calls as given, by the message they were sent as.
+  const claimed = claimedCallIds(given);
   const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true, reasoningIds: true, unanswered });
+  const originals = new Map<Message, readonly ToolCall[]>();
+  messages.forEach((message, index) => { const before = given[index]; if (message.type === 'assistant' && before?.type === 'assistant') originals.set(message, before.toolCalls); });
   refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
   const emitted: Emitted[] = [];
@@ -76,7 +81,7 @@ export function mapMessages(
         break;
       case 'assistant': {
         const before = emitted.length;
-        mapAssistantMessage(message, items, emitted);
+        mapAssistantMessage(message, items, emitted, originals.get(message) ?? [], claimed);
         if (emitted.length > before && afterResults) {
           stepStart = before;
           afterResults = false;
@@ -248,8 +253,8 @@ function rawText(args: unknown): string | null {
 }
 
 /**
- * Whether a replayed function_call is this call: the same canonical
- * arguments, whatever its name; for arguments that cannot be read, the
+ * Whether a replayed function_call is this call: the same tool name and
+ * canonical arguments; for arguments that cannot be read, the
  * identical record (the same name and raw text). The call's
  * own arguments are read as the mapper sends them, so an unanswered call with
  * unusable arguments still fails with `malformed_tool_call_arguments`.
@@ -265,6 +270,7 @@ function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: ToolC
     const text = rawText(storedMalformed.arguments);
     return item.name === toolCall.name && text !== null && text === rawText(toolCall.arguments);
   }
+  if (item.name !== toolCall.name) return false;
   const expected = canonicalJson(toolCall.parsedArguments());
   try {
     if (typeof item.arguments !== 'string') return false;
@@ -274,7 +280,7 @@ function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: ToolC
   }
 }
 
-function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[]): void {
+function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[], originals: readonly ToolCall[], claimed: ReadonlySet<string>): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
     const { replayed, malformedStored, held, unclaimed } = readStoredCalls(replay, message.toolCalls);
@@ -285,8 +291,11 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     for (const [at, toolCall] of message.toolCalls.entries()) {
       if (held.has(at)) continue;
       // Appended after what the provider stored: with arguments that cannot
-      // be used, refused, answered or not, as no stored item vouches for it.
-      if (toolCall.hasMalformedArguments()) {
+      // be used, refused when a stored function_call anywhere in the request
+      // claims its call_id (no record of it vouches for it); otherwise sent
+      // with "{}", as with no stored items, and only once answered.
+      const original = originals[at] ?? toolCall;
+      if (toolCall.hasMalformedArguments() && claimed.has(callIdOf(original))) {
         toolCall.parsedArguments();
         throw PrismError.malformedToolCallArguments(toolCall.name);
       }
@@ -348,6 +357,7 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   for (const [at, item] of held) heldIds.set(at, sentIds(item));
 
   return {
+    conflict: conflictOf(unclaimed, message.toolCalls, malformedStored),
     held: heldIds,
     // A result answers a stored function_call by its call_id.
     heldAt: new Map([...held].map(([at, item]): [number, number] => [at, position.get(item)!])),
@@ -376,6 +386,38 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
       return { ...message.additionalContent, output_items: replay.map((item) => renamed.get(item) ?? item) };
     },
   };
+}
+
+/**
+ * Whether stored function_calls holding no call restate a call of their
+ * message under its call_id without being it (see StoredWireIds.conflict):
+ * `name` when no call sent under that call_id has the item's name, else
+ * `arguments` when none of those with its name has its arguments. Where the
+ * item's arguments or such a call's cannot be used, nothing is compared and
+ * the item is left to the malformed-argument checks.
+ */
+function conflictOf(items: readonly JsonObject[], toolCalls: readonly ToolCall[], malformedStored: ReadonlyMap<JsonObject, ToolCall>): 'name' | 'arguments' | null {
+  let found: 'arguments' | null = null;
+  for (const item of items) {
+    const sharing = toolCalls.filter((call) => callIdOf(call) === item.call_id);
+    if (sharing.length === 0 || malformedStored.has(item) || sharing.some((call) => call.hasMalformedArguments())) continue;
+    const named = sharing.filter((call) => call.name === item.name);
+    if (named.length === 0) return 'name';
+    if (!named.some((call) => isSameCall(item, call, null))) found = 'arguments';
+  }
+  return found;
+}
+
+/** The call_ids the stored function_calls of every assistant message claim, as given. */
+function claimedCallIds(messages: readonly Message[]): Set<string> {
+  const claimed = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    const items = message.additionalContent.output_items;
+    if (!Array.isArray(items)) continue;
+    for (const item of items) if (isJsonObject(item) && item.type === 'function_call' && typeof item.call_id === 'string') claimed.add(item.call_id);
+  }
+  return claimed;
 }
 
 /** The call a replayed function_call states: its name and its arguments as stored. */

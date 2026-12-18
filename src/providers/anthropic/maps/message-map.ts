@@ -79,6 +79,8 @@ export function mapMessagesWithMarks(given: readonly Message[], options: Message
   // under its wire ids; the duplicate check below is
   // the backstop, and a request with no repeats is the same messages.
   const unanswered = { found: false };
+  // The ids stored tool_use blocks anywhere in the request claim, as given.
+  const claimed = claimedIds(given);
   const messages = withWireIds(withResultsInCallOrder(given), { stored: storedWireIds, unanswered });
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
@@ -117,7 +119,7 @@ export function mapMessagesWithMarks(given: readonly Message[], options: Message
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns);
+        mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns, given[index]?.type === 'assistant' ? given[index].toolCalls : [], claimed);
         break;
       case 'tool_result':
         contributed.set(index, mapToolResultMessage(message, items));
@@ -397,7 +399,7 @@ function replayableToolUse(block: JsonObject): JsonObject {
 
 /**
  * The ids a message's replayed content blocks send (see withWireIds()). A
- * tool_use holding a call (the same id and input, whatever its name, as
+ * tool_use holding a call (the same id, name and input, as
  * mapAssistantMessage() decides it) is sent under that call's wire id. Every
  * other tool_use, and every server tool use (a type ending in `_tool_use`),
  * is content holding no call: its id is renamed by the same rule, and a
@@ -429,7 +431,7 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
     if (!malformed && input === null) continue;
     const found = unclaimed.findIndex(({ at: place, sent, usable }) => (malformed
       ? !usable && isIdenticalRecord(stored[place]!, toolCall)
-      : usable && sent.id === toolCall.id && sameInput(sent.input, input!)));
+      : usable && sent.id === toolCall.id && sent.name === toolCall.name && sameInput(sent.input, input!)));
     if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
   }
   const heldBlocks = new Set(held.values());
@@ -448,6 +450,7 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   }
 
   return {
+    conflict: conflictOf(stored.flatMap((block, at) => (block.type === 'tool_use' && !heldBlocks.has(at) ? [block] : [])), message.toolCalls),
     // A held block's id is its call's id: nothing else to send for it.
     held: new Map([...held.keys()].map((at): [number, readonly string[]] => [at, []])),
     heldAt: held,
@@ -515,6 +518,39 @@ function sentInput(toolCall: ToolCall): JsonObject | null {
  */
 function isIdenticalRecord(block: JsonObject, toolCall: ToolCall): boolean {
   return block.id === toolCall.id && block.name === toolCall.name && sameRawText(block.input, toolCall.arguments);
+}
+
+/**
+ * Whether stored tool_use blocks holding no call restate a call of their
+ * message under its id without being it (see StoredWireIds.conflict): `name`
+ * when no call with the block's id has its name, else `arguments` when none
+ * of those with its name has its input. Where the block's input or such a
+ * call's arguments cannot be used, the arguments are not compared and the
+ * block is left to the malformed-argument checks.
+ */
+function conflictOf(blocks: readonly JsonObject[], toolCalls: readonly ToolCall[]): 'name' | 'arguments' | null {
+  let found: 'arguments' | null = null;
+  for (const block of blocks) {
+    const sharing = toolCalls.filter((call) => call.id === block.id);
+    if (sharing.length === 0) continue;
+    if (sharing.some((call) => call.hasMalformedArguments()) || new ToolCall('', '', ToolCall.storableArguments(block.input)).hasMalformedArguments()) continue;
+    const named = sharing.filter((call) => call.name === block.name);
+    if (named.length === 0) return 'name';
+    if (!named.some((call) => sameInput(block.input, sentInput(call) ?? {}))) found = 'arguments';
+  }
+  return found;
+}
+
+/** The ids the stored tool_use blocks of every assistant message claim, as given. */
+function claimedIds(messages: readonly Message[]): Set<string> {
+  const claimed = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    const blocks = message.additionalContent.content_blocks;
+    if (!Array.isArray(blocks)) continue;
+    for (const block of blocks) if (isJsonObject(block) && block.type === 'tool_use' && typeof block.id === 'string') claimed.add(block.id);
+  }
+  return claimed;
 }
 
 /** Whether two raw argument values are the same text: the same string, or objects whose JSON text is the same. */
@@ -596,6 +632,8 @@ function mapAssistantMessage(
   items: JsonObject[],
   sources: readonly ToolCall[],
   standIns: Map<JsonObject, ToolCall>,
+  originals: readonly ToolCall[],
+  claimed: ReadonlySet<string>,
 ): void {
   // The call each of the message's calls stands for, as given (before an
   // answered call's unusable arguments were replaced by none).
@@ -631,9 +669,9 @@ function mapAssistantMessage(
     // tool calls: parse-response stores them without tool_use, and blocks
     // ahead of a fallback block are not replayed. Every call not already a
     // replayed tool_use is appended after the stored blocks, so the next
-    // tool_result has its tool_use (G-416).
-    // A replayed tool_use holds a call only when it IS that call: the same id
-    // and the same canonical input (never decided by name), so a stored block
+    // tool_result has its tool_use.
+    // A replayed tool_use holds a call only when it IS that call: the same id,
+    // the same name and the same canonical input, so a stored block
     // never stands in for a different call. Each block holds one call at
     // most. A block that shares an id with a call but is not that call holds
     // nothing: the call is appended, under a wire id of its own (see
@@ -642,7 +680,10 @@ function mapAssistantMessage(
     // identical record of it (its id, its tool name and the very same raw
     // input; see isIdenticalRecord()), and a block whose input could not be
     // used holds no other call. An appended call whose arguments cannot be
-    // used is refused, answered or not: no stored block vouches for it.
+    // used is refused when a stored block anywhere in the request claims its
+    // id (no record of it vouches for it); otherwise it is sent with {}, as
+    // with no stored content, and only once answered (see
+    // refuseUnansweredStandIns()).
     const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
     for (const [at, toolCall] of message.toolCalls.entries()) {
       const input = toolCall.parsedArguments();
@@ -651,10 +692,10 @@ function mapAssistantMessage(
       const found = unclaimed.findIndex((block) => {
         const record = unusable.get(block);
         if (malformed || record !== undefined) return malformed && record !== undefined && isIdenticalRecord(record, source!);
-        return block.id === toolCall.id && sameInput(block.input, input);
+        return block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, input);
       });
       if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
-      if (source !== undefined && source.hasMalformedArguments()) {
+      if (source !== undefined && source.hasMalformedArguments() && claimed.has(originals[at]?.id ?? source.id)) {
         // Reading the arguments throws the precise refusal.
         source.parsedArguments();
         throw PrismError.malformedToolCallArguments(source.name);
