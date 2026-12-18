@@ -154,10 +154,9 @@ function mapToolCalls(output: readonly JsonValue[]): ToolCall[] {
     .map(
       (item) =>
         new ToolCall(
-          // The item id, kept as sent: one the provider did not send (or sent
-          // empty) is no item id, and the call is replayed without one. The
-          // call_id the call is answered under is a fresh one when missing.
-          readString(item.id, ''),
+          // The item id, and the call_id the call is answered under: each one
+          // the provider did not send (or sent empty) is a fresh one.
+          resolveToolCallId(readString(item.id, ''), 'openai'),
           readString(item.name, ''),
           ToolCall.storableArguments(item.arguments),
           resolveToolCallId(typeof item.call_id === 'string' ? item.call_id : '', 'openai'),
