@@ -148,9 +148,16 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
   const tried = new Map<string, number>();
   const out = [...messages];
   let latest: Latest | null = null;
-  // The ids (and on Responses the call_ids) more than one call of the whole
-  // request carries: a result for such a call must not contradict it.
-  const repeated = repeatedCallIds(messages, resultIds);
+  // Each assistant message's replayed content, read once.
+  const readings = new Map<AssistantMessage, StoredWireIds | null>();
+  const storedOf = (message: AssistantMessage): StoredWireIds | null => {
+    if (!readings.has(message)) readings.set(message, options.stored?.(message) ?? null);
+    return readings.get(message)!;
+  };
+  // The ids (and on Responses the call_ids) more than one call, or stored
+  // content stating one, of the whole request carries: a result for such a
+  // call or content must not contradict it.
+  const repeated = repeatedCallIds(messages, resultIds, storedOf);
 
   const reserve = (id: string): void => {
     if (id === '') return;
@@ -176,7 +183,7 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
 
   for (const [index, message] of messages.entries()) {
     if (message.type === 'assistant') {
-      const stored = options.stored?.(message) ?? null;
+      const stored = storedOf(message);
       const held = stored?.held ?? new Map<number, readonly string[]>();
       const wires: WireCall[] = [];
       const wireOf = (call: ToolCall, at: number): void => {
@@ -253,7 +260,7 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
 
       const entries: Entry[] = message.toolCalls.map((call, at): Entry => ({ key: call.id, call, wire: wires[at]!, ids: null }));
       (stored?.unheld ?? []).forEach((content, at) => {
-        if (content.key !== null && content.key !== '') entries.push({ key: content.key, call: null, wire: null, ids: unheld[at]!, states: content.states ?? null });
+        if (content.key !== null && content.key !== '') entries.push({ key: content.key, call: null, wire: null, ids: unheld[at]!, states: content.states ?? null, repeats: content.states !== undefined && unheldIdsOf(content, resultIds).some((id) => repeated.has(id)) });
       });
       if (entries.length === 0) continue;
 
@@ -332,6 +339,8 @@ interface Entry {
   readonly ids: ReadonlyMap<string, string> | null;
   /** For content holding no call, the call it states (see UnheldContent). */
   readonly states?: ToolCall | null;
+  /** For content holding no call, whether an id it is counted under repeats in the request (see repeatedCallIds()). */
+  readonly repeats?: boolean;
 }
 
 /**
@@ -417,7 +426,7 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   // result must not contradict the call it takes. Only the arguments of a
   // call whose ids appear once in the whole request are never compared;
   // found only by its call_id, a result naming another tool does not answer it.
-  const shared = named.length > 1 || (chosen.call !== null && repeatsIn(repeated, chosen.call, resultIds));
+  const shared = named.length > 1 || (chosen.call !== null ? repeatsIn(repeated, chosen.call, resultIds) : chosen.repeats === true);
   if (shared && stated !== null && contradicts(result, stated)) throw PrismError.duplicateToolCallId();
   if (viaResultId && stated !== null && namesOtherTool(result, stated)) throw PrismError.duplicateToolCallId();
   latest.answered.set(key, taken + 1);
@@ -452,8 +461,13 @@ function answeredByCallId(latest: Latest, sharing: readonly ToolCall[], result: 
   return entry;
 }
 
-/** The ids (and, with `resultIds`, call_ids, kept apart) more than one tool call of the request carries. */
-function repeatedCallIds(messages: readonly Message[], resultIds: boolean): Set<string> {
+/**
+ * The ids (and, with `resultIds`, call_ids, kept apart) more than one tool
+ * call of the request carries, counting replayed content that holds no call
+ * but states one (a stored tool_use block, a stored function_call item) as
+ * a call under its ids.
+ */
+function repeatedCallIds(messages: readonly Message[], resultIds: boolean, storedOf: (message: AssistantMessage) => StoredWireIds | null): Set<string> {
   const seen = new Set<string>();
   const repeated = new Set<string>();
   const count = (id: string | null): void => {
@@ -468,8 +482,26 @@ function repeatedCallIds(messages: readonly Message[], resultIds: boolean): Set<
       // On Responses a call is also sent under its call_id (its result id, else its id).
       if (resultIds) count(`\u0000${call.resultId ?? call.id}`);
     }
+    for (const content of storedOf(message)?.unheld ?? []) {
+      if (content.states !== undefined) for (const id of unheldIdsOf(content, resultIds)) count(id);
+    }
   }
   return repeated;
+}
+
+/**
+ * The ids replayed content holding no call is counted under when finding
+ * repeated ids: the id a result names it by and, on Responses, where that is
+ * its call_id (counted apart, as a call's), the item id it sends besides.
+ */
+function unheldIdsOf(content: UnheldContent, resultIds: boolean): string[] {
+  if (content.key === null || content.key === '') return [];
+  if (!resultIds) return [content.key];
+  const others = [...content.ids];
+  // Its call_id is sent once among its ids; what remains is its item id, if any.
+  const at = others.indexOf(content.key);
+  if (at !== -1) others.splice(at, 1);
+  return [`\u0000${content.key}`, ...others.filter((id) => id !== '')];
 }
 
 /** Whether `call`'s id (or, with `resultIds`, its call_id) is one more than one call of the request carries. */
