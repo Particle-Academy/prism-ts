@@ -12,6 +12,7 @@ import type { ProviderRateLimit } from '../../value-objects/provider-rate-limit.
 import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { mapFinishReason } from './maps/finish-reason-map.js';
+import { resolveMistralToolCallId } from '../../internal/tool-call-id.js';
 
 export interface ParseTextResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -171,7 +172,8 @@ function mapToolCalls(message: JsonObject): ToolCall[] {
       const fn = readObject(call.function) ?? {};
 
       return new ToolCall(
-        readString(call.id, ''),
+        // A call the provider sent no id for gets a fresh one, in Mistral's form.
+        resolveMistralToolCallId(readString(call.id, '')),
         readString(fn.name, ''),
         // A JSON STRING on the wire, like OpenAI's chat completions and unlike
         // Anthropic's decoded object. Kept as the string; `parsedArguments()`

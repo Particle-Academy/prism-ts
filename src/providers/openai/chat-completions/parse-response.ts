@@ -12,6 +12,7 @@ import type { ProviderRateLimit } from '../../../value-objects/provider-rate-lim
 import { ToolCall } from '../../../value-objects/tool-call.js';
 import { Usage } from '../../../value-objects/usage.js';
 import { mapChatFinishReason } from './maps.js';
+import { resolveToolCallId } from '../../../internal/tool-call-id.js';
 
 export interface ParseChatResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -126,6 +127,7 @@ function mapToolCalls(message: JsonObject): ToolCall[] {
     .map((call) => {
       const fn = readObject(call.function) ?? {};
 
-      return new ToolCall(readString(call.id, ''), readString(fn.name, ''), ToolCall.storableArguments(fn.arguments));
+      // A call the provider sent no id for gets a fresh one.
+      return new ToolCall(resolveToolCallId(readString(call.id, ''), 'openai'), readString(fn.name, ''), ToolCall.storableArguments(fn.arguments));
     });
 }

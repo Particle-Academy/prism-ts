@@ -22,6 +22,7 @@ import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { lastOutputItem, mapFinishReason } from './maps/finish-reason-map.js';
 import { responseReplayItems } from './replay.js';
+import { resolveToolCallId } from '../../internal/tool-call-id.js';
 
 export interface ParseTextResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -153,10 +154,12 @@ function mapToolCalls(output: readonly JsonValue[]): ToolCall[] {
     .map(
       (item) =>
         new ToolCall(
-          readString(item.id, ''),
+          // The item id, and the call_id the call is answered under: each one
+          // the provider did not send (or sent empty) is a fresh one.
+          resolveToolCallId(readString(item.id, ''), 'openai'),
           readString(item.name, ''),
           ToolCall.storableArguments(item.arguments),
-          typeof item.call_id === 'string' ? item.call_id : null,
+          resolveToolCallId(typeof item.call_id === 'string' ? item.call_id : '', 'openai'),
         ),
     );
 }

@@ -14,6 +14,7 @@ import {
   TextStartEvent,
   ToolCallEvent,
 } from '../../streaming/events.js';
+import { resolveToolCallId } from '../../internal/tool-call-id.js';
 
 /**
  * Map one OpenAI Responses SSE payload to zero or one port events.
@@ -70,9 +71,11 @@ function toolCallEvent(payload: JsonObject): StreamEvent | null {
     return null;
   }
 
+  // The call is its call_id, and the event carries its item id: each one the
+  // provider did not send (or sent empty) is a fresh one.
   return new ToolCallEvent(
-    new ToolCall(readString(item.call_id) || readString(item.id), readString(item.name), ToolCall.storableArguments(item.arguments)),
-    readString(payload.item_id) || readString(item.id),
+    new ToolCall(resolveToolCallId(readString(item.call_id), 'openai'), readString(item.name), ToolCall.storableArguments(item.arguments)),
+    resolveToolCallId(readString(payload.item_id) || readString(item.id), 'openai'),
   );
 }
 

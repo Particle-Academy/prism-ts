@@ -16,6 +16,7 @@ import {
   ToolCallEvent,
 } from '../../streaming/events.js';
 import { mapFinishReason } from './maps/finish-reason-map.js';
+import { resolveToolCallId } from '../../internal/tool-call-id.js';
 
 /**
  * Anthropic's stream, which needs MEMORY where OpenAI's does not.
@@ -197,7 +198,7 @@ export class AnthropicStreamMapper {
     // memory above would mean emitting an empty one.
     return block.type === 'text'
       ? new TextCompleteEvent(block.text, this.#messageId)
-      : new ToolCallEvent(new ToolCall(block.id, block.name, block.text), this.#messageId);
+      : new ToolCallEvent(new ToolCall(resolveToolCallId(block.id, 'anthropic'), block.name, block.text), this.#messageId);
   }
 
   #messageDelta(payload: JsonObject): void {

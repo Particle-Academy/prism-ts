@@ -21,6 +21,7 @@ import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { mapFinishReason } from './maps/finish-reason-map.js';
 import { responseContentBlocks, thinkingBlocks } from './replay.js';
+import { resolveToolCallId } from '../../internal/tool-call-id.js';
 
 export interface ParseTextResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -166,7 +167,8 @@ function mapToolCalls(content: readonly JsonValue[]): ToolCall[] {
     .map(
       (block) =>
         new ToolCall(
-          readString(block.id, ''),
+          // A call the provider sent no id for gets a fresh one.
+          resolveToolCallId(readString(block.id, ''), 'anthropic'),
           readString(block.name, ''),
           // An object on the wire, unlike the Responses API's JSON string.
           block.input === undefined ? {} : ToolCall.storableArguments(block.input),
