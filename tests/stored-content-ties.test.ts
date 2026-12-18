@@ -353,3 +353,78 @@ describe('fixed cases from the wire property', () => {
     refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 });
+
+/**
+ * A call whose arguments cannot be used is held only by the provider's own
+ * record of it: a stored block or item with its id, its tool name and the
+ * very same raw argument text. Anything else (another name, other text, a
+ * {} placeholder) holds no such call: it is appended, and the refusals
+ * decide.
+ */
+describe('a call with unusable arguments and the stored record of it', () => {
+  it('anthropic: the identical record holds the answered call, sent with {}', async () => {
+    const { body, error } = await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('t1', 'f', '{bad')], { content_blocks: [{ type: 'text', text: 't' }, { type: 'tool_use', id: 't1', name: 'f', input: '{bad' }] }),
+      new ToolResultMessage([new ToolResult('t1', 'f', {}, 'failed')]),
+      new UserMessage('end'),
+    ]);
+
+    expect(error).toBeNull();
+    const blocks = blocksOf(body);
+    expect(blocks.filter((block) => block.type === 'tool_use')).toEqual([{ type: 'tool_use', id: 't1', name: 'f', input: {} }]);
+    expect(blocks.filter((block) => block.type === 'tool_result').map((block) => block.tool_use_id)).toEqual(['t1']);
+  });
+
+  for (const [label, block] of [
+    ['other raw text', { type: 'tool_use', id: 't1', name: 'f', input: '{worse' }],
+    ['another name', { type: 'tool_use', id: 't1', name: 'g', input: '{bad' }],
+    ['a {} placeholder', { type: 'tool_use', id: 't1', name: 'f', input: {} }],
+  ] as const) {
+    it(`anthropic: a stored block with ${label} holds no such call, so the request is refused`, async () => {
+      const { error, requests } = await send('anthropic', [
+        new UserMessage('q'),
+        new AssistantMessage('t', [new ToolCall('t1', 'f', '{bad')], { content_blocks: [{ type: 'text', text: 't' }, block as JsonObject] }),
+        new ToolResultMessage([new ToolResult('t1', 'f', {}, 'failed')]),
+        new UserMessage('end'),
+      ]);
+
+      expect(error).toBeInstanceOf(PrismError);
+      expect(['malformed_tool_call_arguments', 'duplicate_tool_call_id']).toContain((error as PrismError).code);
+      expect(requests).toBe(0);
+    });
+  }
+
+  it('openai: the identical record holds the answered call, sent once with {}', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('fc_1', 'f', '{bad', 'call_1')], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{bad' }] }),
+      new ToolResultMessage([new ToolResult('fc_1', 'f', {}, 'failed', 'call_1')]),
+      new UserMessage('end'),
+    ]);
+
+    expect(error).toBeNull();
+    const items = (body?.input ?? []) as JsonObject[];
+    expect(items.filter((item) => item.type === 'function_call').map((item) => [item.call_id, item.arguments])).toEqual([['call_1', '{}']]);
+    expect(items.filter((item) => item.type === 'function_call_output').map((item) => item.call_id)).toEqual(['call_1']);
+  });
+
+  for (const [label, item] of [
+    ['other raw text', { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{worse' }],
+    ['another name', { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'g', arguments: '{bad' }],
+    ['a {} placeholder', { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{}' }],
+  ] as const) {
+    it(`openai: a stored item with ${label} holds no such call, so the request is refused`, async () => {
+      const { error, requests } = await send('openai', [
+        new UserMessage('q'),
+        new AssistantMessage('t', [new ToolCall('fc_1', 'f', '{bad', 'call_1')], { output_items: [item as JsonObject] }),
+        new ToolResultMessage([new ToolResult('fc_1', 'f', {}, 'failed', 'call_1')]),
+        new UserMessage('end'),
+      ]);
+
+      expect(error).toBeInstanceOf(PrismError);
+      expect(['malformed_tool_call_arguments', 'duplicate_tool_call_id']).toContain((error as PrismError).code);
+      expect(requests).toBe(0);
+    });
+  }
+});

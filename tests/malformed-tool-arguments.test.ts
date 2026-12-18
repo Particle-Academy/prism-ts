@@ -771,7 +771,7 @@ describe('a tool call whose arguments could not be parsed', () => {
     ]);
   });
 
-  it('openai: a stored output item with malformed arguments holds no call, so the answered malformed call is appended beside it under its call_id and refused', async () => {
+  it('openai: replays a stored output item empty once answered', async () => {
     const { transport, calls } = recording('openai');
     const item = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'weather', arguments: MALFORMED };
 
@@ -779,9 +779,9 @@ describe('a tool call whose arguments could not be parsed', () => {
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('call_1', 'weather', MALFORMED, 'call_1')], { output_items: [item] }),
       new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'failed', 'call_1')]),
-    ]).asText())).toMatch(/Two tool calls or two tool results in this request would be sent with the same id/);
+    ]).asText())).toBeNull();
 
-    expect(calls).toHaveLength(0);
+    expect(replayed('openai', calls[0])).toBe('{}');
   });
 
   it.each([
@@ -1236,23 +1236,22 @@ describe('tool call and tool result ids that are not strings', () => {
 });
 
 describe('anthropic: a stored tool_use whose input cannot be sent back', () => {
-  // The d1a1f8e audit's reproducer. Input that cannot be used is no input:
-  // the stored block holds no call, so the answered call with unusable
-  // arguments is appended, and an appended call with unusable arguments is
-  // refused, sending nothing.
-  it('holds no call: the answered call with unusable arguments is appended and refused', async () => {
+  // The d1a1f8e audit's reproducer: an answered call with unusable arguments
+  // is sent with {}, and so is the stored block that holds it.
+  it('is replayed with input {} and holds the answered call, which pairs with its result', async () => {
     const bad = { q: 'x\uD800' };
     const { transport, calls } = recording('anthropic');
 
-    const failure = await failureOf(() => Prism.text().using('anthropic', 'm', { transport }).withMessages([
+    expect(await failureOf(() => Prism.text().using('anthropic', 'm', { transport }).withMessages([
       new UserMessage('q'),
       new AssistantMessage('', [new ToolCall('t1', 'f', bad)], { content_blocks: [{ type: 'tool_use', id: 't1', name: 'f', input: bad }] }),
       new ToolResultMessage([new ToolResult('t1', 'f', {}, 'err')]),
       new UserMessage('t'),
-    ]).asText());
+    ]).asText())).toBeNull();
 
-    expect(failure).not.toBeNull();
-    expect(calls).toHaveLength(0);
+    const messages = (JSON.parse(String(calls[0]?.body ?? '{}')) as { messages: { role: string; content: JsonObject[] }[] }).messages;
+    expect(messages[1]?.content.filter((block) => block.type === 'tool_use')).toEqual([{ type: 'tool_use', id: 't1', name: 'f', input: {} }]);
+    expect(messages[2]?.content.filter((block) => block.type === 'tool_result').map((block) => block.tool_use_id)).toEqual(['t1']);
   });
 });
 
@@ -1638,15 +1637,15 @@ describe('the 02a47ed audit: a call is answered only by what the wire carries', 
     ], 'malformed_tool_call_arguments');
   });
 
-  it('openai: a stored malformed function_call holds no call, not even the malformed call it stores, which is appended under its call_id and refused', async () => {
-    const { code, requests } = await send('openai', [
+  it('openai: a stored malformed function_call holds the malformed call it stores, which is sent once with {}', async () => {
+    const { code, body } = await send('openai', [
       new UserMessage('q'),
       new AssistantMessage('t', [call('fc_1', BAD, 'call_1')], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: BAD }] }),
       new ToolResultMessage([result('fc_1', 'out', 'call_1')]), new UserMessage('end'),
     ]);
 
-    expect(code).toBe('duplicate_tool_call_id');
-    expect(requests).toBe(0);
+    expect(code).toBeNull();
+    expect(sentArguments('openai', body)).toEqual(['{}']);
   });
 
   it('openai: a stored malformed function_call never holds a well-formed call (nor the reverse), so the two share a call_id and are refused', async () => {
