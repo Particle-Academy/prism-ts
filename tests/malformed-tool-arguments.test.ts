@@ -177,16 +177,15 @@ describe('a tool call whose arguments could not be parsed', () => {
       expect(calls).toHaveLength(0);
     });
 
-    it(`${provider}: replaying ${Object.keys(stored)[0]} sends a call it does not hold empty once answered`, async () => {
+    it(`${provider}: replaying ${Object.keys(stored)[0]} refuses a call it does not hold, with unusable arguments, even once answered`, async () => {
       const { transport, calls } = recording(provider);
 
-      expect(await failureOf(() => Prism.text().using(provider, 'm', { transport }).withMessages([
+      await expect(Prism.text().using(provider, 'm', { transport }).withMessages([
         new UserMessage('Weather?'),
         new AssistantMessage('Checking.', [new ToolCall('call_1', 'weather', MALFORMED, 'call_1')], stored),
         new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'Tool call arguments are not valid JSON', 'call_1')]),
-      ]).asText())).toBeNull();
-
-      expect(replayed(provider, calls[0])).toEqual(provider === 'openai' ? '{}' : {});
+      ]).asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'malformed_tool_call_arguments');
+      expect(calls).toHaveLength(0);
     });
   }
 
@@ -659,16 +658,23 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(input).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: 'one' }]);
   });
 
-  it('openai: calls with an empty id are refused as having no id even with distinct result ids, sending nothing', async () => {
+  it('openai: calls with an empty id and distinct result ids are sent without item ids and pair', async () => {
     const { transport, calls } = recording('openai');
 
-    await expect(Prism.text().using('openai', 'm', { transport }).withMessages([
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
       new UserMessage('q'),
       new AssistantMessage('', [new ToolCall('', 'lookup', { q: 1 }, 'call_1'), new ToolCall('', 'lookup', { q: 2 }, 'call_2')]),
       new ToolResultMessage([new ToolResult('', 'lookup', { q: 1 }, 'r1', 'call_1'), new ToolResult('', 'lookup', { q: 2 }, 'r2', 'call_2')]),
       new UserMessage('t'),
-    ]).asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'invalid_tool_call_id');
-    expect(calls).toHaveLength(0);
+    ]).asText())).toBeNull();
+
+    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
+
+    expect(input.filter((item) => item.type === 'function_call')).toEqual([
+      { call_id: 'call_1', type: 'function_call', name: 'lookup', arguments: '{"q":1}' },
+      { call_id: 'call_2', type: 'function_call', name: 'lookup', arguments: '{"q":2}' },
+    ]);
+    expect(input.filter((item) => item.type === 'function_call_output').map((item) => [item.call_id, item.output])).toEqual([['call_1', 'r1'], ['call_2', 'r2']]);
   });
 
   // The 0111cb5 audit's numericStored case: a stored item under call_id 5 and
@@ -1329,7 +1335,8 @@ describe('the bf33bde audit: an answer marks only its own call answered', () => 
     new UserMessage('next'),
   ];
 
-  for (const [label, fId, gId, code] of [['sharing the empty id', '', '', 'invalid_tool_call_id'], ['with distinct ids', 'x', 'y', 'malformed_tool_call_arguments']] as const) {
+  // On Responses a call with an empty id is usable by its result id.
+  for (const [label, fId, gId, code] of [['sharing the empty id', '', '', 'malformed_tool_call_arguments'], ['with distinct ids', 'x', 'y', 'malformed_tool_call_arguments']] as const) {
     it(`openai: an unanswered malformed call beside an answered one ${label} is refused (${code}), sending nothing`, async () => {
       const { transport, calls } = recording('openai');
 

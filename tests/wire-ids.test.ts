@@ -6,11 +6,12 @@ import {
   Prism,
   PrismError,
   ToolCall,
+  ToolCallEvent,
   ToolResult,
   ToolResultMessage,
   UserMessage,
 } from '../src/index.js';
-import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
+import type { HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonValue, Message } from '../src/index.js';
 
 /**
  * Every tool call of a request goes out under a wire id no earlier one used,
@@ -22,7 +23,7 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
  * three cores read the same file.
  */
 const RAW = readFileSync(new URL('./fixtures/wire-id-vectors.json', import.meta.url));
-const PINNED = '81c1817aee3805caaef05694f0beb3e772a5fc45ff10e94b4bfcca480ab8ef29';
+const PINNED = '9af4fdc3da63db146f19b6565053ac25bc1d6dd02d88603fca3b6bdb4f9631ca';
 
 interface VectorCall { id: string; name: string; arguments: JsonObject; call_id?: string }
 interface VectorResult { id: string; content: string; call_id?: string; name?: string; arguments?: JsonObject }
@@ -34,9 +35,17 @@ interface CoreCall { id: string; name: string; arguments: JsonObject; call_id?: 
 interface CoreResult { id: string; call_id?: string; name?: string; arguments?: JsonObject; content: string }
 interface CoreMessage { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: CoreCall[]; output_items?: JsonObject[]; content_blocks?: JsonObject[]; results?: CoreResult[] }
 interface CoreVector { id: string; title: string; provider: 'openai-responses' | 'openai-chat' | 'mistral' | 'anthropic'; messages: CoreMessage[]; expected: { items?: JsonObject[]; messages?: JsonObject[]; refused?: string } }
+interface MintedVector {
+  id: string;
+  title: string;
+  provider: 'openai-chat' | 'mistral' | 'openai-responses' | 'anthropic';
+  delivery: ('complete' | 'streamed')[];
+  response: { tool_calls: JsonObject[] };
+  expected: { shape: { id_pattern?: string; call_id_pattern?: string; item_ids?: string[]; unique_in_step: boolean; replay: 'sent' } };
+}
 interface Corpus {
   vectors: Vector[];
-  core: { vectors: CoreVector[] };
+  core: { vectors: CoreVector[]; minted: { vectors: MintedVector[] } };
   responses: { vectors: ResponsesVector[]; built: { vectors: BuiltVector[] } };
   mistral: { alphabet: string; candidates: { id: string; n: number; candidate: string }[]; bump: { messages: VectorMessage[]; expected: { sent: VectorMessage[] } } };
 }
@@ -356,6 +365,51 @@ function messagesOfCore(vector: CoreVector): Message[] {
   });
 }
 
+/**
+ * The one structural difference from the reference this comparison allows:
+ * this port's Anthropic map sends consecutive tool-result messages as ONE user
+ * turn, where the reference sends one user turn each. So, on the EXPECTED body
+ * only, adjacent Anthropic user turns whose content is all tool_result blocks
+ * are merged, in order. Nothing else is changed; placement, counts and order
+ * are still compared byte for byte.
+ */
+function mergeAdjacentToolResultTurns(messages: readonly JsonValue[]): JsonValue[] {
+  const allResults = (message: JsonValue | undefined): message is JsonObject & { content: JsonObject[] } => typeof message === 'object' && message !== null && !Array.isArray(message)
+    && message.role === 'user' && Array.isArray(message.content) && message.content.length > 0
+    && message.content.every((block) => typeof block === 'object' && block !== null && !Array.isArray(block) && block.type === 'tool_result');
+  const out: JsonValue[] = [];
+  for (const message of messages) {
+    const previous = out[out.length - 1];
+    if (allResults(message) && allResults(previous)) {
+      out[out.length - 1] = { ...previous, content: [...previous.content, ...message.content] };
+      continue;
+    }
+    out.push(message);
+  }
+
+  return out;
+}
+
+describe('the merge of adjacent tool-result turns the core comparison allows', () => {
+  const result = (id: string): JsonObject => ({ type: 'tool_result', tool_use_id: id, content: id });
+  it('merges adjacent user turns holding only tool_result blocks, keeping their order', () => {
+    expect(mergeAdjacentToolResultTurns([{ role: 'user', content: [result('b'), result('a')] }, { role: 'user', content: [result('c')] }]))
+      .toEqual([{ role: 'user', content: [result('b'), result('a'), result('c')] }]);
+  });
+  it('keeps a user turn holding text next to a tool_result turn separate', () => {
+    const turns: JsonValue[] = [{ role: 'user', content: [result('a')] }, { role: 'user', content: [{ type: 'text', text: 'hi' }] }, { role: 'user', content: [result('b'), { type: 'text', text: 'x' }] }];
+    expect(mergeAdjacentToolResultTurns(turns)).toEqual(turns);
+  });
+  it('leaves a single turn unchanged', () => {
+    const turns: JsonValue[] = [{ role: 'user', content: [result('a')] }];
+    expect(mergeAdjacentToolResultTurns(turns)).toEqual(turns);
+  });
+  it('never touches an assistant turn', () => {
+    const turns: JsonValue[] = [{ role: 'user', content: [result('a')] }, { role: 'assistant', content: [result('b')] }, { role: 'assistant', content: [result('c')] }, { role: 'user', content: [result('d')] }];
+    expect(mergeAdjacentToolResultTurns(turns)).toEqual(turns);
+  });
+});
+
 describe('the core wire-id vectors', () => {
   for (const vector of CORPUS.core.vectors) {
     const route: Route = ({ 'openai-responses': 'openai', 'openai-chat': 'chat', mistral: 'mistral', anthropic: 'anthropic' } as const)[vector.provider];
@@ -370,7 +424,8 @@ describe('the core wire-id vectors', () => {
       }
       expect(error).toBeNull();
       // Byte for byte, key order included.
-      expect(JSON.stringify(wireOf(route, calls[0]).list)).toBe(JSON.stringify(vector.expected.items ?? vector.expected.messages));
+      const expected = vector.expected.items ?? vector.expected.messages ?? [];
+      expect(JSON.stringify(wireOf(route, calls[0]).list)).toBe(JSON.stringify(route === 'anthropic' ? mergeAdjacentToolResultTurns(expected) : expected));
     });
   }
 
@@ -429,7 +484,8 @@ describe('an empty id', () => {
       const { calls, error } = await send(route, [
         new UserMessage('go'),
         new AssistantMessage('', [new ToolCall('c1', 'probe', { q: 'a' }, route === 'openai' ? 'call_1' : null)]),
-        new ToolResultMessage([new ToolResult('', 'probe', { q: 'a' }, 'ok', route === 'openai' ? 'call_1' : null)]),
+        // With no result id: on Responses one would be its usable id.
+        new ToolResultMessage([new ToolResult('', 'probe', { q: 'a' }, 'ok')]),
       ]);
 
       expect(error).toBeInstanceOf(PrismError);
@@ -520,6 +576,27 @@ describe("a step's results, put in the order of its calls", () => {
       expect(calls).toHaveLength(0);
     });
 
+    it(`${route}: results sharing an id and a tool name fill that name's calls in their order, among calls of another name`, async () => {
+      const { calls, error } = await send(route, [
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('b', 'free', { n: 1 }), new ToolCall('b', 'echo', { n: 2 }), new ToolCall('b', 'free', { n: 3 })]),
+        new ToolResultMessage([
+          new ToolResult('b', 'free', { n: 1 }, 'free one'),
+          new ToolResult('b', 'free', { n: 3 }, 'free three'),
+          new ToolResult('b', 'echo', { n: 2 }, 'echo two'),
+        ]),
+      ]);
+
+      expect(error).toBeNull();
+      const wire = wireOf(route, calls[0]);
+      expect(wire.calls.map((call) => call.args)).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+      expect(wire.results).toEqual([
+        { id: pairingId(route, wire.calls[0]!), content: 'free one' },
+        { id: pairingId(route, wire.calls[1]!), content: 'echo two' },
+        { id: pairingId(route, wire.calls[2]!), content: 'free three' },
+      ]);
+    });
+
     it(`${route}: a result never moves into another step`, async () => {
       const { calls, error } = await send(route, [
         new UserMessage('go'),
@@ -538,6 +615,106 @@ describe("a step's results, put in the order of its calls", () => {
         { id: pairingId(route, wire.calls[3]!), content: 'late gated out' },
       ]);
     });
+  }
+});
+
+describe('the minted-id vectors', () => {
+  /** One tool call as it was read: the call, the id it is paired under (call_id on Responses), and its item id (Responses only). */
+  interface Read { call: ToolCall; pairing: string; item: string | null }
+
+  const ROUTE_OF: Record<MintedVector['provider'], Route> = { 'openai-chat': 'chat', mistral: 'mistral', 'openai-responses': 'openai', anthropic: 'anthropic' };
+
+  /** A complete reply of `route` holding the vector's tool calls as the provider sends them. */
+  function completeReply(route: Route, toolCalls: JsonObject[]): JsonObject {
+    // Each reply finishes as a stop, after the calls: this port runs no tool
+    // loop, and reads the calls as they are.
+    if (route === 'openai') return { id: 'r1', model: 'm', status: 'completed', output: [...toolCalls, { id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }], usage: { input_tokens: 1, output_tokens: 1 } };
+    if (route === 'anthropic') return { id: 'msg_1', type: 'message', role: 'assistant', model: 'm', content: toolCalls, stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } };
+    return { id: 'c1', model: 'm', usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }, choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '', tool_calls: toolCalls } }] };
+  }
+
+  /** The stream events of `route` that bring the vector's tool calls, in fragments where the provider sends them so. */
+  function streamEvents(route: Route, toolCalls: JsonObject[]): unknown[] {
+    if (route === 'openai') return toolCalls.map((item, index) => ({ type: 'response.output_item.done', output_index: index, item }));
+    if (route === 'anthropic') {
+      return [
+        { type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 0 } } },
+        ...toolCalls.flatMap((block, index) => [
+          { type: 'content_block_start', index, content_block: { ...block, input: {} } },
+          { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) } },
+          { type: 'content_block_stop', index },
+        ]),
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 1 } },
+        { type: 'message_stop' },
+      ];
+    }
+    return [
+      ...toolCalls.map((call, index) => ({ id: 'c1', model: 'm', choices: [{ index: 0, delta: { tool_calls: [{ index, ...call }] }, finish_reason: null }] })),
+      { id: 'c1', model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+    ];
+  }
+
+  /** The vector's tool calls as `delivery` brings them: one complete response, or a stream. */
+  async function readCalls(route: Route, vector: MintedVector, delivery: 'complete' | 'streamed'): Promise<Read[]> {
+    const provider = route === 'chat' ? 'openai' : route;
+    const format = route === 'chat' ? { apiFormat: 'chat_completions' } : {};
+    if (delivery === 'complete') {
+      const reply = completeReply(route, vector.response.tool_calls);
+      const transport: HttpTransport = () => Promise.resolve({ status: 200, headers: {}, body: reply, rawBody: JSON.stringify(reply) });
+      const read = (await Prism.text().using(provider, 'm', { apiKey: 'k', transport, ...format }).withPrompt('go').asText()).toolCalls;
+      // A complete Responses call is its item id, answered under its call_id (resultId).
+      return read.map((call) => (route === 'openai' ? { call, pairing: call.resultId ?? '', item: call.id } : { call, pairing: call.id, item: null }));
+    }
+    const events = streamEvents(route, vector.response.tool_calls);
+    const streamTransport: HttpStreamTransport = () => Promise.resolve({
+      status: 200,
+      headers: {},
+      chunks: (async function* () {
+        yield events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n';
+      })(),
+    });
+    const seen: Read[] = [];
+    for await (const event of Prism.text().using(provider, 'm', { apiKey: 'k', streamTransport, ...format }).withPrompt('go').asStream()) {
+      // A streamed Responses call is its call_id, and the event carries its item id.
+      if (event instanceof ToolCallEvent) seen.push({ call: event.toolCall, pairing: event.toolCall.id, item: route === 'openai' ? event.messageId : null });
+    }
+    return seen;
+  }
+
+  it('cover every provider the vectors name', () => {
+    expect(new Set(CORPUS.core.minted.vectors.map((vector) => vector.provider))).toEqual(new Set(['openai-chat', 'mistral', 'openai-responses', 'anthropic']));
+  });
+
+  for (const vector of CORPUS.core.minted.vectors) {
+    const route = ROUTE_OF[vector.provider];
+    for (const delivery of vector.delivery) {
+      it(`${route} (${delivery}): ${vector.id} (${vector.title})`, async () => {
+        const read = await readCalls(route, vector, delivery);
+        const shape = vector.expected.shape;
+        const pairing = read.map(({ pairing: id }) => id);
+
+        expect(read).toHaveLength(vector.response.tool_calls.length);
+        const source = route === 'openai' ? shape.call_id_pattern : shape.id_pattern;
+        expect(source).toBeTypeOf('string');
+        const pattern = new RegExp(source!);
+        for (const id of pairing) expect(id).toMatch(pattern);
+        if (shape.unique_in_step) expect(new Set(pairing).size).toBe(read.length);
+        if (shape.item_ids !== undefined) expect(read.map(({ item }) => item)).toEqual(shape.item_ids);
+
+        // Replayed as history, each call answered: sent, not refused, under the ids read.
+        expect(shape.replay).toBe('sent');
+        const { calls, error } = await send(route, [
+          new UserMessage('go'),
+          new AssistantMessage('', read.map(({ call }) => call)),
+          new ToolResultMessage(read.map(({ call, pairing: id }) => new ToolResult(call.id, call.name, {}, `ok ${id}`, call.resultId))),
+        ]);
+        expect(error).toBeNull();
+        const wire = wireOf(route, calls[0]);
+        expect(wire.calls.map((call) => pairingId(route, call))).toEqual(pairing);
+        expect(wire.results).toEqual(pairing.map((id) => ({ id, content: `ok ${id}` })));
+        if (route === 'openai' && delivery === 'complete') expect(wire.calls.map((call) => call.id)).toEqual(shape.item_ids);
+      });
+    }
   }
 });
 

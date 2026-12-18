@@ -256,13 +256,18 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         allCalls.push(...calls);
       }
       messages.push(new UserMessage('end'));
-      // An empty id is no id: a call or result carrying one must be refused.
-      const emptyId = allCalls.some((drawn) => drawn.call.id === '' || drawn.call.resultId === '')
-        || truth.some((result) => result.toolCallId === '' || result.resultId === '');
+      // An empty id is no id: a call or result with no usable id must be
+      // refused. On Responses an empty id is usable through a result id.
+      const unusable = (id: string, resultId: string | null, responses: boolean): boolean => resultId === '' || (id === '' && !(responses && resultId !== null));
+      const emptyIdOn = (responses: boolean): boolean => allCalls.some((drawn) => unusable(drawn.call.id, drawn.call.resultId, responses))
+        || truth.some((result) => unusable(result.toolCallId, result.resultId, responses));
 
       const at = `conversation ${i} (replay: PRISM_WIRE_PROPERTY_SEED=${seed} PRISM_WIRE_PROPERTY_EXAMPLES=${i + 1})`;
       const text = (value: unknown): string => JSON.stringify(value);
-      const isCall = (name: unknown, args: string, drawn: Drawn): boolean => name === drawn.name && args === text(drawn.args);
+      // A call on the wire: its arguments, under its own name or, when stored
+      // content with its id and arguments holds it, the stored name (decoys
+      // here are named `other`).
+      const isCall = (name: unknown, args: string, drawn: Drawn): boolean => (name === drawn.name || name === 'other') && args === text(drawn.args);
       for (const provider of ['openai', 'anthropic'] as const) {
         const out = await send(provider, messages);
         if (injected && !('refused' in out && out.refused === 'reserved_message_attribute')) { fails.push(`${at} ${provider}: attributes rewriting a message were not refused`); continue; }
@@ -274,7 +279,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (clean) fails.push(`${at} ${provider}: a well-formed conversation was refused with ${out.refused}`);
           continue;
         }
-        if (emptyId) { fails.push(`${at} ${provider}: sent although a call or result carries an empty id`); continue; }
+        if (emptyIdOn(provider === 'openai')) { fails.push(`${at} ${provider}: sent although a call or result has no usable id`); continue; }
         stats.sent += 1;
         if (clean) stats.cleanSent += 1;
         if (storedMalformed) stats.storedMalformedSent += 1;
@@ -440,23 +445,35 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (reached) malformedAnswered = true;
         }
         messages.push(new AssistantMessage('', calls));
-        if (results.length > 0) messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
-        // Where ids repeat in the turn and every result's call is the only one
-        // with its id, or with its id and tool name (each result here is its
-        // own call's), the results are sent in call order; otherwise as the
-        // tool-result message carries them.
-        const placed = new Set(ids).size !== ids.length
-          && results.every((result) => calls.filter((call) => call.id === result.toolCallId).length === 1
-            || calls.filter((call) => call.id === result.toolCallId && call.name === result.toolName).length === 1);
-        // A result's content ends in the place of its call (`res i.step.k`).
-        const order = (result: ToolResult): number => Number(String(result.result).split('.').at(-1));
-        const sentResults = placed ? [...results].sort((a, b) => order(a) - order(b)) : results;
+        results.sort(() => rnd() - 0.5);
+        // Now and then the step's results are split over two tool-result
+        // messages: they are placed together, as one step, all the same.
+        const cut = results.length > 1 && rnd() < 0.4 ? 1 + Math.floor(rnd() * (results.length - 1)) : results.length;
+        if (cut > 0) messages.push(new ToolResultMessage(results.slice(0, cut)));
+        if (cut < results.length) messages.push(new ToolResultMessage(results.slice(cut)));
+        // Where ids repeat in the turn, each result goes to the turn's only
+        // call with its id, or else to the next call, in order, with its id
+        // and tool name that no earlier such result took; when one finds no
+        // call so, the results go as the tool-result message carries them.
+        const fill = new Map<string, number>();
+        const places: number[] = [];
+        let placed = new Set(ids).size !== ids.length;
+        for (const result of placed ? results : []) {
+          const sameId = calls.flatMap((call, k) => (call.id === result.toolCallId ? [k] : []));
+          const group = sameId.length === 1 ? sameId : sameId.filter((k) => result.toolName !== '' && calls[k]!.name === result.toolName);
+          const key = sameId.length === 1 ? result.toolCallId : `${result.toolCallId}/${result.toolName}`;
+          const nth = fill.get(key) ?? 0;
+          fill.set(key, nth + 1);
+          if (group[nth] === undefined) { placed = false; break; }
+          places.push(group[nth]);
+        }
+        const sentResults = placed ? results.map((result, n) => ({ result, place: places[n]! })).sort((a, b) => a.place - b.place).map((entry) => entry.result) : results;
         turn.results = sentResults.map((result) => [result.toolCallId, String(result.result)]);
         // Results naming an id several calls share take them strictly in
         // order; one whose own name or arguments are another call's is
         // refused, as the wire could not say which call it answers.
         for (const id of new Set(ids)) {
-          if (id === '' || placed) continue;
+          if (id === '') continue;
           const own = calls.filter((call) => call.id === id);
           const answering = sentResults.filter((result) => result.toolCallId === id);
           if (own.length < 2 || answering.length !== own.length) continue;

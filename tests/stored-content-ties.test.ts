@@ -1,0 +1,268 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AssistantMessage,
+  Prism,
+  PrismError,
+  ToolCall,
+  ToolResult,
+  ToolResultMessage,
+  UserMessage,
+} from '../src/index.js';
+import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
+
+/**
+ * How replayed stored provider content (Anthropic `content_blocks`, OpenAI
+ * Responses `output_items`) ties to the tool calls of its message, checked on
+ * the WIRE BODY of the public send.
+ */
+
+type Route = 'anthropic' | 'openai';
+
+const REPLIES: Record<Route, JsonObject> = {
+  openai: {
+    id: 'r1', model: 'm', status: 'completed',
+    output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  },
+  anthropic: {
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'm',
+    content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 },
+  },
+};
+
+async function send(route: Route, messages: Message[]): Promise<{ body: JsonObject | null; error: unknown; requests: number }> {
+  const calls: HttpRequest[] = [];
+  const reply = REPLIES[route];
+  const transport: HttpTransport = (request) => {
+    calls.push(request);
+    return Promise.resolve({ status: 200, headers: {}, body: reply, rawBody: JSON.stringify(reply) });
+  };
+  const error = await Prism.text().using(route, 'm', { transport, apiKey: 'k' }).withMessages(messages).asText().then(() => null, (thrown: unknown) => thrown);
+
+  return { body: calls.length > 0 ? (JSON.parse(String(calls[0]!.body)) as JsonObject) : null, error, requests: calls.length };
+}
+
+/** The blocks of every Anthropic message sent, in order. */
+function blocksOf(body: JsonObject | null): JsonObject[] {
+  return ((body?.messages ?? []) as { content: JsonObject[] | string }[]).flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+}
+
+function refusedWith(error: unknown, code: string, requests: number): void {
+  expect(error).toBeInstanceOf(PrismError);
+  expect((error as PrismError).code).toBe(code);
+  expect(requests).toBe(0);
+}
+
+describe('a tool call no stored block holds (Anthropic)', () => {
+  it('is appended after the stored blocks and sent', async () => {
+    const { body, error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'a' }), new ToolCall('toolu_2', 'probe', { q: 'b' })], {
+        content_blocks: [{ type: 'text', text: 'working' }, { type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }],
+      }),
+      new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'a' }, 'ok a'), new ToolResult('toolu_2', 'probe', { q: 'b' }, 'ok b')]),
+    ]);
+
+    expect(error).toBeNull();
+    const assistant = ((body?.messages ?? []) as { role: string; content: JsonObject[] }[]).find((message) => message.role === 'assistant')!;
+    expect(assistant.content.map((block) => [block.type, block.id])).toEqual([['text', undefined], ['tool_use', 'toolu_1'], ['tool_use', 'toolu_2']]);
+  });
+
+  it('is appended under an id of its own when its id is a stored block\'s', async () => {
+    const { body, error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'b' })], {
+        content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }],
+      }),
+    ]);
+
+    // The stored block holds no call of its message (its input is not the
+    // call's): it keeps its id, and the call is appended after it under one
+    // of its own.
+    expect(error).toBeNull();
+    expect(blocksOf(body).filter((block) => block.type === 'tool_use').map((block) => [block.id, block.input])).toEqual([['toolu_1', { q: 'a' }], ['toolu_1_1', { q: 'b' }]]);
+  });
+
+  it('a result naming both that call and the stored block it shares an id with is refused, sending nothing', async () => {
+    const { error, requests } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'b' })], {
+        content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }],
+      }),
+      new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'b' }, 'ok b')]),
+    ]);
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it('with arguments that cannot be parsed is refused as malformed, even when answered', async () => {
+    const { error, requests } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'a' }), new ToolCall('toolu_2', 'probe', '{bad')], {
+        content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'probe', input: { q: 'a' } }],
+      }),
+      new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'a' }, 'ok a'), new ToolResult('toolu_2', 'probe', {}, 'ok b')]),
+    ]);
+
+    refusedWith(error, 'malformed_tool_call_arguments', requests);
+  });
+
+  it('with arguments that cannot be parsed, on a message with no stored content, is sent with {} once answered', async () => {
+    const { body, error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('toolu_2', 'probe', '{bad')]),
+      new ToolResultMessage([new ToolResult('toolu_2', 'probe', {}, 'ok b')]),
+    ]);
+
+    expect(error).toBeNull();
+    expect(blocksOf(body).filter((block) => block.type === 'tool_use').map((block) => block.input)).toEqual([{}]);
+  });
+});
+
+describe('a tool call no stored item holds (OpenAI Responses)', () => {
+  it('with arguments that cannot be parsed is refused as malformed, even when answered', async () => {
+    const { error, requests } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1'), new ToolCall('fc_2', 'probe', '{bad', 'call_2')], {
+        output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'probe', arguments: '{"q":"a"}' }],
+      }),
+      new ToolResultMessage([new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1'), new ToolResult('fc_2', 'probe', {}, 'ok b', 'call_2')]),
+    ]);
+
+    refusedWith(error, 'malformed_tool_call_arguments', requests);
+  });
+
+  it('with arguments that cannot be parsed, on a message with no stored items, is sent with {} once answered', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_2', 'probe', '{bad', 'call_2')]),
+      new ToolResultMessage([new ToolResult('fc_2', 'probe', {}, 'ok b', 'call_2')]),
+    ]);
+
+    expect(error).toBeNull();
+    const items = (body?.input ?? []) as JsonObject[];
+    expect(items.filter((item) => item.type === 'function_call').map((item) => item.arguments)).toEqual(['{}']);
+  });
+
+  it('a stored function_call with an empty item id and a usable call_id is sent without an id key', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1')], {
+        output_items: [{ type: 'function_call', id: '', call_id: 'call_1', name: 'probe', arguments: '{"q":"a"}' }],
+      }),
+      new ToolResultMessage([new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1')]),
+    ]);
+
+    expect(error).toBeNull();
+    const calls = ((body?.input ?? []) as JsonObject[]).filter((item) => item.type === 'function_call');
+    expect(calls).toHaveLength(1);
+    expect(Object.hasOwn(calls[0]!, 'id')).toBe(false);
+    expect(calls[0]!.call_id).toBe('call_1');
+  });
+});
+
+describe('a stored Anthropic block with no id', () => {
+  it('a tool_use block with no id key is refused as having no id, sending nothing', async () => {
+    const { error, requests } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { content_blocks: [{ type: 'tool_use', name: 'probe', input: { q: 'a' } }] }),
+      new UserMessage('next'),
+    ]);
+
+    refusedWith(error, 'invalid_tool_call_id', requests);
+  });
+
+  it('a tool_result block with no tool_use_id key is refused as having no id, sending nothing', async () => {
+    const { error, requests } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { content_blocks: [{ type: 'tool_result', content: 'stray' }] }),
+      new UserMessage('next'),
+    ]);
+
+    refusedWith(error, 'invalid_tool_call_id', requests);
+  });
+
+  it('other block types need no id', async () => {
+    const { error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [], { content_blocks: [{ type: 'text', text: 'hello' }] }),
+      new UserMessage('next'),
+    ]);
+
+    expect(error).toBeNull();
+  });
+});
+
+describe('stored content ties to its call by id and arguments, never by name', () => {
+  it('anthropic: a stored tool_use with the call\'s id and input but another name holds the call', async () => {
+    const { body, error } = await send('anthropic', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('toolu_1', 'probe', { q: 'a' })], {
+        content_blocks: [{ type: 'tool_use', id: 'toolu_1', name: 'renamed', input: { q: 'a' } }],
+      }),
+      new ToolResultMessage([new ToolResult('toolu_1', 'probe', { q: 'a' }, 'ok a')]),
+    ]);
+
+    expect(error).toBeNull();
+    const uses = blocksOf(body).filter((block) => block.type === 'tool_use');
+    expect(uses.map((block) => [block.id, block.name])).toEqual([['toolu_1', 'renamed']]);
+  });
+
+  it('openai: a stored function_call with the call\'s ids and arguments but another name holds the call', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1')], {
+        output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'renamed', arguments: '{"q":"a"}' }],
+      }),
+      new ToolResultMessage([new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1')]),
+    ]);
+
+    expect(error).toBeNull();
+    const items = (body?.input ?? []) as JsonObject[];
+    expect(items.filter((item) => item.type === 'function_call').map((item) => [item.id, item.call_id, item.name])).toEqual([['fc_1', 'call_1', 'renamed']]);
+  });
+
+  it('openai: a result is sent under its call\'s call_id, never its item id', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1'), new ToolCall('fc_2', 'probe', { q: 'b' }, 'call_2')]),
+      new ToolResultMessage([new ToolResult('fc_2', 'probe', { q: 'b' }, 'ok b', 'call_2'), new ToolResult('fc_1', 'probe', { q: 'a' }, 'ok a', 'call_1')]),
+    ]);
+
+    expect(error).toBeNull();
+    const items = (body?.input ?? []) as JsonObject[];
+    expect(items.filter((item) => item.type === 'function_call_output').map((item) => [item.call_id, item.output])).toEqual([['call_2', 'ok b'], ['call_1', 'ok a']]);
+  });
+
+  it('openai: a result whose id names no call is sent as the output of the call sent under its call_id', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1')]),
+      new ToolResultMessage([new ToolResult('fc_9', 'probe', { q: 'a' }, 'ok a', 'call_1')]),
+    ]);
+
+    expect(error).toBeNull();
+    const items = (body?.input ?? []) as JsonObject[];
+    expect(items.filter((item) => item.type === 'function_call_output').map((item) => [item.call_id, item.output])).toEqual([['call_1', 'ok a']]);
+  });
+
+  it('openai: a result whose id names no call, and whose name is not that of the call sent under its call_id, is refused, sending nothing', async () => {
+    const { error, requests } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'delete', { q: 'a' }, 'call_1')]),
+      new ToolResultMessage([new ToolResult('fc_9', 'lookup', {}, 'stray', 'call_1')]),
+    ]);
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it('openai: a result whose id names one call and whose call_id another is refused, sending nothing', async () => {
+    const { error, requests } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('fc_1', 'probe', { q: 'a' }, 'call_1'), new ToolCall('fc_2', 'probe', { q: 'b' }, 'call_2')]),
+      new ToolResultMessage([new ToolResult('fc_2', 'probe', { q: 'a' }, 'ok a', 'call_1'), new ToolResult('fc_1', 'probe', { q: 'b' }, 'ok b', 'call_2')]),
+    ]);
+
+    refusedWith(error, 'unresolved_tool_result', requests);
+  });
+});
