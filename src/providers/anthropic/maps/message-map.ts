@@ -336,7 +336,8 @@ export function refuseUnansweredStandIns(items: readonly JsonObject[], standIns:
  * Two tool uses sharing an id (a `tool_use`, or a server tool use, a type
  * ending in `_tool_use`), or two tool results sharing a tool_use_id (a
  * `tool_result`, or a type ending in `_tool_result`), leave calls and results
- * ambiguous. Checked on every id-bearing block of the request BUILT, after
+ * ambiguous, as does a result naming a use of the other kind (a tool_result
+ * answers only a tool_use, a server result only a server tool use). Checked on every id-bearing block of the request BUILT, after
  * every id was given its wire id (see withWireIds()), so a request reaches it
  * only when something outside that rule repeats an id. Refused before
  * anything is sent, naming neither the ids nor the input.
@@ -345,16 +346,25 @@ export function refuseUnansweredStandIns(items: readonly JsonObject[], standIns:
  */
 function refuseDuplicateIds(items: readonly JsonObject[]): void {
   const blocks = items.flatMap((item) => (Array.isArray(item.content) ? item.content.filter(isJsonObject) : []));
-  const uses = new Set<JsonValue | undefined>();
-  const results = new Set<JsonValue | undefined>();
+  // Per id, whether its use is a server one.
+  const uses = new Map<JsonValue | undefined, boolean>();
+  const results: JsonObject[] = [];
+  const seen = new Set<JsonValue | undefined>();
   for (const block of blocks) {
     if (block.type === 'tool_use' || (isServerToolUse(block) && typeof block.id === 'string')) {
       if (uses.has(block.id)) throw PrismError.duplicateToolCallId();
-      uses.add(block.id);
+      uses.set(block.id, block.type !== 'tool_use');
     } else if (block.type === 'tool_result' || (isServerToolResult(block) && typeof block.tool_use_id === 'string')) {
-      if (results.has(block.tool_use_id)) throw PrismError.duplicateToolCallId();
-      results.add(block.tool_use_id);
+      if (seen.has(block.tool_use_id)) throw PrismError.duplicateToolCallId();
+      seen.add(block.tool_use_id);
+      results.push(block);
     }
+  }
+  // A tool_result answers only a tool_use, and a server result only a
+  // server tool use: one whose id names a use of the other kind is refused.
+  for (const block of results) {
+    const server = uses.get(block.tool_use_id);
+    if (server !== undefined && server !== (block.type !== 'tool_result')) throw PrismError.duplicateToolCallId();
   }
 }
 
@@ -362,11 +372,16 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
  * A replayed stored tool_use as it can be sent. Its input, when it could not be
  * sent back as written, is replayed as {}, and the block is then a stand-in:
  * sent only if the request built answers it (refuseUnansweredStandIns()), as
- * an answered call with unusable arguments is.
+ * an answered call with unusable arguments is. A stored tool_result is sent
+ * as it is, and needs a `tool_use_id` as a tool_use needs an `id`; a server
+ * tool use (a type ending in `_tool_use`) needs an `id` too.
  *
  * @throws PrismError code `invalid_tool_call_id`
  */
 function replayableToolUse(block: JsonObject): JsonObject {
+  if (block.type === 'tool_result' && (!isWellFormedId(block.tool_use_id) || block.tool_use_id === '')) throw PrismError.invalidToolCallId();
+  // A server tool use is sent under its id, and a server result follows it by that id.
+  if (isServerToolUse(block) && (!isWellFormedId(block.id) || block.id === '')) throw PrismError.invalidToolCallId();
   if (block.type !== 'tool_use') return block;
   // A replayed tool_use is answered under its id, so one whose id is not a
   // non-empty, well-formed string could be neither sent nor paired as stored.
@@ -377,7 +392,7 @@ function replayableToolUse(block: JsonObject): JsonObject {
 
 /**
  * The ids a message's replayed content blocks send (see withWireIds()). A
- * tool_use holding a call (the same id, name and input, as
+ * tool_use holding a call (the same id and input, whatever its name, as
  * mapAssistantMessage() decides it) is sent under that call's wire id. Every
  * other tool_use, and every server tool use (a type ending in `_tool_use`),
  * is content holding no call: its id is renamed by the same rule, and a
@@ -395,12 +410,15 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   // id it holds is read.
   refuseAmbiguousStoredContent(stored);
   refuseRoleKeys(stored);
-  const unclaimed = stored.flatMap((block, at) => (block.type === 'tool_use' ? [{ at, sent: replayableToolUse(block) }] : []));
+  const unclaimed = stored.flatMap((block, at) => {
+    const sent = replayableToolUse(block);
+    return block.type === 'tool_use' ? [{ at, sent }] : [];
+  });
   const held = new Map<number, number>();
   for (const [at, toolCall] of message.toolCalls.entries()) {
     const input = sentInput(toolCall);
     if (input === null) continue;
-    const found = unclaimed.findIndex(({ sent }) => sent.id === toolCall.id && sent.name === toolCall.name && sameInput(sent.input, input));
+    const found = unclaimed.findIndex(({ sent }) => sent.id === toolCall.id && sameInput(sent.input, input));
     if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
   }
   const heldBlocks = new Set(held.values());
@@ -410,15 +428,16 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   for (const [at, block] of stored.entries()) {
     if (heldBlocks.has(at)) continue;
     if (block.type === 'tool_use') {
-      unheld.push({ at, content: { ids: [String(block.id)], key: String(block.id) } });
+      unheld.push({ at, content: { ids: [String(block.id)], key: String(block.id), at } });
     } else if (isServerToolUse(block) && typeof block.id === 'string' && block.id !== '') {
-      unheld.push({ at, content: { ids: [block.id], key: null } });
+      unheld.push({ at, content: { ids: [block.id], key: null, at } });
     }
   }
 
   return {
     // A held block's id is its call's id: nothing else to send for it.
     held: new Map([...held.keys()].map((at): [number, readonly string[]] => [at, []])),
+    heldAt: held,
     unheld: unheld.map(({ content }) => content),
     rewrite: (wires, renamed) => {
       const blocks: JsonValue[] = [...stored];
@@ -571,16 +590,24 @@ function mapAssistantMessage(
     // ahead of a fallback block are not replayed. Every call not already a
     // replayed tool_use is appended after the stored blocks, so the next
     // tool_result has its tool_use (G-416).
-    // A replayed tool_use holds a call only when it IS that call: the same id,
-    // the same name and the same canonical input, so a stored block never
-    // stands in for a different call. Each block holds one call at most. A
-    // block that shares an id with a call but is not that call holds nothing:
-    // the call is appended, under a wire id of its own (see withWireIds()).
+    // A replayed tool_use holds a call only when it IS that call: the same id
+    // and the same canonical input (never decided by name), so a stored block
+    // never stands in for a different call. Each block holds one call at
+    // most. A block that shares an id with a call but is not that call holds
+    // nothing: the call is appended, under a wire id of its own (see
+    // withWireIds()). An appended call whose arguments cannot be used is
+    // refused, answered or not: no stored block vouches for it.
     const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
     for (const [at, toolCall] of message.toolCalls.entries()) {
       const input = toolCall.parsedArguments();
-      const found = unclaimed.findIndex((block) => block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, input));
+      const found = unclaimed.findIndex((block) => block.id === toolCall.id && sameInput(block.input, input));
       if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
+      const source = sources[at];
+      if (source !== undefined && source.hasMalformedArguments()) {
+        // Reading the arguments throws the precise refusal.
+        source.parsedArguments();
+        throw PrismError.malformedToolCallArguments(source.name);
+      }
       const block: JsonObject = { type: 'tool_use', id: toolCall.id, name: toolCall.name, input };
       standIn(block, at);
       content.push(block);

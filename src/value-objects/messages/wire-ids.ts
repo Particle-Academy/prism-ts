@@ -27,9 +27,10 @@ import type { Message } from './index.js';
  *   - The first occurrence of an id is sent as it is. A later one in USED is
  *     sent under the first candidate not in USED, for n = 1, 2, ... (see
  *     {@link wireCandidate}); the chosen id joins USED. Within an assistant
- *     message, what the provider stored comes first: the calls its content
- *     holds, in message order, then its content holding no call (server tool
- *     uses included), in stored order; the calls it does not hold, appended
+ *     message, what the provider stored comes first, in stored order: its
+ *     blocks holding calls (taken by those calls in message order) and its
+ *     content holding no call (server tool uses included), so the first to
+ *     occur keeps an id they share; the calls it does not hold, appended
  *     after it, come last, in message order.
  *   - A result pairs only with the LATEST assistant message that has tool
  *     calls before it (on OpenAI Responses, the latest run of calls no result
@@ -70,6 +71,8 @@ export interface WireCall {
 export interface UnheldContent {
   readonly ids: readonly string[];
   readonly key: string | null;
+  /** Its position in the stored content. */
+  readonly at: number;
 }
 
 /**
@@ -81,6 +84,8 @@ export interface UnheldContent {
  */
 export interface StoredWireIds {
   readonly held: ReadonlyMap<number, readonly string[]>;
+  /** By the call's position, the position in the stored content of what holds it. */
+  readonly heldAt: ReadonlyMap<number, number>;
   readonly unheld: readonly UnheldContent[];
   rewrite(wires: readonly WireCall[], unheld: readonly ReadonlyMap<string, string>[]): Readonly<JsonObject>;
 }
@@ -107,6 +112,12 @@ export interface WireIdOptions {
    * Responses, as the reference reads it), rather than one assistant message.
    */
   readonly runs?: boolean;
+  /**
+   * Whether the request builds a reasoning item, under the calls' reasoning
+   * id, for calls with no stored content (OpenAI Responses): that id then
+   * joins USED like a call's.
+   */
+  readonly reasoningIds?: boolean;
 }
 
 /**
@@ -162,18 +173,44 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
         }
         wires[at] = { id, resultId, held: extras };
       };
-      // What the provider stored keeps its ids ahead of what is appended: the
-      // calls it holds, in message order, then content holding no call, in
-      // stored order; the calls it does not hold come last, in message order.
-      message.toolCalls.forEach((call, at) => { if (held.has(at)) wireOf(call, at); });
-      const unheld = (stored?.unheld ?? []).map((content) => {
-        const renamed = new Map<string, string>();
-        for (const id of content.ids) if (id !== '' && !renamed.has(id)) renamed.set(id, assign(id));
-        return renamed;
+      // What the provider stored keeps its ids ahead of what is appended, in
+      // stored order, so the first to occur keeps an id content holding no
+      // call shares with a call it holds. The blocks holding calls are taken
+      // by those calls in message order: the first such block by the first
+      // held call, and so on. The calls it does not hold come last, in
+      // message order.
+      const storedOrder: { at: number; call: boolean; content: number }[] = [];
+      for (const at of held.keys()) storedOrder.push({ at: stored?.heldAt.get(at) ?? -1, call: true, content: -1 });
+      (stored?.unheld ?? []).forEach((content, nth) => storedOrder.push({ at: content.at, call: false, content: nth }));
+      // Positions are distinct in one stored content.
+      storedOrder.sort((a, b) => a.at - b.at);
+      const heldCalls = [...held.keys()].sort((a, b) => a - b);
+      let nextHeld = 0;
+      const unheld: Map<string, string>[] = (stored?.unheld ?? []).map(() => new Map<string, string>());
+      for (const entry of storedOrder) {
+        if (entry.call) {
+          const at = heldCalls[nextHeld++]!;
+          wireOf(message.toolCalls[at]!, at);
+          continue;
+        }
+        const renamed = unheld[entry.content]!;
+        for (const id of stored!.unheld[entry.content]!.ids) if (id !== '' && !renamed.has(id)) renamed.set(id, assign(id));
+      }
+      // A reasoning item the request builds for its calls (OpenAI Responses,
+      // with no stored content) is sent under an id of its own, which joins
+      // USED, ahead of the first of its calls.
+      const reasoning = new Map<string, string>();
+      message.toolCalls.forEach((call, at) => {
+        if (held.has(at)) return;
+        if (options.reasoningIds === true && stored === null && call.reasoningId !== null && call.reasoningId !== '' && !reasoning.has(call.reasoningId)) {
+          reasoning.set(call.reasoningId, assign(call.reasoningId));
+        }
+        wireOf(call, at);
       });
-      message.toolCalls.forEach((call, at) => { if (!held.has(at)) wireOf(call, at); });
+      const reasoningOf = (call: ToolCall): string | null => (call.reasoningId === null ? null : reasoning.get(call.reasoningId) ?? call.reasoningId);
 
       const changed = wires.some((wire, at) => wire.id !== message.toolCalls[at]!.id || wire.resultId !== message.toolCalls[at]!.resultId
+        || reasoningOf(message.toolCalls[at]!) !== message.toolCalls[at]!.reasoningId
         || [...wire.held].some(([original, sent]) => original !== sent))
         || unheld.some((renamed) => [...renamed].some(([original, sent]) => original !== sent));
       if (changed && stored !== null) {
@@ -190,9 +227,9 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
       } else if (changed) {
         const calls = message.toolCalls.map((call, at) => {
           const wire = wires[at]!;
-          return wire.id === call.id && wire.resultId === call.resultId
+          return wire.id === call.id && wire.resultId === call.resultId && reasoningOf(call) === call.reasoningId
             ? call
-            : new ToolCall(wire.id, call.name, call.arguments, wire.resultId, call.reasoningId, call.reasoningSummary);
+            : new ToolCall(wire.id, call.name, call.arguments, wire.resultId, reasoningOf(call), call.reasoningSummary);
         });
         const sent = message.carryOptionsTo(new AssistantMessage(message.content, calls, message.additionalContent, message.toolApprovalRequests));
         replayedFrom(sent, message);
@@ -207,12 +244,14 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
 
       const continues: boolean = options.runs === true && inRun && latest !== null;
       if (!continues) refuseUnpaired(latest);
-      latest = continues ? latest! : { byKey: new Map(), stored: new Set(), answered: new Map() };
+      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), stored: new Set(), answered: new Map() };
       for (const entry of entries) {
         const list = latest.byKey.get(entry.key);
         if (list === undefined) latest.byKey.set(entry.key, [entry]);
         else list.push(entry);
         if (entry.call === null) latest.stored.add(entry.key);
+        const resultId = entry.call?.resultId ?? null;
+        if (resultIds && resultId !== null && resultId !== '' && !latest.byResultId.has(resultId)) latest.byResultId.set(resultId, entry.key);
       }
       inRun = options.runs === true;
     } else if (message.type === 'tool_result') {
@@ -272,9 +311,14 @@ interface Entry {
   readonly ids: ReadonlyMap<string, string> | null;
 }
 
-/** The calls of the latest turn by the id a result names them by, the ids of its replayed content holding no call, and how many results each id has had. */
+/**
+ * The calls of the latest turn by the id a result names them by (and, on
+ * Responses, a call_id to that id), the ids of its replayed content holding
+ * no call, and how many results each id has had.
+ */
 interface Latest {
   readonly byKey: Map<string, Entry[]>;
+  readonly byResultId: Map<string, string>;
   readonly stored: Set<string>;
   readonly answered: Map<string, number>;
 }
@@ -282,6 +326,7 @@ interface Latest {
 /**
  * The one place a result is paired with a call: the next unanswered call of
  * the latest turn with the id the result names, strictly in message order;
+ * on Responses, failing that, the call sent under its result id (call_id);
  * failing a call, replayed content holding no call that the result names (by
  * its id, or on Responses by its result id). Null when the turn has nothing
  * it names.
@@ -296,7 +341,15 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   const rid = result.toolCallResultId;
   let key = result.toolCallId;
   let named = latest.byKey.get(key) ?? [];
-  if (named.length === 0 && resultIds && rid !== null && latest.stored.has(rid)) {
+  // On Responses a result pairs by its call_id: one whose id names no call of
+  // the turn answers the call sent under that call_id, unless its own name or
+  // arguments say it answers another.
+  const byResultId = resultIds && rid !== null ? latest.byResultId.get(rid) : undefined;
+  const viaResultId = named.length === 0 && byResultId !== undefined;
+  if (viaResultId && byResultId !== undefined) {
+    key = byResultId;
+    named = latest.byKey.get(key) ?? [];
+  } else if (named.length === 0 && resultIds && rid !== null && latest.stored.has(rid)) {
     key = rid;
     named = (latest.byKey.get(key) ?? []).filter((entry) => entry.call === null);
   }
@@ -309,7 +362,7 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   const taken = latest.answered.get(key) ?? 0;
   if (taken >= named.length) throw PrismError.duplicateToolCallId();
   const chosen = named[taken]!;
-  if (named.length > 1 && chosen.call !== null && contradicts(result, chosen.call)) throw PrismError.duplicateToolCallId();
+  if ((named.length > 1 || viaResultId) && chosen.call !== null && contradicts(result, chosen.call)) throw PrismError.duplicateToolCallId();
   latest.answered.set(key, taken + 1);
   return chosen;
 }

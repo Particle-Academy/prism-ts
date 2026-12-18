@@ -41,16 +41,20 @@ export function mapMessages(
 ): JsonValue[] {
   refuseNonSystemPrompts(systemPrompts);
   refuseReservedAttributes(given);
-  refuseInvalidToolCallIds(given);
+  refuseInvalidToolCallIds(given, { resultIds: true });
   // Each step's results in call order where the tool name says which call
   // each answers (see withResultsInCallOrder()), then every call and result
   // under its wire ids; the checks below are the
   // backstop, and a request with no repeats is the same messages.
-  const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true });
+  const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true, reasoningIds: true });
   refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
   const emitted: Emitted[] = [];
-  const outputs: { item: JsonObject; toolResult: ToolResult }[] = [];
+  const outputs: { item: JsonObject; toolResult: ToolResult; step: readonly Emitted[] }[] = [];
+  // A step is the calls a run of assistant messages sends, up to the result
+  // that ends it: each result is resolved against its own step only.
+  let stepStart = 0;
+  let afterResults = false;
 
   for (const message of [...systemPrompts, ...messages]) {
     switch (message.type) {
@@ -69,18 +73,25 @@ export function mapMessages(
           ...message.additionalAttributes,
         });
         break;
-      case 'assistant':
+      case 'assistant': {
+        const before = emitted.length;
         mapAssistantMessage(message, items, emitted);
+        if (emitted.length > before && afterResults) {
+          stepStart = before;
+          afterResults = false;
+        }
         break;
+      }
       case 'tool_result':
-        mapToolResultMessage(message, items, outputs);
+        mapToolResultMessage(message, items, outputs, emitted.slice(stepStart));
+        if (message.toolResults.length > 0) afterResults = true;
         break;
       default:
         throw PrismError.unknownMessageType(describeMessage(message));
     }
   }
 
-  for (const { item, toolResult } of outputs) item.call_id = resolveResultCallId(toolResult, emitted);
+  for (const { item, toolResult, step } of outputs) item.call_id = resolveResultCallId(toolResult, step);
   refuseDuplicateCallIds(items);
   replayMalformedOnlyWhenAnswered(items, emitted, outputs.map(({ item }) => item));
 
@@ -140,7 +151,7 @@ function refuseSharedToolCallIds(messages: readonly Message[]): void {
  * @throws PrismError code `duplicate_tool_call_id`
  */
 function refuseDuplicateCallIds(items: readonly JsonValue[]): void {
-  for (const [type, key] of [['function_call', 'call_id'], ['function_call_output', 'call_id'], ['function_call', 'id']] as const) {
+  for (const [type, key] of [['function_call', 'call_id'], ['function_call_output', 'call_id'], ['function_call', 'id'], ['reasoning', 'id']] as const) {
     const seen = new Set<JsonValue | undefined>();
     for (const item of items) {
       if (!isJsonObject(item) || item.type !== type) continue;
@@ -172,11 +183,12 @@ function malformedCall(name: unknown, args: unknown): ToolCall | null {
  * of this request so a result is never delivered as another call's output.
  *
  * With a result id: when a call in the request has the id the result names,
- * that call must be sent under the result id; no call with a different id may
- * be sent under it; and a stored item holding no call may be answered under
- * it only by a result naming no call. When no call has that id, the result is
- * passed through as given: a results-only request that answers calls the
- * server already holds, or a stored item holding no call.
+ * that call must be sent under the result id, and no call with a different id
+ * may be sent under it; and a stored item holding no call may be answered
+ * under it only by a result naming no call. When no call has that id, the
+ * result pairs by its result id (call_id): sent under it, as the output of
+ * the call sent under it, or, when there is none, as given (a results-only
+ * request that answers calls the server already holds).
  *
  * Without a result id, the result is resolved THROUGH ITS CALL: the one
  * function_call in this request that is the call whose id the result names,
@@ -198,9 +210,10 @@ function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]
   if (rid !== null) {
     if (rid === '') throw PrismError.unresolvedToolResult();
     if (named.length > 0 && !named.some((entry) => entry.wire === rid)) throw PrismError.unresolvedToolResult();
-    // Never another call's call_id; a stored item holding no call's only
-    // when the result names no call.
-    if (emitted.some((entry) => entry.wire === rid && entry.holds && entry.callId !== toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
+    // A result naming a call by its id is never sent under another call's
+    // call_id; one naming no call pairs by its call_id. A stored item holding
+    // no call is answered only by a result naming no call.
+    if (named.length > 0 && emitted.some((entry) => entry.wire === rid && entry.holds && entry.callId !== toolResult.toolCallId)) throw PrismError.unresolvedToolResult();
     if (named.length > 0 && emitted.some((entry) => entry.wire === rid && !entry.holds)) throw PrismError.unresolvedToolResult();
     return rid;
   }
@@ -220,13 +233,12 @@ function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]
 }
 
 /**
- * Whether a replayed function_call is this call: the same name and the same
- * canonical arguments. Arguments that cannot be read never match. The call's
+ * Whether a replayed function_call is this call: the same canonical
+ * arguments, whatever its name. Arguments that cannot be read never match. The call's
  * own arguments are read as the mapper sends them, so an unanswered call with
  * unusable arguments still fails with `malformed_tool_call_arguments`.
  */
 function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: boolean): boolean {
-  if (item.name !== toolCall.name) return false;
   // Arguments that cannot be parsed match only arguments that cannot either:
   // both go out as {} once answered, or are refused.
   if (toolCall.hasMalformedArguments() || storedMalformed) return toolCall.hasMalformedArguments() && storedMalformed;
@@ -249,6 +261,12 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
     for (const [at, item] of held) emitted.push({ item, holds: true, callId: message.toolCalls[at]!.id, wire: item.call_id ?? null, malformed: malformedStored.get(item) ?? null });
     for (const [at, toolCall] of message.toolCalls.entries()) {
       if (held.has(at)) continue;
+      // Appended after what the provider stored: with arguments that cannot
+      // be used, refused, answered or not, as no stored item vouches for it.
+      if (toolCall.hasMalformedArguments()) {
+        toolCall.parsedArguments();
+        throw PrismError.malformedToolCallArguments(toolCall.name);
+      }
       const item = functionCallItem(toolCall);
       items.push(item);
       emitted.push({ item, holds: true, callId: toolCall.id, wire: callIdOf(toolCall), malformed: toolCall.hasMalformedArguments() ? toolCall : null });
@@ -290,7 +308,8 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
  * function_call holding a call is sent under that call's wire ids: its item
  * id and its call_id are each renamed as the call's id or result id they
  * equal, or, when they equal neither, as ids of that call. Every id a
- * function_call holding no call sends joins the request's ids as it is.
+ * function_call holding no call sends, and a reasoning item's id, joins the
+ * request's ids by the same rule, in stored order.
  *
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `unreplayable_stored_content`
@@ -301,16 +320,23 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   const { stored, replayed, held, unclaimed } = readStoredCalls(replay, message.toolCalls);
   const sentIds = (item: JsonObject): string[] => [item.id, item.call_id].filter((id): id is string => typeof id === 'string' && id !== '');
   const heldIds = new Map<number, string[]>();
+  const position = new Map(replayed.map((item, at): [JsonObject, number] => [item, at]));
+  const reasoning = replayed.filter((item) => item.type === 'reasoning' && typeof item.id === 'string' && item.id !== '');
   for (const [at, item] of held) heldIds.set(at, sentIds(item));
 
   return {
     held: heldIds,
     // A result answers a stored function_call by its call_id.
-    unheld: unclaimed.map((item) => ({ ids: sentIds(item), key: typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : null })),
+    heldAt: new Map([...held].map(([at, item]): [number, number] => [at, position.get(item)!])),
+    unheld: [
+      ...unclaimed.map((item) => ({ ids: sentIds(item), key: typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : null, at: position.get(item)! })),
+      // A stored reasoning item's id joins the request's ids like a call's.
+      ...reasoning.map((item) => ({ ids: [item.id as string], key: null, at: position.get(item)! })),
+    ],
     rewrite: (wires, unheld) => {
       const renamed = new Map<JsonValue, JsonObject>();
       const copyOf = (item: JsonObject, rename: (id: string) => string): void => {
-        const original = stored[replayed.indexOf(item)]!;
+        const original = stored[position.get(item)!]!;
         const copy: JsonObject = {};
         for (const [key, value] of Object.entries(original)) {
           // Defined, not assigned: a key named `__proto__` stays a key.
@@ -321,6 +347,7 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
       };
       for (const [at, item] of held) copyOf(item, (id) => wireIdOf(message.toolCalls[at]!, wires[at]!, id));
       unclaimed.forEach((item, at) => copyOf(item, (id) => unheld[at]!.get(id) ?? id));
+      reasoning.forEach((item, at) => copyOf(item, (id) => unheld[unclaimed.length + at]!.get(id) ?? id));
 
       return { ...message.additionalContent, output_items: replay.map((item) => renamed.get(item) ?? item) };
     },
@@ -351,10 +378,10 @@ function readStoredCalls(replay: readonly JsonValue[], toolCalls: readonly ToolC
   const replayed = stored.map((item) => {
     if (item.type !== 'function_call') return item;
     // A function_call is sent and answered under its call_id, so a stored
-    // one without a well-formed string call_id (absent, null, a number, a
-    // lone surrogate) cannot be sent or paired as stored: refused rather than
-    // guessed at. So is a string item id holding a lone surrogate.
-    if (!isWellFormedId(item.call_id)) throw PrismError.invalidToolCallId();
+    // one without a non-empty, well-formed string call_id (absent, null, "",
+    // a number, a lone surrogate) cannot be sent or paired as stored: refused
+    // rather than guessed at. So is a string item id holding a lone surrogate.
+    if (!isWellFormedId(item.call_id) || item.call_id === '') throw PrismError.invalidToolCallId();
     if (typeof item.id === 'string' && !isWellFormedId(item.id)) throw PrismError.invalidToolCallId();
     const { id, ...rest } = item;
     const malformed = malformedCall(item.name, item.arguments);
@@ -415,8 +442,8 @@ function functionCallItem(toolCall: ToolCall): JsonObject {
   };
 }
 
-/** Results are placed now; each one's call_id is resolved once every call of the request is known. */
-function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[], outputs: { item: JsonObject; toolResult: ToolResult }[]): void {
+/** Results are placed now; each one's call_id is resolved against the calls of its own step. */
+function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[], outputs: { item: JsonObject; toolResult: ToolResult; step: readonly Emitted[] }[], step: readonly Emitted[]): void {
   for (const toolResult of message.toolResults) {
     const item: JsonObject = {
       type: 'function_call_output',
@@ -424,7 +451,7 @@ function mapToolResultMessage(message: ToolResultMessage, items: JsonValue[], ou
       output: stringifyToolOutput(toolResult.result),
     };
     items.push(item);
-    outputs.push({ item, toolResult });
+    outputs.push({ item, toolResult, step });
   }
 }
 
