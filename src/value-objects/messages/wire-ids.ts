@@ -268,8 +268,9 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
     } else if (message.type === 'tool_result') {
       const results = message.toolResults.map((result) => {
         // A result with an empty id names no call by it: left as it is, for
-        // the map's own pairing to decide.
-        if (result.toolCallId === '') return result;
+        // the map's own pairing to decide, unless on Responses it carries a
+        // call_id, which it pairs by.
+        if (result.toolCallId === '' && !(resultIds && result.toolCallResultId !== null && result.toolCallResultId !== '')) return result;
         const entry = pairedCall(latest, result, resultIds);
         if (entry === null) {
           // Names no call of the message it answers: sent under its own id,
@@ -343,37 +344,43 @@ interface Latest {
 /**
  * The one place a result is paired with a call: the next unanswered call of
  * the latest turn with the id the result names, strictly in message order;
- * on Responses, failing that, the call sent under its result id (call_id);
- * failing a call, replayed content holding no call that the result names (by
- * its id, or on Responses by its result id). Null when the turn has nothing
- * it names.
+ * on Responses, failing that (or for a result with an empty id), the call
+ * sent under its result id (call_id); failing a call, replayed content
+ * holding no call that the result names (by its id, or on Responses by its
+ * result id). Content holding no call takes no result when a call shares its
+ * id. Null when the turn has nothing it names.
  *
  * @throws PrismError code `duplicate_tool_call_id` when everything it names
- *   is already answered, when it names both a call and content holding none,
- *   or when several calls share its id (or, on Responses, its call_id) and
- *   its own id, name or arguments are not those of the call it takes in order.
+ *   is already answered, or when several calls share its id (or, on
+ *   Responses, its call_id) and its own id, name or arguments are not those
+ *   of the call it takes in order.
  */
 function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolean): Entry | null {
   if (latest === null) return null;
   const rid = result.toolCallResultId;
+  const byCallId = resultIds && rid !== null && rid !== '';
   // Where several calls of the turn share one call_id, a result carrying it
   // finds the first of them no result has answered, and one whose own id
   // names neither of that call's ids (its id, its call_id), or whose name or
-  // arguments are not its, contradicts it.
-  const sharing = resultIds && rid !== null && rid !== '' ? latest.sharing.get(rid) : undefined;
+  // arguments are not its, contradicts it. An empty id names nothing.
+  const sharing = byCallId ? latest.sharing.get(rid!) : undefined;
   if (sharing !== undefined && sharing.length > 1) {
     const found = sharing.find((call) => !latest.answeredCalls.has(call));
-    if (found !== undefined && ((result.toolCallId !== found.id && result.toolCallId !== found.resultId) || contradicts(result, found))) throw PrismError.duplicateToolCallId();
+    const ownId = result.toolCallId;
+    if (found !== undefined && ((ownId !== '' && ownId !== found.id && ownId !== found.resultId) || contradicts(result, found))) throw PrismError.duplicateToolCallId();
   }
+  // An empty id is no id: such a result names its call by its call_id alone.
+  if (result.toolCallId === '' && sharing !== undefined) return answeredByCallId(latest, sharing, result);
   let key = result.toolCallId;
-  // An empty id is no id: it names no call.
   let named = key === '' ? [] : latest.byKey.get(key) ?? [];
   // On Responses a result pairs by its call_id: one whose id names no call of
-  // the turn answers the call sent under that call_id, unless its own name or
-  // arguments say it answers another.
+  // the turn answers the call sent under that call_id, unless its own tool
+  // name says it answers another.
   const byResultId = resultIds && rid !== null ? latest.byResultId.get(rid) : undefined;
   const viaResultId = named.length === 0 && byResultId !== undefined;
   if (viaResultId && byResultId !== undefined) {
+    // Calls with no id of their own are found by their call_id alone.
+    if (byResultId === '' && sharing !== undefined) return answeredByCallId(latest, sharing, result);
     key = byResultId;
     named = latest.byKey.get(key) ?? [];
   } else if (named.length === 0 && resultIds && rid !== null && latest.stored.has(rid)) {
@@ -381,24 +388,53 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
     named = (latest.byKey.get(key) ?? []).filter((entry) => entry.call === null);
   }
   if (named.length === 0) return null;
-  // A result naming both a call and replayed content holding no call, by its
-  // id or, on Responses, by its result id, could answer either.
-  const namesCall = named.some((entry) => entry.call !== null);
-  if (namesCall && latest.stored.has(key)) throw PrismError.duplicateToolCallId();
-  // On Responses a result naming a call by its id is that call's: a stored
-  // item holding no call lends its call_id nothing (the map then refuses a
-  // result id that is not the call's own). Only when the call's own call_id
-  // is also the stored item's could the result answer either.
-  if (namesCall && resultIds && rid !== null && rid !== key && latest.stored.has(rid)
-    && named.some((entry) => entry.call !== null && (entry.call.resultId ?? entry.call.id) === rid)) throw PrismError.duplicateToolCallId();
+  // Replayed content holding no call that shares an id with a call of its
+  // message takes no result: a result naming the id answers the calls, and
+  // one past them is refused below. (On Responses, a stored item sharing a
+  // call's call_id lends it nothing either: the map refuses a result id that
+  // is not its call's own.)
+  if (named.some((entry) => entry.call !== null)) named = named.filter((entry) => entry.call !== null);
   const taken = latest.answered.get(key) ?? 0;
   if (taken >= named.length) throw PrismError.duplicateToolCallId();
   const chosen = named[taken]!;
   const stated = chosen.call ?? chosen.states ?? null;
-  if ((named.length > 1 || viaResultId) && stated !== null && contradicts(result, stated)) throw PrismError.duplicateToolCallId();
+  // Where an id is shared, a result must not contradict the call it takes.
+  // A lone call's arguments are never compared; found only by its call_id,
+  // a result naming another tool does not answer it.
+  if (named.length > 1 && stated !== null && contradicts(result, stated)) throw PrismError.duplicateToolCallId();
+  if (viaResultId && stated !== null && namesOtherTool(result, stated)) throw PrismError.duplicateToolCallId();
   latest.answered.set(key, taken + 1);
   if (chosen.call !== null) latest.answeredCalls.add(chosen.call);
   return chosen;
+}
+
+/**
+ * The call a Responses result found by its call_id alone answers: the first
+ * of the calls sent under it that no result has answered, in order. A
+ * result naming another tool contradicts it, and, where several share the
+ * call_id, so do arguments that are not the call's.
+ *
+ * @throws PrismError code `duplicate_tool_call_id` when every such call is
+ *   answered, when the result contradicts the call, or when the call has an
+ *   id whose results are not yet up to it (they take its calls in order)
+ */
+function answeredByCallId(latest: Latest, sharing: readonly ToolCall[], result: ToolResult): Entry {
+  const found = sharing.find((call) => !latest.answeredCalls.has(call));
+  if (found === undefined || namesOtherTool(result, found) || (sharing.length > 1 && contradicts(result, found))) throw PrismError.duplicateToolCallId();
+  const calls = (latest.byKey.get(found.id) ?? []).filter((entry) => entry.call !== null);
+  const entry = calls.find((candidate) => candidate.call === found)!;
+  if (found.id !== '') {
+    const taken = latest.answered.get(found.id) ?? 0;
+    if (calls[taken] !== entry) throw PrismError.duplicateToolCallId();
+    latest.answered.set(found.id, taken + 1);
+  }
+  latest.answeredCalls.add(found);
+  return entry;
+}
+
+/** Whether a result names a tool that is not the call's (a result naming none says nothing). */
+function namesOtherTool(result: ToolResult, call: ToolCall): boolean {
+  return result.toolName !== '' && result.toolName !== call.name;
 }
 
 /**
@@ -445,14 +481,17 @@ function sortedJson(value: unknown): string | null {
 
 /**
  * Refused when some id of the turn has results, but fewer than it has calls:
- * which call each answers cannot be known.
+ * which call each answers cannot be known. Content holding no call counts
+ * only where no call has its id (it takes no result where one does).
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
 function refuseUnpaired(latest: Latest | null): void {
   if (latest === null) return;
   for (const [key, taken] of latest.answered) {
-    if (taken < (latest.byKey.get(key)?.length ?? 0)) throw PrismError.duplicateToolCallId();
+    const named = latest.byKey.get(key) ?? [];
+    const calls = named.filter((entry) => entry.call !== null).length;
+    if (taken < (calls > 0 ? calls : named.length)) throw PrismError.duplicateToolCallId();
   }
 }
 
