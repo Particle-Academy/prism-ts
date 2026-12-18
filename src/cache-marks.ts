@@ -9,8 +9,11 @@ import type { ToolResultValue } from './value-objects/tool-result.js';
  * Where a cache mark came from, which decides whether it may be dropped:
  *
  *   - `explicit`: the caller placed it (a message's, system prompt's or tool's
- *     `cacheType`, `tool_result_cache_type`, or a mark already in replayed
- *     stored content). Never dropped: a request that cannot keep it is refused.
+ *     `cacheType`, or `tool_result_cache_type`). Never dropped: a request that
+ *     cannot keep it is refused. A mark replayed stored content was stored
+ *     with is not the caller's: it is removed before any mark is placed (an
+ *     Anthropic block's own, see withoutOwnMark() in the Anthropic message
+ *     map), or stripped and reported as tool output.
  *   - `derived`: placed from a message's or system prompt's cache hint
  *     (`withCacheHint`).
  *   - `automatic`: the request's top-level `cache_control`.
@@ -467,6 +470,22 @@ export function reportOnce(owner: object, count: number, type: string, id: strin
 }
 
 /**
+ * `value` with every array and plain object in it frozen, walked without
+ * recursion (a shared value is frozen once). Only for the plain copies
+ * withoutCacheMarks() makes.
+ */
+function deepFrozen<T>(value: T): T {
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (typeof next !== 'object' || next === null || Object.isFrozen(next)) continue;
+    Object.freeze(next);
+    for (const key of Object.keys(next)) pending.push((next as Record<string, unknown>)[key]);
+  }
+  return value;
+}
+
+/**
  * The messages with every `cache_control` taken out of each tool result,
  * and what was taken.
  *
@@ -502,8 +521,11 @@ export function withoutToolOutputMarks(messages: readonly Message[], log = false
       const toolCallId = toolResult.toolCallId;
       const output: unknown = toolResult.result;
       const removed = { count: 0 };
-      const copied = withoutCacheMarks(output, removed);
-      toolResults.push(new ToolResult(toolCallId, toolResult.toolName, toolResult.args, copied as ToolResultValue, toolResult.toolCallResultId, toolResult.artifacts));
+      // The copy is the request's own: frozen, with the tool result holding
+      // it, so nothing written into what a read hands out (a send shares its
+      // read, a stream's until it is iterated) can reach the wire.
+      const copied = deepFrozen(withoutCacheMarks(output, removed));
+      toolResults.push(Object.freeze(new ToolResult(toolCallId, toolResult.toolName, toolResult.args, copied as ToolResultValue, toolResult.toolCallResultId, toolResult.artifacts)));
       if (removed.count === 0) continue;
       const id = String(toolCallId);
       for (let mark = 0; mark < removed.count; mark += 1) dropped.push({ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id, step: 0 });
