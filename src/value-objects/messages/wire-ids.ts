@@ -244,7 +244,7 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
 
       const continues: boolean = options.runs === true && inRun && latest !== null;
       if (!continues) refuseUnpaired(latest);
-      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), stored: new Set(), answered: new Map() };
+      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), sharedTaken: new Map(), stored: new Set(), answered: new Map() };
       for (const entry of entries) {
         const list = latest.byKey.get(entry.key);
         if (list === undefined) latest.byKey.set(entry.key, [entry]);
@@ -252,6 +252,11 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
         if (entry.call === null) latest.stored.add(entry.key);
         const resultId = entry.call?.resultId ?? null;
         if (resultIds && resultId !== null && resultId !== '' && !latest.byResultId.has(resultId)) latest.byResultId.set(resultId, entry.key);
+        if (resultIds && resultId !== null && resultId !== '' && entry.call !== null) {
+          const sharing = latest.sharing.get(resultId);
+          if (sharing === undefined) latest.sharing.set(resultId, [entry.call]);
+          else sharing.push(entry.call);
+        }
       }
       inRun = options.runs === true;
     } else if (message.type === 'tool_result') {
@@ -319,6 +324,10 @@ interface Entry {
 interface Latest {
   readonly byKey: Map<string, Entry[]>;
   readonly byResultId: Map<string, string>;
+  /** On Responses, per call_id, the calls of the turn sent under it, in order. */
+  readonly sharing: Map<string, ToolCall[]>;
+  /** How many results each shared call_id has found. */
+  readonly sharedTaken: Map<string, number>;
   readonly stored: Set<string>;
   readonly answered: Map<string, number>;
 }
@@ -339,8 +348,19 @@ interface Latest {
 function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolean): Entry | null {
   if (latest === null) return null;
   const rid = result.toolCallResultId;
+  // Where several calls of the turn share one call_id, the results carrying
+  // it find them in order, and one whose own id names none of the call's
+  // ids (its id, its call_id) contradicts it.
+  const sharing = resultIds && rid !== null && rid !== '' ? latest.sharing.get(rid) : undefined;
+  if (sharing !== undefined && sharing.length > 1) {
+    const nth = latest.sharedTaken.get(rid!) ?? 0;
+    const found = sharing[nth];
+    if (found !== undefined && result.toolCallId !== found.id && result.toolCallId !== found.resultId) throw PrismError.duplicateToolCallId();
+    latest.sharedTaken.set(rid!, nth + 1);
+  }
   let key = result.toolCallId;
-  let named = latest.byKey.get(key) ?? [];
+  // An empty id is no id: it names no call.
+  let named = key === '' ? [] : latest.byKey.get(key) ?? [];
   // On Responses a result pairs by its call_id: one whose id names no call of
   // the turn answers the call sent under that call_id, unless its own name or
   // arguments say it answers another.
@@ -358,7 +378,12 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   // id or, on Responses, by its result id, could answer either.
   const namesCall = named.some((entry) => entry.call !== null);
   if (namesCall && latest.stored.has(key)) throw PrismError.duplicateToolCallId();
-  if (namesCall && resultIds && rid !== null && rid !== key && latest.stored.has(rid)) throw PrismError.duplicateToolCallId();
+  // On Responses a result naming a call by its id is that call's: a stored
+  // item holding no call lends its call_id nothing (the map then refuses a
+  // result id that is not the call's own). Only when the call's own call_id
+  // is also the stored item's could the result answer either.
+  if (namesCall && resultIds && rid !== null && rid !== key && latest.stored.has(rid)
+    && named.some((entry) => entry.call !== null && (entry.call.resultId ?? entry.call.id) === rid)) throw PrismError.duplicateToolCallId();
   const taken = latest.answered.get(key) ?? 0;
   if (taken >= named.length) throw PrismError.duplicateToolCallId();
   const chosen = named[taken]!;

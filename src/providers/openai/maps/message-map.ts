@@ -205,7 +205,8 @@ function malformedCall(name: unknown, args: unknown): ToolCall | null {
  */
 function resolveResultCallId(toolResult: ToolResult, emitted: readonly Emitted[]): JsonValue {
   // Only a function_call that holds a call is named by a call id.
-  const named = emitted.filter((entry) => entry.holds && entry.callId === toolResult.toolCallId);
+  // An empty id is no id: it names no call.
+  const named = toolResult.toolCallId === '' ? [] : emitted.filter((entry) => entry.holds && entry.callId === toolResult.toolCallId);
   const rid = toolResult.toolCallResultId;
   if (rid !== null) {
     if (rid === '') throw PrismError.unresolvedToolResult();

@@ -444,6 +444,12 @@ function groundTruth(provider: Provider, body: JsonObject, expected: Expected[],
       if (delivered.length > 1) problems.push(`${answer.content} sent ${delivered.length} times`);
       continue;
     }
+    // On Responses an empty id is no id: such a result names no call by it,
+    // only by its result id, and goes out once under that.
+    if (provider === 'openai' && answer.toolCallId === '' && answer.resultId !== null) {
+      if (delivered.length !== 1 || delivered[0]!.key !== answer.resultId) problems.push(`${answer.content}, naming only ${answer.resultId}, sent under [${delivered.map((d) => d.key).join(', ')}]`);
+      continue;
+    }
     const call = answer.call;
     const own = (sent.calls[answer.step] ?? []).filter((candidate) => candidate.name === call.name && candidate.args === canonical(argsOf(call))).map((candidate) => candidate.key);
     if (delivered.length !== 1 || !own.includes(delivered[0]!.key)) {

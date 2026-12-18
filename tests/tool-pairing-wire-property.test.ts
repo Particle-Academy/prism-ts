@@ -339,6 +339,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         // item's, or the call's result id, or its id when it has none).
         const callIdsOf = (drawn: Drawn): (string | null)[] => [drawn.call.resultId ?? drawn.call.id, drawn.stored ? drawn.storedCallId : null];
         const namedBy = (t: Truth): Drawn[] => {
+          // An empty id is no id: it names no call (only its result id may).
+          if (t.toolCallId === '') return [];
           const named = allCalls.filter((drawn) => drawn.call.id === t.toolCallId);
           if (t.resultId === null) return named;
           const narrowed = named.filter((drawn) => [drawn.call.resultId, drawn.call.id, drawn.stored ? drawn.storedCallId : null].includes(t.resultId));
