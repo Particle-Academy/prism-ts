@@ -435,7 +435,9 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   for (const [at, block] of stored.entries()) {
     if (heldBlocks.has(at)) continue;
     if (block.type === 'tool_use') {
-      unheld.push({ at, content: { ids: [String(block.id)], key: String(block.id), at } });
+      // The call the block states, as stored: a result found for it must not contradict it.
+      const states = new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input));
+      unheld.push({ at, content: { ids: [String(block.id)], key: String(block.id), at, states } });
     } else if (isServerToolUse(block) && typeof block.id === 'string' && block.id !== '') {
       unheld.push({ at, content: { ids: [block.id], key: null, at } });
     }

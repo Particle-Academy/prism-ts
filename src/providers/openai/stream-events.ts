@@ -71,11 +71,11 @@ function toolCallEvent(payload: JsonObject): StreamEvent | null {
     return null;
   }
 
-  // The call is its call_id, and the event carries its item id: each one the
-  // provider did not send (or sent empty) is a fresh one.
+  // The call is its call_id, a fresh one when the provider did not send one
+  // (or sent it empty); the event carries its item id as sent, or none.
   return new ToolCallEvent(
     new ToolCall(resolveToolCallId(readString(item.call_id), 'openai'), readString(item.name), ToolCall.storableArguments(item.arguments)),
-    resolveToolCallId(readString(payload.item_id) || readString(item.id), 'openai'),
+    readString(payload.item_id) || readString(item.id),
   );
 }
 

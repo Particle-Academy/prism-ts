@@ -336,7 +336,7 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
 function storedWireIds(message: AssistantMessage): StoredWireIds | null {
   const replay = message.additionalContent.output_items;
   if (!Array.isArray(replay) || replay.length === 0) return null;
-  const { stored, replayed, held, unclaimed } = readStoredCalls(replay, message.toolCalls);
+  const { stored, replayed, held, unclaimed, malformedStored } = readStoredCalls(replay, message.toolCalls);
   const sentIds = (item: JsonObject): string[] => [item.id, item.call_id].filter((id): id is string => typeof id === 'string' && id !== '');
   const heldIds = new Map<number, string[]>();
   const position = new Map(replayed.map((item, at): [JsonObject, number] => [item, at]));
@@ -348,7 +348,8 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
     // A result answers a stored function_call by its call_id.
     heldAt: new Map([...held].map(([at, item]): [number, number] => [at, position.get(item)!])),
     unheld: [
-      ...unclaimed.map((item) => ({ ids: sentIds(item), key: typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : null, at: position.get(item)! })),
+      // The call each states, as stored: a result found for it must not contradict it.
+      ...unclaimed.map((item) => ({ ids: sentIds(item), key: typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : null, at: position.get(item)!, states: statedCall(item, malformedStored) })),
       // A stored reasoning item's id joins the request's ids like a call's.
       ...reasoning.map((item) => ({ ids: [item.id as string], key: null, at: position.get(item)! })),
     ],
@@ -371,6 +372,11 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
       return { ...message.additionalContent, output_items: replay.map((item) => renamed.get(item) ?? item) };
     },
   };
+}
+
+/** The call a replayed function_call states: its name and its arguments as stored. */
+function statedCall(item: JsonObject, malformedStored: ReadonlyMap<JsonObject, ToolCall>): ToolCall {
+  return malformedStored.get(item) ?? new ToolCallValue('', typeof item.name === 'string' ? item.name : '', ToolCallValue.storableArguments(item.arguments));
 }
 
 /**

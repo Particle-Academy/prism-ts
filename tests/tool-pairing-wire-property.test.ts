@@ -523,7 +523,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         turn.results = sentResults.map((result) => [result.toolCallId, String(result.result)]);
         // Results naming an id several calls share take them strictly in
         // order; one whose own name or arguments are another call's is
-        // refused, as the wire could not say which call it answers.
+        // refused, as the wire could not say which call it answers. Arguments
+        // a result states (not {}) contradict a call whose own cannot be read.
         for (const id of new Set(ids)) {
           if (id === '') continue;
           const own = calls.filter((call) => call.id === id);
@@ -533,7 +534,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             const call = own[nth]!;
             const at = calls.indexOf(call);
             const args = JSON.stringify(result.args);
-            if (result.toolName !== call.name || (args !== '{}' && !drawn[at]!.malformed && args !== JSON.stringify((call.arguments as JsonObject)))) mustRefuse = true;
+            if (result.toolName !== call.name || (args !== '{}' && (drawn[at]!.malformed || args !== JSON.stringify((call.arguments as JsonObject))))) mustRefuse = true;
           });
         }
         // Now and then, attributes that would make this user message an

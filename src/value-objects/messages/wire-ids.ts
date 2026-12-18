@@ -73,6 +73,12 @@ export interface UnheldContent {
   readonly key: string | null;
   /** Its position in the stored content. */
   readonly at: number;
+  /**
+   * The call the content states, as stored (its name and its arguments as
+   * written): a result it is found for must not contradict it. None for
+   * content stating no call (a server tool use, a reasoning item).
+   */
+  readonly states?: ToolCall;
 }
 
 /**
@@ -238,13 +244,13 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
 
       const entries: Entry[] = message.toolCalls.map((call, at): Entry => ({ key: call.id, call, wire: wires[at]!, ids: null }));
       (stored?.unheld ?? []).forEach((content, at) => {
-        if (content.key !== null && content.key !== '') entries.push({ key: content.key, call: null, wire: null, ids: unheld[at]! });
+        if (content.key !== null && content.key !== '') entries.push({ key: content.key, call: null, wire: null, ids: unheld[at]!, states: content.states ?? null });
       });
       if (entries.length === 0) continue;
 
       const continues: boolean = options.runs === true && inRun && latest !== null;
       if (!continues) refuseUnpaired(latest);
-      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), sharedTaken: new Map(), stored: new Set(), answered: new Map() };
+      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), answeredCalls: new Set(), stored: new Set(), answered: new Map() };
       for (const entry of entries) {
         const list = latest.byKey.get(entry.key);
         if (list === undefined) latest.byKey.set(entry.key, [entry]);
@@ -314,6 +320,8 @@ interface Entry {
   readonly call: ToolCall | null;
   readonly wire: WireCall | null;
   readonly ids: ReadonlyMap<string, string> | null;
+  /** For content holding no call, the call it states (see UnheldContent). */
+  readonly states?: ToolCall | null;
 }
 
 /**
@@ -326,8 +334,8 @@ interface Latest {
   readonly byResultId: Map<string, string>;
   /** On Responses, per call_id, the calls of the turn sent under it, in order. */
   readonly sharing: Map<string, ToolCall[]>;
-  /** How many results each shared call_id has found. */
-  readonly sharedTaken: Map<string, number>;
+  /** The calls a result has answered, whichever way it found them. */
+  readonly answeredCalls: Set<ToolCall>;
   readonly stored: Set<string>;
   readonly answered: Map<string, number>;
 }
@@ -342,21 +350,20 @@ interface Latest {
  *
  * @throws PrismError code `duplicate_tool_call_id` when everything it names
  *   is already answered, when it names both a call and content holding none,
- *   or when several calls share its id and its own name or arguments are not
- *   those of the call it takes in order.
+ *   or when several calls share its id (or, on Responses, its call_id) and
+ *   its own id, name or arguments are not those of the call it takes in order.
  */
 function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolean): Entry | null {
   if (latest === null) return null;
   const rid = result.toolCallResultId;
-  // Where several calls of the turn share one call_id, the results carrying
-  // it find them in order, and one whose own id names none of the call's
-  // ids (its id, its call_id) contradicts it.
+  // Where several calls of the turn share one call_id, a result carrying it
+  // finds the first of them no result has answered, and one whose own id
+  // names neither of that call's ids (its id, its call_id), or whose name or
+  // arguments are not its, contradicts it.
   const sharing = resultIds && rid !== null && rid !== '' ? latest.sharing.get(rid) : undefined;
   if (sharing !== undefined && sharing.length > 1) {
-    const nth = latest.sharedTaken.get(rid!) ?? 0;
-    const found = sharing[nth];
-    if (found !== undefined && result.toolCallId !== found.id && result.toolCallId !== found.resultId) throw PrismError.duplicateToolCallId();
-    latest.sharedTaken.set(rid!, nth + 1);
+    const found = sharing.find((call) => !latest.answeredCalls.has(call));
+    if (found !== undefined && ((result.toolCallId !== found.id && result.toolCallId !== found.resultId) || contradicts(result, found))) throw PrismError.duplicateToolCallId();
   }
   let key = result.toolCallId;
   // An empty id is no id: it names no call.
@@ -387,16 +394,18 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
   const taken = latest.answered.get(key) ?? 0;
   if (taken >= named.length) throw PrismError.duplicateToolCallId();
   const chosen = named[taken]!;
-  if ((named.length > 1 || viaResultId) && chosen.call !== null && contradicts(result, chosen.call)) throw PrismError.duplicateToolCallId();
+  const stated = chosen.call ?? chosen.states ?? null;
+  if ((named.length > 1 || viaResultId) && stated !== null && contradicts(result, stated)) throw PrismError.duplicateToolCallId();
   latest.answered.set(key, taken + 1);
+  if (chosen.call !== null) latest.answeredCalls.add(chosen.call);
   return chosen;
 }
 
 /**
  * Whether a result says it answers another call than `call`: a tool name that
  * is not the call's, or arguments that are not the call's. A result with no
- * name or no arguments of its own says nothing, and a call whose arguments
- * cannot be read is compared by name alone.
+ * name or no arguments (absent, or {}) of its own says nothing; arguments it
+ * does state contradict a call whose arguments cannot be read.
  */
 function contradicts(result: ToolResult, call: ToolCall): boolean {
   if (result.toolName !== '' && result.toolName !== call.name) return true;
@@ -404,7 +413,7 @@ function contradicts(result: ToolResult, call: ToolCall): boolean {
   if (given === null || given === '{}') return false;
   const own = sortedJson(argumentsOf(call));
 
-  return own !== null && own !== given;
+  return own === null || own !== given;
 }
 
 /** A call's arguments as an object, or null when they cannot be read. */
