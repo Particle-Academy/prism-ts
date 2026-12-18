@@ -685,34 +685,50 @@ describe('the minted-id vectors', () => {
     expect(new Set(CORPUS.core.minted.vectors.map((vector) => vector.provider))).toEqual(new Set(['openai-chat', 'mistral', 'openai-responses', 'anthropic']));
   });
 
-  // A Responses function call received without an item id keeps none: only
-  // its call_id is minted, and it is replayed without an `id` key.
-  for (const [label, item] of [
-    ['no item id', { type: 'function_call', call_id: 'call_x', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }],
-    ['an item id of ""', { type: 'function_call', id: '', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }],
+  // A Responses function call received without an item id gets a fresh one,
+  // as its call_id does: the id is the call's identity (its result binds to
+  // it, a host's approval names it), so two parallel such calls must never be
+  // read as one. Each is answered on its own and replayed with its result.
+  const MINTED = /^openai_[0-9A-HJKMNP-TV-Z]{26}$/;
+  for (const [label, calls] of [
+    ['no item id', [{ type: 'function_call', call_id: 'call_x', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }, { type: 'function_call', call_id: 'call_y', name: 'probe', arguments: '{"q":"b"}', status: 'completed' }]],
+    ['an item id of ""', [{ type: 'function_call', id: '', call_id: 'call_x', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }, { type: 'function_call', id: '', call_id: 'call_y', name: 'probe', arguments: '{"q":"b"}', status: 'completed' }]],
+    ['neither an item id nor a call_id', [{ type: 'function_call', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }, { type: 'function_call', name: 'probe', arguments: '{"q":"b"}', status: 'completed' }]],
   ] as const) {
     for (const delivery of ['complete', 'streamed'] as const) {
-      it(`openai (${delivery}): a function call with ${label} is given no item id, and is sent without one`, async () => {
-        const vector = { id: 'no-item-id', title: label, provider: 'openai-responses', delivery: [delivery], response: { tool_calls: [item as JsonObject] }, expected: { shape: { unique_in_step: true, replay: 'sent' } } } as unknown as MintedVector;
+      it(`openai (${delivery}): two parallel function calls with ${label} get distinct fresh item ids, and each is answered on its own`, async () => {
+        const vector = { id: 'no-item-id', title: label, provider: 'openai-responses', delivery: [delivery], response: { tool_calls: calls as unknown as JsonObject[] }, expected: { shape: { unique_in_step: true, replay: 'sent' } } } as unknown as MintedVector;
         const read = await readCalls('openai', vector, delivery);
 
-        expect(read).toHaveLength(1);
-        expect(read[0]!.item).toBe('');
-        if ('call_id' in item) expect(read[0]!.pairing).toBe('call_x');
-        else expect(read[0]!.pairing).toMatch(/^openai_[0-9A-HJKMNP-TV-Z]{26}$/);
-        // Replayed as history (a complete call is its item id, answered under
-        // its call_id): no item id is sent.
-        const call = read[0]!.call;
-        const { calls, error } = await send('openai', [
+        expect(read).toHaveLength(2);
+        for (const { item } of read) expect(item).toMatch(MINTED);
+        expect(new Set(read.map(({ item }) => item)).size).toBe(2);
+        // The id a host binds a result (or an approval) to: distinct, never empty.
+        const ids = read.map(({ call }) => call.id);
+        for (const id of ids) expect(id).not.toBe('');
+        expect(new Set(ids).size).toBe(2);
+        if ('call_id' in calls[0]) expect(read.map(({ pairing }) => pairing)).toEqual(['call_x', 'call_y']);
+        else for (const { pairing } of read) expect(pairing).toMatch(MINTED);
+
+        // Each answered by its own id, in the other order: each result goes out on its own call.
+        const answered = read.map(({ call }) => new ToolResult(call.id, call.name, {}, `ok ${String((call.parsedArguments() as JsonObject).q)}`, call.resultId));
+        const { calls: sent, error } = await send('openai', [
           new UserMessage('go'),
-          new AssistantMessage('', [call]),
-          new ToolResultMessage([new ToolResult(call.id, call.name, {}, 'ok', delivery === 'complete' ? call.resultId : null)]),
+          new AssistantMessage('', read.map(({ call }) => call)),
+          new ToolResultMessage([answered[1]!, answered[0]!]),
         ]);
         expect(error).toBeNull();
-        const items = (JSON.parse(String(calls[0]!.body)) as { input: JsonObject[] }).input.filter((entry) => entry.type === 'function_call');
-        expect(items).toHaveLength(1);
-        expect('id' in items[0]!).toBe(false);
-        expect(items[0]!.call_id).toBe(read[0]!.pairing);
+        const input = (JSON.parse(String(sent[0]!.body)) as { input: JsonObject[] }).input;
+        const items = input.filter((entry) => entry.type === 'function_call');
+        const outputs = input.filter((entry) => entry.type === 'function_call_output');
+        expect(items.map((entry) => entry.call_id)).toEqual(read.map(({ pairing }) => pairing));
+        for (const output of outputs) {
+          const call = items.find((entry) => entry.call_id === output.call_id)!;
+          expect(output.output).toBe(`ok ${String((JSON.parse(String(call.arguments)) as JsonObject).q)}`);
+        }
+        expect(outputs).toHaveLength(2);
+        // A complete call is replayed under its fresh item id.
+        if (delivery === 'complete') expect(items.map((entry) => entry.id)).toEqual(read.map(({ item }) => item));
       });
     }
   }
