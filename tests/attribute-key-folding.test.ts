@@ -44,6 +44,24 @@ const FOLDED_RESERVED: readonly (readonly [string, string])[] = [
   ['fullwidth letters with a dotless i', 'ｆunctıon'],
   ['fullwidth letters with a dotted capital I', 'ｔｏｏｌ_ｕｓｅ_İd'],
   ['mathematical bold letters with a dotless i', '\u{1D41C}all_ıd'],
+  // Compatibility forms of a capital letter with no lower-case mapping of
+  // their own: only NFKC before case folding brings them to a lower-case key.
+  ['script capital R (U+211B)', '\u211Bole'],
+  ['black-letter capital R (U+211C)', '\u211Cole'],
+  ['double-struck capital R (U+211D)', '\u211Dole'],
+  ['modifier capital R (U+1D3F)', '\u1D3Fole'],
+  ['mathematical bold capital R (U+1D411)', '\u{1D411}ole'],
+  ['double-struck capital C (U+2102)', '\u2102ontent'],
+  ['black-letter capital C (U+212D)', '\u212Dall_id'],
+  ['modifier capital T (U+1D40)', '\u1D40ype'],
+  ['mathematical script capital T (U+1D4AF)', '\u{1D4AF}ool_calls'],
+  ['double-struck capital T (U+1D54B)', '\u{1D54B}ool_use_id'],
+  ['script capital F (U+2131)', '\u2131unction'],
+  ['modifier capital A (U+1D2C)', '\u1D2Crguments'],
+  ['script capital I (U+2110)', '\u2110nput'],
+  ['black-letter capital I (U+2111)', '\u2111nput'],
+  ['modifier capital O (U+1D3C)', '\u1D3Cutput'],
+  ['script capital I (U+2110) in an id', 'tool_call_\u2110d'],
 ];
 
 describe('attribute keys are compared after case and compatibility folding', () => {
@@ -85,6 +103,9 @@ describe('stored block and item keys are compared after case and compatibility f
     ['small i with a combining dot above', { 'i̇d': 'x' }],
     ['long s (U+017F)', { 'tool_uſe_id': 'x' }],
     ['fullwidth letters with a dotless i', { 'ｃall_ıd': 'x' }],
+    ['script capital I (U+2110)', { '\u2110d': 'x' }],
+    ['modifier capital T (U+1D40)', { '\u1D40ype': 'x' }],
+    ['script capital R (U+211B)', { '\u211Bole': 'x' }],
   ] as const)('a stored key that matches a structural key after case and compatibility folding is refused (%s)', (_label, keys) => {
     expect(code({ type: 'text', ...keys } as JsonObject)).toBe('unreplayable_stored_content');
   });
