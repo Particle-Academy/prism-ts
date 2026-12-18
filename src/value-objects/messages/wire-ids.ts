@@ -250,7 +250,7 @@ export function withWireIds(messages: readonly Message[], options: WireIdOptions
 
       const continues: boolean = options.runs === true && inRun && latest !== null;
       if (!continues) refuseUnpaired(latest);
-      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), answeredCalls: new Set(), byCallIdAnswered: new Set(), stored: new Set(), answered: new Map() };
+      latest = continues ? latest! : { byKey: new Map(), byResultId: new Map(), sharing: new Map(), answeredCalls: new Set(), placedByCallId: new Set(), stored: new Set(), answered: new Map() };
       for (const entry of entries) {
         const list = latest.byKey.get(entry.key);
         if (list === undefined) latest.byKey.set(entry.key, [entry]);
@@ -337,8 +337,8 @@ interface Latest {
   readonly sharing: Map<string, ToolCall[]>;
   /** The calls a result has answered, whichever way it found them. */
   readonly answeredCalls: Set<ToolCall>;
-  /** The call_ids results with an empty id answered calls with no id of their own by. */
-  readonly byCallIdAnswered: Set<string>;
+  /** The call_ids results were placed by alone (their own id naming no call, or empty). */
+  readonly placedByCallId: Set<string>;
   readonly stored: Set<string>;
   readonly answered: Map<string, number>;
 }
@@ -385,6 +385,8 @@ function pairedCall(latest: Latest | null, result: ToolResult, resultIds: boolea
     if (byResultId === '' && sharing !== undefined) return answeredByCallId(latest, sharing, result);
     key = byResultId;
     named = latest.byKey.get(key) ?? [];
+    // Placed by its call_id alone: every call sharing it must be answered (see refuseUnpaired()).
+    latest.placedByCallId.add(rid!);
   } else if (named.length === 0 && resultIds && rid !== null && latest.stored.has(rid)) {
     key = rid;
     named = (latest.byKey.get(key) ?? []).filter((entry) => entry.call === null);
@@ -429,10 +431,9 @@ function answeredByCallId(latest: Latest, sharing: readonly ToolCall[], result: 
     const taken = latest.answered.get(found.id) ?? 0;
     if (calls[taken] !== entry) throw PrismError.duplicateToolCallId();
     latest.answered.set(found.id, taken + 1);
-  } else {
-    // Calls with no id are counted by their call_id (see refuseUnpaired()).
-    latest.byCallIdAnswered.add(found.resultId!);
   }
+  // Placed by its call_id alone: every call sharing it must be answered (see refuseUnpaired()).
+  latest.placedByCallId.add(found.resultId!);
   latest.answeredCalls.add(found);
   return entry;
 }
@@ -488,7 +489,8 @@ function sortedJson(value: unknown): string | null {
  * Refused when some id of the turn has results, but fewer than it has calls:
  * which call each answers cannot be known. Content holding no call counts
  * only where no call has its id (it takes no result where one does). On
- * Responses, calls with no id are counted by their call_id.
+ * Responses, where a result was placed by a call_id alone that several calls
+ * share, every one of them must be answered.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
@@ -499,11 +501,12 @@ function refuseUnpaired(latest: Latest | null): void {
     const calls = named.filter((entry) => entry.call !== null).length;
     if (taken < (calls > 0 ? calls : named.length)) throw PrismError.duplicateToolCallId();
   }
-  // Calls with no id of their own, answered by their call_id: every one
-  // under a call_id some result answered so must be answered.
-  for (const callId of latest.byCallIdAnswered) {
-    const unanswered = (latest.sharing.get(callId) ?? []).some((call) => call.id === '' && !latest.answeredCalls.has(call));
-    if (unanswered) throw PrismError.duplicateToolCallId();
+  // Where a result was placed by its call_id alone and several calls share
+  // it, every one of them must be answered: with fewer results, which call
+  // each answers cannot be known.
+  for (const callId of latest.placedByCallId) {
+    const sharing = latest.sharing.get(callId) ?? [];
+    if (sharing.length > 1 && sharing.some((call) => !latest.answeredCalls.has(call))) throw PrismError.duplicateToolCallId();
   }
 }
 
