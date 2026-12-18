@@ -203,10 +203,10 @@ describe('only the input of a tool call block is exempt', () => {
     expect(JSON.stringify(heard)).toBe(JSON.stringify(Array.from({ length: withId ? 3 : 2 }, () => expected)));
   });
 
-  // A stored tool_result needs its tool_use_id (one with none is refused as
-  // having no id, below); the other result types are read either way.
-  const results = ['tool_result', 'odd_tool_result', 'web_search_tool_result'].flatMap((kind) => [[kind, false], [kind, true]] as const)
-    .filter(([kind, withId]) => kind !== 'tool_result' || withId);
+  // A stored result block, a server one (a type ending in `_tool_result`)
+  // included, needs its tool_use_id: one with none is refused as having no
+  // id, below.
+  const results = ['tool_result', 'odd_tool_result', 'web_search_tool_result'].map((kind) => [kind, true] as const);
   it.each(results)('a replayed %s (tool_use_id: %s) reports every mark, its own included, under its tool_use_id or else its id', async (kind, withId) => {
     const heard: DroppedCacheMark[] = [];
     const block: JsonObject = {
@@ -225,10 +225,10 @@ describe('only the input of a tool call block is exempt', () => {
     expect(JSON.stringify(heard)).toBe(JSON.stringify(Array.from({ length: 6 }, () => expected)));
   });
 
-  it('a replayed tool_result with no tool_use_id is refused as having no id, sending nothing', async () => {
+  it.each(['tool_result', 'odd_tool_result', 'web_search_tool_result'])('a replayed %s with no tool_use_id is refused as having no id, sending nothing', async (kind) => {
     const wire = recording(ANTHROPIC_OK);
     const pending = Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'k', transport: wire.transport })
-      .withMessages([new UserMessage('q'), new AssistantMessage('a', [], { content_blocks: [{ type: 'tool_result', id: 'use_1', content: 't' }] } as never)]);
+      .withMessages([new UserMessage('q'), new AssistantMessage('a', [], { content_blocks: [{ type: kind, id: 'use_1', content: 't' }] } as never)]);
 
     await expect(pending.asText()).rejects.toMatchObject({ code: 'invalid_tool_call_id' });
     expect(wire.requests).toHaveLength(0);

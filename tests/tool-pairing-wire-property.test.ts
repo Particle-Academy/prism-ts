@@ -67,11 +67,43 @@ import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/ind
 // rewrite them into an assistant turn or a tool result (the 1e8f9f4 audit's
 // I1); such a request must be refused with `reserved_message_attribute`.
 //
-// CI runs a fixed range. PRISM_WIRE_PROPERTY_SEED sets the seed and
-// PRISM_WIRE_PROPERTY_EXAMPLES how many conversations, for fresh runs.
+// CI runs a fixed range: DEFAULT_EXAMPLES conversations from each of
+// DEFAULT_SEEDS. PRISM_WIRE_PROPERTY_SEED sets one seed instead and
+// PRISM_WIRE_PROPERTY_EXAMPLES how many conversations, for fresh runs and
+// replays. Every draw comes from the seeded generator alone (shuffles
+// included, see shuffled()), so a seed draws the same conversations on every
+// JavaScript engine.
 
-const DEFAULT_SEED = 99;
+const DEFAULT_SEEDS = [99, 1, 2, 3, 4, 5];
 const DEFAULT_EXAMPLES = 4000;
+
+/** A seeded generator of numbers in [0, 1) (mulberry32). */
+function generator(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * `list` shuffled in place (Fisher-Yates) by `rnd`, and returned. A sort with
+ * a random comparator calls it as many times as the engine's sort needs,
+ * which differs between engine versions, so it drew different conversations
+ * from one seed on different Node versions.
+ */
+function shuffled<T>(list: T[], rnd: () => number): T[] {
+  for (let at = list.length - 1; at > 0; at -= 1) {
+    const other = Math.floor(rnd() * (at + 1));
+    const kept = list[at]!;
+    list[at] = list[other]!;
+    list[other] = kept;
+  }
+  return list;
+}
 
 function setting(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -119,28 +151,29 @@ const INJECTIONS: JsonObject[] = [
   { content: [{ type: 'tool_result', tool_use_id: 'a', content: 'i' }] },
 ];
 
-/** A drawn call. `args` is what it must be sent with once answered: {} for a call whose arguments are malformed. */
-interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; malformed: boolean; stored: boolean; storedCallId: string | null }
+/**
+ * A drawn call. `args` is what it must be sent with once answered: {} for a call whose arguments are malformed.
+ * `storedNames` are the names of the stored content of its own message that shares its id and has its
+ * arguments: such content holds the call (by id and arguments, never by name), so the call may go out
+ * under that stored name.
+ */
+interface Drawn { call: ToolCall; shape: 'resp' | 'stream' | 'itemid'; name: string; args: JsonObject; malformed: boolean; stored: boolean; storedCallId: string | null; storedNames: string[] }
 /** A result as sent: its content, and the id and result id it carries. Which call it answers is read from these fields alone. */
 interface Truth { content: string; toolCallId: string; resultId: string | null }
 
 describe('G-416 wire property: what is sent pairs every result with its own call', () => {
-  const seed = setting('PRISM_WIRE_PROPERTY_SEED', DEFAULT_SEED);
+  const seeds = process.env.PRISM_WIRE_PROPERTY_SEED === undefined || process.env.PRISM_WIRE_PROPERTY_SEED === ''
+    ? DEFAULT_SEEDS
+    : [setting('PRISM_WIRE_PROPERTY_SEED', 0)];
   const examples = setting('PRISM_WIRE_PROPERTY_EXAMPLES', DEFAULT_EXAMPLES);
 
-  it(`holds for ${examples} conversations from seed ${seed}, on openai and anthropic`, async () => {
-    let state = seed >>> 0;
-    const rnd = (): number => {
-      state = (state + 0x6d2b79f5) >>> 0;
-      let t = state;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-    const pick = <T>(items: readonly T[]): T => items[Math.floor(rnd() * items.length)]!;
+  it(`holds for ${examples} conversations from each of seeds ${seeds.join(', ')}, on openai and anthropic`, async () => {
     const stats = { sent: 0, refused: 0, cleanSent: 0, storedMalformedSent: 0, storedMalformedRefused: 0, injectedRefused: 0 };
     const fails: string[] = [];
 
+    for (const seed of seeds) {
+    const rnd = generator(seed);
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(rnd() * items.length)]!;
     for (let i = 0; i < examples; i += 1) {
       const clean = rnd() < 0.4; // well formed: must be sent
       let uid = 0;
@@ -172,7 +205,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           // with {} once answered, and must be refused while unanswered.
           const malformed = !clean && rnd() < 0.15;
           const stored = rnd() < 0.5;
-          calls.push({ call: new ToolCall(id, name, malformed ? '{bad' : args, rid), shape, name, args: malformed ? {} : args, malformed, stored, storedCallId: shape === 'itemid' ? (clean ? fresh('call_') : pick(POOL)) : null });
+          calls.push({ call: new ToolCall(id, name, malformed ? '{bad' : args, rid), shape, name, args: malformed ? {} : args, malformed, stored, storedCallId: shape === 'itemid' ? (clean ? fresh('call_') : pick(POOL)) : null, storedNames: [] });
         }
         const items: JsonObject[] = [];
         if (rnd() < 0.6) {
@@ -194,7 +227,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (bad) storedMalformed = true;
             items.push({ type: 'function_call', id: pick(POOL), call_id: pick([...POOL, target.call.resultId ?? target.call.id]), name: target.name, arguments: bad ? '{bad' : '{"d":1}' });
           }
-          if (rnd() < 0.5) items.sort(() => rnd() - 0.5);
+          if (rnd() < 0.5) shuffled(items, rnd);
         }
         const additional: JsonObject = items.length > 0 ? { output_items: items } : {};
         if (rnd() < 0.6) {
@@ -226,8 +259,20 @@ describe('G-416 wire property: what is sent pairs every result with its own call
                   : { type: 'tool_use', id: pick([...POOL, target.call.id, fresh('toolu_')]), name: pick([target.name, 'other']), input: '{bad' });
           }
           if (rnd() < 0.25) blocks.splice(Math.floor(rnd() * (blocks.length + 1)), 0, { type: 'fallback' });
-          if (rnd() < 0.5) blocks.sort(() => rnd() - 0.5);
+          if (rnd() < 0.5) shuffled(blocks, rnd);
           additional.content_blocks = blocks;
+        }
+        // The names stored content of this message may send each call under:
+        // a stored tool_use or function_call sharing an id with it and holding
+        // its arguments.
+        for (const drawn of calls) {
+          const own = drawn.malformed ? null : JSON.stringify(drawn.args);
+          const sharesId = (entry: JsonObject): boolean => entry.id === drawn.call.id || (entry.type === 'function_call' && entry.call_id === (drawn.call.resultId ?? drawn.call.id));
+          for (const entry of [...items, ...((additional.content_blocks ?? []) as JsonObject[])]) {
+            if (entry.type !== 'tool_use' && entry.type !== 'function_call') continue;
+            const stored = entry.type === 'tool_use' ? JSON.stringify(entry.input) : String(entry.arguments);
+            if (own !== null && sharesId(entry) && typeof entry.name === 'string' && stored === own) drawn.storedNames.push(entry.name);
+          }
         }
         messages.push(new AssistantMessage('t', calls.map((drawn) => drawn.call), additional));
         const results = calls.flatMap((drawn, k) => {
@@ -252,7 +297,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           truth.push({ content, toolCallId, resultId: rid });
           results.push(new ToolResult(toolCallId, target?.name ?? 'f', target?.args ?? {}, content, rid));
         }
-        messages.push(new ToolResultMessage(results.sort(() => rnd() - 0.5)));
+        messages.push(new ToolResultMessage(shuffled(results, rnd)));
         allCalls.push(...calls);
       }
       messages.push(new UserMessage('end'));
@@ -266,8 +311,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       const text = (value: unknown): string => JSON.stringify(value);
       // A call on the wire: its arguments, under its own name or, when stored
       // content with its id and arguments holds it, the stored name (decoys
-      // here are named `other`).
-      const isCall = (name: unknown, args: string, drawn: Drawn): boolean => (name === drawn.name || name === 'other') && args === text(drawn.args);
+      // here are named `other`; a stored block may also carry another call's
+      // name, see Drawn.storedNames).
+      const isCall = (name: unknown, args: string, drawn: Drawn): boolean => (name === drawn.name || name === 'other' || drawn.storedNames.includes(String(name))) && args === text(drawn.args);
       for (const provider of ['openai', 'anthropic'] as const) {
         const out = await send(provider, messages);
         if (injected && !('refused' in out && out.refused === 'reserved_message_attribute')) { fails.push(`${at} ${provider}: attributes rewriting a message were not refused`); continue; }
@@ -288,6 +334,10 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         // be a key of (the call's result id, its id, or the call_id of the
         // stored item holding it). Never the generator's intent: a stray
         // result id can make a result name another call than the one drawn.
+        // On OpenAI Responses a result whose id names no call names, by its
+        // result id, the calls that go out under that call_id (a stored
+        // item's, or the call's result id, or its id when it has none).
+        const callIdsOf = (drawn: Drawn): (string | null)[] => [drawn.call.resultId ?? drawn.call.id, drawn.stored ? drawn.storedCallId : null];
         const namedBy = (t: Truth): Drawn[] => {
           const named = allCalls.filter((drawn) => drawn.call.id === t.toolCallId);
           if (t.resultId === null) return named;
@@ -309,11 +359,14 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (answers === undefined) { fails.push(`${at} openai: an output no result produced`); continue; }
             const named = namedBy(answers);
             if (named.length === 0) {
-              // It may answer a stored item that holds no call, never a call.
+              // It may answer a stored item that holds no call, or a call
+              // its result id names by call_id (Responses pairs by call_id),
+              // never another call.
               // A stored item with malformed arguments goes out with {}, as a
               // malformed call does, so the two are not told apart here.
               const standIn = argsOf(call ?? { arguments: '""' }) === '{}' && storedMalformed;
-              if (call !== undefined && !standIn && allCalls.some((drawn) => isCall(call.name, argsOf(call), drawn))) fails.push(`${at} openai: ${String(output.output)}, naming no call, sent under ${text(call)}`);
+              const byCallId = answers.resultId === null ? [] : allCalls.filter((drawn) => callIdsOf(drawn).includes(answers.resultId));
+              if (call !== undefined && !standIn && allCalls.some((drawn) => isCall(call.name, argsOf(call), drawn)) && !byCallId.some((drawn) => isCall(call.name, argsOf(call), drawn))) fails.push(`${at} openai: ${String(output.output)}, naming no call, sent under ${text(call)}`);
               continue;
             }
             if (call === undefined) { fails.push(`${at} openai: ${String(output.output)} sent under no function_call`); continue; }
@@ -352,6 +405,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       }
     }
 
+    }
+
     expect(fails.slice(0, 10)).toEqual([]);
     if (examples >= DEFAULT_EXAMPLES) {
       // Both outcomes are reached, and well-formed conversations are sent.
@@ -379,19 +434,14 @@ describe('G-416 wire property: what is sent pairs every result with its own call
   // in order (a malformed answered one with {}), every non-empty id sent once,
   // and each result under the wire id of the call it reaches (the n-th result
   // naming an id, the n-th call of its turn with that id).
-  it(`holds for ${examples} turn-by-turn conversations from seed ${seed}, on mistral and chat completions`, async () => {
-    let state = (seed ^ 0x9e3779b9) >>> 0;
-    const rnd = (): number => {
-      state = (state + 0x6d2b79f5) >>> 0;
-      let t = state;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
+  it(`holds for ${examples} turn-by-turn conversations from each of seeds ${seeds.join(', ')}, on mistral and chat completions`, async () => {
     const TURN_IDS = ['call_0', 'call_1', 'call_2', ''];
     const RESULT_IDS = [null, null, 'r_0', 'r_1', 'call_0', 'call_1', ''];
     const fails: string[] = [];
     const stats = { sent: 0, refused: 0, malformedAnsweredSent: 0, repeatedInTurnSent: 0, ambiguousMalformedRefused: 0, resultIdsSent: 0, injectedRefused: 0 };
+
+    for (const seed of seeds) {
+    const rnd = generator(seed ^ 0x9e3779b9);
 
     for (let i = 0; i < examples; i += 1) {
       const messages: Message[] = [new UserMessage('q')];
@@ -407,7 +457,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         const count = 1 + Math.floor(rnd() * 3);
         const ids = rnd() < 0.3
           ? Array.from({ length: count }, () => TURN_IDS[Math.floor(rnd() * TURN_IDS.length)]!)
-          : [...TURN_IDS].sort(() => rnd() - 0.5).slice(0, count);
+          : shuffled([...TURN_IDS], rnd).slice(0, count);
         if (new Set(ids).size < ids.length) repeatedInTurn = true;
         const turn: { ids: string[]; calls: [string, string, string][]; results: [string, string][] } = { ids, calls: [], results: [] };
         const calls: ToolCall[] = [];
@@ -445,7 +495,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (reached) malformedAnswered = true;
         }
         messages.push(new AssistantMessage('', calls));
-        results.sort(() => rnd() - 0.5);
+        shuffled(results, rnd);
         // Now and then the step's results are split over two tool-result
         // messages: they are placed together, as one step, all the same.
         const cut = results.length > 1 && rnd() < 0.4 ? 1 + Math.floor(rnd() * (results.length - 1)) : results.length;
@@ -550,6 +600,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (JSON.stringify(got.results) !== JSON.stringify(expected)) fails.push(`${at} ${provider}: turn ${index} results ${JSON.stringify(got.results)}, expected ${JSON.stringify(expected)}`);
         });
       }
+    }
+
     }
 
     expect(fails.slice(0, 10)).toEqual([]);

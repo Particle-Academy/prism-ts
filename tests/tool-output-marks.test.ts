@@ -189,6 +189,28 @@ describe('a built request cannot be given tool output with marks afterwards', ()
     expect(markCount(String(requests[0]!.body))).toBe(0);
   });
 
+  it('a mark written into the output messages() handed out, between stream() and the first iteration, never reaches the wire', async () => {
+    const bodies: string[] = [];
+    const streamTransport: HttpStreamTransport = (request) => {
+      bodies.push(String(request.body));
+      return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () {
+        yield 'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+      })() });
+    };
+    const request = new TextRequest({ model: 'mistral-large-latest', messages: [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, { text: 'clean' })])] });
+    const provider = resolveProvider('mistral', { apiKey: 'k', streamTransport, onCacheMarksDropped: () => undefined });
+
+    const stream = provider.stream(request);
+    const handed = (request.messages()[2] as ToolResultMessage).toolResults[0]!;
+    // The copy handed out is frozen: the write throws, or is ignored.
+    try { (handed.result as JsonObject).cache_control = { type: 'ephemeral' }; } catch { /* frozen */ }
+    try { (handed as { result: unknown }).result = markedParts(); } catch { /* frozen */ }
+    for await (const event of stream) void event;
+
+    expect(bodies).toHaveLength(1);
+    expect(markCount(bodies[0]!)).toBe(0);
+  });
+
   it('is the request it was built as, whenever its messages are first read', () => {
     const list: Message[] = [new UserMessage('q')];
     const request = new TextRequest({ model: 'mistral-large-latest', messages: list });
@@ -246,7 +268,8 @@ describe('a built request cannot be given tool output with marks afterwards', ()
       messages: [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, { text: 'clean' })])],
     });
     const held = request.messages()[2] as ToolResultMessage;
-    (held.toolResults[0]!.result as JsonObject).cache_control = { type: 'ephemeral' };
+    // The copy handed out is frozen, so the write throws.
+    expect(() => { (held.toolResults[0]!.result as JsonObject).cache_control = { type: 'ephemeral' }; }).toThrow(TypeError);
 
     const { provider, requests } = mistral();
     await provider.text(request);

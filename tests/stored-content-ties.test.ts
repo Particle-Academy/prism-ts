@@ -182,6 +182,22 @@ describe('a stored Anthropic block with no id', () => {
     refusedWith(error, 'invalid_tool_call_id', requests);
   });
 
+  for (const [label, block] of [
+    ['with no tool_use_id key', { type: 'web_search_tool_result', content: [] }],
+    ['with a tool_use_id of ""', { type: 'web_search_tool_result', tool_use_id: '', content: [] }],
+    ['with a numeric tool_use_id', { type: 'code_execution_tool_result', tool_use_id: 5, content: {} }],
+  ] as const) {
+    it(`a server tool result block ${label} is refused as having no id, sending nothing`, async () => {
+      const { error, requests } = await send('anthropic', [
+        new UserMessage('go'),
+        new AssistantMessage('', [], { content_blocks: [{ type: 'text', text: 't' }, block as JsonObject] }),
+        new UserMessage('next'),
+      ]);
+
+      refusedWith(error, 'invalid_tool_call_id', requests);
+    });
+  }
+
   it('other block types need no id', async () => {
     const { error } = await send('anthropic', [
       new UserMessage('go'),
@@ -264,5 +280,76 @@ describe('stored content ties to its call by id and arguments, never by name', (
     ]);
 
     refusedWith(error, 'unresolved_tool_result', requests);
+  });
+});
+
+/**
+ * Conversations the wire property test once drew, reduced and pinned here so
+ * they hold whatever that test's seeds draw.
+ */
+describe('fixed cases from the wire property', () => {
+  it('openai: a result whose id names no call, carrying a call\'s call_id, is sent as that call\'s output', async () => {
+    const { body, error } = await send('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('', 'f', { q: 1 }, 'fc_a')], {
+        output_items: [{ type: 'function_call', id: '', call_id: 'fc_a', name: 'f', arguments: '{"q":1}' }],
+      }),
+      new ToolResultMessage([new ToolResult('ghost_1', 'f', {}, 'stray', 'fc_a')]),
+      new UserMessage('end'),
+    ]);
+
+    expect(error).toBeNull();
+    const items = (body?.input ?? []) as JsonObject[];
+    expect(items.filter((item) => item.type === 'function_call')).toEqual([{ type: 'function_call', call_id: 'fc_a', name: 'f', arguments: '{"q":1}' }]);
+    expect(items.filter((item) => item.type === 'function_call_output')).toEqual([{ type: 'function_call_output', call_id: 'fc_a', output: 'stray' }]);
+  });
+
+  it('anthropic: two calls sharing an id and arguments: the stored block holds the first, and is sent under its stored name', async () => {
+    const { body, error } = await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('fc_b', 'f', { q: 1 }), new ToolCall('a', 'f', { q: 2 }), new ToolCall('fc_b', 'g', { q: 1 })], {
+        content_blocks: [{ type: 'text', text: 't' }, { type: 'tool_use', id: 'fc_b', name: 'g', input: { q: 1 } }],
+      }),
+      new ToolResultMessage([new ToolResult('fc_b', 'g', { q: 1 }, 'out g'), new ToolResult('fc_b', 'f', { q: 1 }, 'out f')]),
+      new UserMessage('end'),
+    ]);
+
+    expect(error).toBeNull();
+    const blocks = blocksOf(body);
+    expect(blocks.filter((block) => block.type === 'tool_use')).toEqual([
+      { type: 'tool_use', id: 'fc_b', name: 'g', input: { q: 1 } },
+      { type: 'tool_use', id: 'a', name: 'f', input: { q: 2 } },
+      { type: 'tool_use', id: 'fc_b_1', name: 'g', input: { q: 1 } },
+    ]);
+    expect(blocks.filter((block) => block.type === 'tool_result').map((block) => [block.tool_use_id, block.content])).toEqual([['fc_b', 'out f'], ['fc_b_1', 'out g']]);
+  });
+
+  it('anthropic: a stored block whose input cannot be used never holds a call whose arguments cannot be used either', async () => {
+    const { error, requests } = await send('anthropic', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('call_b', 'g', '{bad'), new ToolCall('call_a', 'f', { q: 1 }), new ToolCall('call_b', 'g', { q: 2 })], {
+        content_blocks: [{ type: 'text', text: 't' }, { type: 'tool_use', id: 'call_b', name: 'f', input: '{bad' }],
+      }),
+      new ToolResultMessage([new ToolResult('call_a', 'f', { q: 1 }, 'out a'), new ToolResult('call_b', 'g', {}, 'out bad'), new ToolResult('call_b', 'g', { q: 2 }, 'out b')]),
+      new UserMessage('end'),
+    ]);
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
+  });
+
+  it('openai: a stored item whose arguments cannot be used never holds a call whose arguments cannot be used either', async () => {
+    const { error, requests } = await send('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('t', [new ToolCall('a', 'f', ']'), new ToolCall('a', 'g', { q: 1 })], {
+        output_items: [
+          { type: 'function_call', id: '', call_id: 'a', name: 'g', arguments: '{bad' },
+          { type: 'function_call', id: 'a', call_id: 'a', name: 'g', arguments: '{"q":1}' },
+        ],
+      }),
+      new ToolResultMessage([new ToolResult('a', 'f', {}, 'out bad'), new ToolResult('a', 'g', { q: 1 }, 'out g')]),
+      new UserMessage('end'),
+    ]);
+
+    refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 });
