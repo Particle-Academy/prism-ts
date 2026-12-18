@@ -381,7 +381,7 @@ describe('a call with unusable arguments and the stored record of it', () => {
     ['another name', { type: 'tool_use', id: 't1', name: 'g', input: '{bad' }],
     ['a {} placeholder', { type: 'tool_use', id: 't1', name: 'f', input: {} }],
   ] as const) {
-    it(`anthropic: a stored block with ${label} holds no such call, so the request is refused`, async () => {
+    it(`anthropic: a stored block with ${label} holds no such call, so the clashing id is refused`, async () => {
       const { error, requests } = await send('anthropic', [
         new UserMessage('q'),
         new AssistantMessage('t', [new ToolCall('t1', 'f', '{bad')], { content_blocks: [{ type: 'text', text: 't' }, block as JsonObject] }),
@@ -390,7 +390,9 @@ describe('a call with unusable arguments and the stored record of it', () => {
       ]);
 
       expect(error).toBeInstanceOf(PrismError);
-      expect(['malformed_tool_call_arguments', 'duplicate_tool_call_id']).toContain((error as PrismError).code);
+      // The appended call's id clashes with the unheld stored one, and that
+      // check comes first: one code, every time.
+      expect((error as PrismError).code).toBe('duplicate_tool_call_id');
       expect(requests).toBe(0);
     });
   }
@@ -414,7 +416,7 @@ describe('a call with unusable arguments and the stored record of it', () => {
     ['another name', { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'g', arguments: '{bad' }],
     ['a {} placeholder', { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'f', arguments: '{}' }],
   ] as const) {
-    it(`openai: a stored item with ${label} holds no such call, so the request is refused`, async () => {
+    it(`openai: a stored item with ${label} holds no such call, so the clashing id is refused`, async () => {
       const { error, requests } = await send('openai', [
         new UserMessage('q'),
         new AssistantMessage('t', [new ToolCall('fc_1', 'f', '{bad', 'call_1')], { output_items: [item as JsonObject] }),
@@ -423,7 +425,9 @@ describe('a call with unusable arguments and the stored record of it', () => {
       ]);
 
       expect(error).toBeInstanceOf(PrismError);
-      expect(['malformed_tool_call_arguments', 'duplicate_tool_call_id']).toContain((error as PrismError).code);
+      // The appended call's id clashes with the unheld stored one, and that
+      // check comes first: one code, every time.
+      expect((error as PrismError).code).toBe('duplicate_tool_call_id');
       expect(requests).toBe(0);
     });
   }

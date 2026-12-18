@@ -262,6 +262,45 @@ describe('a built request cannot be given tool output with marks afterwards', ()
     expect(request.droppedCacheMarks()).toEqual(toolOutput(1));
   });
 
+  // A send shares its read with the request, and a stream's read is open
+  // from stream() to the first iteration: every message and list it hands
+  // out is frozen, not only the outputs, on every streamed provider.
+  const STREAMED: [string, string, Record<string, unknown>, string][] = [
+    ['mistral', 'mistral-large-latest', {}, 'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'],
+    ['openai chat completions', 'gpt-5', { apiFormat: 'chat_completions' }, 'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'],
+    ['openai responses', 'gpt-5', {}, 'data: {"type":"response.completed","response":{"id":"r","model":"m","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'],
+    ['anthropic', 'claude-sonnet-5-5', {}, 'data: {"type":"message_start","message":{"id":"m","model":"m","usage":{"input_tokens":1,"output_tokens":0}}}\n\ndata: {"type":"message_stop"}\n\n'],
+  ];
+  const WRITES: [string, (held: ToolResultMessage) => void][] = [
+    ['replacing a tool result in its list', (held) => { (held.toolResults as ToolResult[])[0] = new ToolResult('call_1', 'lookup', {}, markedParts()); }],
+    ['replacing the list itself', (held) => { (held as { toolResults: readonly ToolResult[] }).toolResults = [new ToolResult('call_1', 'lookup', {}, markedParts())]; }],
+    ['pushing onto the list', (held) => { (held.toolResults as ToolResult[]).push(new ToolResult('call_2', 'lookup', {}, markedParts())); }],
+  ];
+  for (const [label, model, config, sse] of STREAMED) {
+    for (const [what, write] of WRITES) {
+      it(`${label}: ${what} of a message handed out between stream() and the first iteration is refused and reaches nothing`, async () => {
+        const bodies: string[] = [];
+        const streamTransport: HttpStreamTransport = (request) => {
+          bodies.push(String(request.body));
+          return Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { yield sse; })() });
+        };
+        const request = new TextRequest({ model, messages: [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, { text: 'clean' })])] });
+        const provider = resolveProvider(label.split(' ')[0]!, { apiKey: 'k', streamTransport, onCacheMarksDropped: () => undefined, ...config } as never);
+
+        const stream = provider.stream(request);
+        const held = request.messages()[2] as ToolResultMessage;
+        expect(Object.isFrozen(held)).toBe(true);
+        expect(Object.isFrozen(held.toolResults)).toBe(true);
+        expect(() => write(held)).toThrow(TypeError);
+        for await (const event of stream) void event;
+
+        expect(bodies).toHaveLength(1);
+        expect(markCount(bodies[0]!)).toBe(0);
+        expect(bodies[0]).toContain('clean');
+      });
+    }
+  }
+
   it('sends no mark written into the output of a message it handed out', async () => {
     const request = new TextRequest({
       model: 'mistral-large-latest',
