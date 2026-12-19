@@ -32,7 +32,7 @@ interface VectorMessage { role: 'assistant' | 'tool_results'; tool_calls?: Vecto
 interface Vector { id: string; title: string; messages: VectorMessage[]; expected: { sent?: VectorMessage[]; refused?: string } }
 interface BuiltVector { id: string; title: string; messages: { role: 'user' | 'assistant'; content: string }[]; expected: { items: JsonObject[] } }
 interface ResponsesVector { id: string; title: string; items: JsonObject[]; expected: { items?: JsonObject[]; refused?: string } }
-interface CoreCall { id: string; name: string; arguments: JsonObject; call_id?: string; reasoning_id?: string }
+interface CoreCall { id: string; name: string; arguments: JsonObject; call_id?: string; reasoning_id?: string; provider_item_id?: string | null }
 interface CoreResult { id: string; call_id?: string; name?: string; arguments?: JsonObject; content: string }
 interface CoreMessage { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: CoreCall[]; output_items?: JsonObject[]; content_blocks?: JsonObject[]; results?: CoreResult[] }
 interface CoreVector { id: string; title: string; provider: 'openai-responses' | 'openai-chat' | 'mistral' | 'anthropic'; provider_options?: JsonObject; messages: CoreMessage[]; expected: { items?: JsonObject[]; messages?: JsonObject[]; refused?: string } }
@@ -392,7 +392,7 @@ function messagesOfCore(vector: CoreVector): Message[] {
   return vector.messages.map((message): Message => {
     if (message.role === 'user') return new UserMessage(message.content ?? '');
     if (message.role === 'assistant') {
-      const calls = (message.tool_calls ?? []).map((call) => new ToolCall(call.id, call.name, holdsLiteral(call.arguments) ? exactText(call.arguments) : call.arguments, call.call_id ?? null, call.reasoning_id ?? null, call.reasoning_id !== undefined ? [] : null));
+      const calls = (message.tool_calls ?? []).map((call) => new ToolCall(call.id, call.name, holdsLiteral(call.arguments) ? exactText(call.arguments) : call.arguments, call.call_id ?? null, call.reasoning_id ?? null, call.reasoning_id !== undefined ? [] : null, call.provider_item_id));
       if (calls.length > 0) latest = message.tool_calls ?? [];
       const stored: JsonObject = {};
       if (message.output_items !== undefined) stored.output_items = message.output_items;
@@ -481,6 +481,13 @@ function readCoreRow(row: unknown): CoreVector {
     const read = message as Record<string, unknown> & { role: string };
     onlyKeys(read, messageKeys[read.role]!, `message ${index}`);
     for (const key of ['tool_calls', 'output_items', 'content_blocks', 'results']) if (read[key] !== undefined) list(read[key], `message ${index} ${key}`);
+    const entries: [string, readonly string[]][] = [['tool_calls', ['id', 'name', 'arguments', 'call_id', 'reasoning_id', 'provider_item_id']], ['results', ['id', 'call_id', 'name', 'arguments', 'content']]];
+    for (const [key, allowed] of entries) {
+      for (const [at, entry] of ((read[key] ?? []) as unknown[]).entries()) {
+        if (!object(entry)) unreadable(`message ${index} ${key} ${at} is not an object`);
+        onlyKeys(entry as Record<string, unknown>, allowed, `message ${index} ${key} ${at}`);
+      }
+    }
   }
   const expected = object(row.expected) ? row.expected : unreadable('expected is not an object');
   const body = row.provider === 'openai-responses' ? 'items' : 'messages';
