@@ -30,6 +30,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # The probe tests are part of the suite, not a separate category, so the
       # corpus has to be here for `npm test` to mean anything.
@@ -75,30 +77,37 @@ jobs:
         with:
           repository: Particle-Academy/prism-harness-ts
           path: .ports/prism-harness-ts
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Particle-Academy/prism-perplexity-ts
           path: .ports/prism-perplexity-ts
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Particle-Academy/prism-opentelemetry-ts
           path: .ports/prism-opentelemetry-ts
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Particle-Academy/prism-memory-ts
           path: .ports/prism-memory-ts
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Particle-Academy/prism-mcp-ts
           path: .ports/prism-mcp-ts
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Particle-Academy/prism-browser-ts
           path: .ports/prism-browser-ts
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Particle-Academy/prism-human-plus-ts
           path: .ports/prism-human-plus-ts
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
