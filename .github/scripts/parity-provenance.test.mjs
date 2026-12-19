@@ -110,6 +110,32 @@ test('the drift job against main is report-only and runs nothing from prism-pari
   assert.doesNotMatch(drift, /exit [1-9]/);
 });
 
+test('no checkout in a job that runs parity code, or in publish, leaves the job token behind', () => {
+  for (const name of ['conformance', 'factcheck', 'static', 'tests', 'parity-drift', 'publish']) {
+    const text = readFileSync(new URL('../workflows/' + name + '.yml', import.meta.url), 'utf8');
+    const steps = text.split(/^ {6}- /m).filter(step => /^(?:name: [^\n]*\n {8})?uses: actions\/checkout@/.test(step));
+    assert(steps.length > 0, name);
+    for (const step of steps) assert.match(step, /^ {10}persist-credentials: false$/m, name + ': ' + step.split('\n')[0]);
+  }
+});
+
+test('the scheduled corpus job runs no package manager once prism-parity is on disk', () => {
+  const text = readFileSync(new URL('../workflows/parity-drift.yml', import.meta.url), 'utf8');
+  const job = text.slice(text.indexOf('\n  conformance:\n'), text.indexOf('\n  drift:\n'));
+  const steps = job.split(/^ {6}- /m).slice(1);
+  const checkout = steps.findIndex(step => step.includes('repository: Particle-Academy/prism-parity'));
+  assert(checkout > 0, 'the corpus job checks out prism-parity');
+  const manager = /^ {8}run: (?:npm|npx|pnpm|yarn|corepack)\s+(?:ci|i|install|add|run|exec|rebuild|link)\b/m;
+  assert(steps.slice(0, checkout).some(step => /^ {8}run: npm ci$/m.test(step)), 'dependencies are installed before the checkout');
+  for (const step of steps.slice(checkout + 1)) assert.doesNotMatch(step, manager, step.split('\n')[0]);
+});
+
+test('the drift job reads with contents: read only', () => {
+  const text = readFileSync(new URL('../workflows/parity-drift.yml', import.meta.url), 'utf8');
+  const drift = text.slice(text.indexOf('\n  drift:\n'));
+  assert.match(drift, /^ {4}permissions:\n {6}contents: read\n\n/m);
+});
+
 
 test('project pin helpers run only after the verified dependency policy gate', () => {
   const conformance = readFileSync(new URL('../workflows/conformance.yml', import.meta.url), 'utf8');
