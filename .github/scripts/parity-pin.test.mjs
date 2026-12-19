@@ -73,7 +73,7 @@ cp.execFileSync = (file, args) => {
 };
 syncBuiltinESMExports();
 `);
-  const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, join(scripts, 'parity-pin.mjs')], { cwd: resolve(tmpdir()), env: { ...process.env, GITHUB_OUTPUT: output, NODE_OPTIONS: '', NODE_PATH: '' }, encoding: 'utf8', timeout: 10_000 });
+  const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, join(scripts, 'parity-pin.mjs')], { cwd: resolve(tmpdir()), env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_EVENT_NAME: 'pull_request', NODE_OPTIONS: '', NODE_PATH: '' }, encoding: 'utf8', timeout: 10_000 });
   assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout, sha + '\n'); assert.equal(readFileSync(output, 'utf8'), 'sha=' + sha + '\n');
 });
 
