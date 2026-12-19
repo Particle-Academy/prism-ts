@@ -16,6 +16,7 @@ BREAKING CHANGE: On Anthropic, a request whose own cache marks Anthropic would r
 - Wide input no longer throws `RangeError: Maximum call stack size exceeded`. Replayed OpenAI Responses `output_items`, replayed Anthropic `thinking_blocks`, a batch results file, an Anthropic or Chat Completions turn mapped to many items, and embeddings or moderation inputs were each spread into one call, which Node refuses past about 150k items; each is now appended one at a time.
 - Attribute keys that differ from a reserved key only by letter case or compatibility form are refused.
 - A user message's additional attributes are fixed when the message is built, as a frozen copy on a read-only property, and every request is built from one copy of them per message: the attributes the reserved-key check reads are the attributes sent.
+- Request bodies encode plain data only. A class instance, `Date`, `Map`, boxed primitive, array subclass, or any object with a `toJSON` method of its own or inherited is refused with `canonical_json_unencodable` before anything is sent, so stored content is sent as the same own keys every check reads.
 - Anthropic: the model name (for system messages in the list) and a cache hint's TTL are trimmed as PHP's `trim()` trims them, space, tab, newline, carriage return, NUL and vertical tab and nothing else, in linear time. The regex trims were quadratic on a long run of those characters followed by any other character (CodeQL `js/polynomial-redos`).
 
 ## 0.13.0 — 2026-12-15

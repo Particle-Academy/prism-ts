@@ -35,7 +35,12 @@ export function isJsonObject(value: unknown): value is JsonObject {
  *
  * @throws PrismError code `canonical_json_unencodable` when the value contains
  *   `undefined`, a function or a symbol anywhere inside it — every one of which
- *   `JSON.stringify` would drop or rewrite without complaint.
+ *   `JSON.stringify` would drop or rewrite without complaint — or any object
+ *   that is not plain data: an object whose prototype is neither
+ *   `Object.prototype` nor `null`, an array whose prototype is not
+ *   `Array.prototype`, or anything with a `toJSON` method, own or inherited.
+ *   Such a value encodes as something other than the own keys every check
+ *   before the encoder reads, so it is refused rather than sent.
  */
 export function canonicalJson(value: JsonValue): string {
   assertEncodable(value, '$');
@@ -46,6 +51,14 @@ export function canonicalJson(value: JsonValue): string {
 function assertEncodable(value: unknown, path: string): void {
   if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
     throw PrismError.canonicalJsonUnencodable(path, value);
+  }
+
+  if (typeof value === 'object' && value !== null) {
+    const prototype: unknown = Object.getPrototypeOf(value);
+    const plain = Array.isArray(value) ? prototype === Array.prototype : prototype === Object.prototype || prototype === null;
+    if (!plain || typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+      throw PrismError.canonicalJsonUnencodable(path, value);
+    }
   }
 
   if (Array.isArray(value)) {
