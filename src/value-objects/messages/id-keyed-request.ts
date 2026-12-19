@@ -1,6 +1,6 @@
 import type { JsonObject } from '../../json.js';
 import type { Message, SystemMessage } from './index.js';
-import { refuseNonSystemPrompts, refuseReservedAttributes } from './message-attributes.js';
+import { attributesToSend, refuseNonSystemPrompts, refuseReservedAttributes } from './message-attributes.js';
 import { refuseInvalidToolCallIds } from './tool-call-ids.js';
 import { replayableMessages } from './replayable-messages.js';
 
@@ -20,6 +20,9 @@ import { replayableMessages } from './replayable-messages.js';
  * Ids are compared as they are serialised in the request, and an id that is
  * not a string is refused before anything is built, as on every provider.
  *
+ * `mapMessage` is handed a user message's attributes as they were checked
+ * (see refuseReservedAttributes()); it sends those, never the message's own.
+ *
  * @throws PrismError code `unknown_message_type`
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `reserved_message_attribute`
@@ -28,16 +31,16 @@ import { replayableMessages } from './replayable-messages.js';
 export function buildIdKeyedMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[],
-  mapMessage: (message: Message) => JsonObject[],
+  mapMessage: (message: Message, attributes: Readonly<JsonObject>) => JsonObject[],
 ): JsonObject[] {
   refuseNonSystemPrompts(systemPrompts);
-  refuseReservedAttributes(messages);
+  const attributes = refuseReservedAttributes(messages);
   refuseInvalidToolCallIds(messages);
-  const built: JsonObject[] = systemPrompts.flatMap(mapMessage);
+  const built: JsonObject[] = systemPrompts.flatMap((prompt) => mapMessage(prompt, {}));
   const standIns: { message: JsonObject; call: JsonObject; source: Message & { type: 'assistant' }; at: number }[] = [];
 
   for (const [index, message] of replayableMessages(messages).entries()) {
-    const mapped = mapMessage(message);
+    const mapped = mapMessage(message, attributesToSend(attributes, message));
     // One at a time: a tool result message maps to one item per result.
     for (const item of mapped) built.push(item);
     const source = messages[index];

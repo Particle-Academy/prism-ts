@@ -7,7 +7,7 @@ import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-re
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
+import { attributesToSend, refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
 
 /**
@@ -37,7 +37,7 @@ export function mapMessages(
   systemPrompts: readonly SystemMessage[] = [],
 ): JsonValue[] {
   refuseNonSystemPrompts(systemPrompts);
-  refuseReservedAttributes(messages);
+  const attributes = refuseReservedAttributes(messages);
   refuseInvalidToolCallIds(messages);
   refuseSharedToolCallIds(messages);
   const items: JsonValue[] = [];
@@ -58,7 +58,7 @@ export function mapMessages(
             ...message.documents().map(mapDocument),
           ],
           // Spread at ITEM level: siblings of `role` and `content`, not nested.
-          ...message.additionalAttributes,
+          ...attributesToSend(attributes, message),
         });
         break;
       case 'assistant':

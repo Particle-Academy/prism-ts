@@ -69,6 +69,9 @@ export function foldKey(key: string): string {
   return folded.normalize('NFKC');
 }
 
+/** Each user message's additional attributes, as checked and as sent. */
+export type CheckedAttributes = ReadonlyMap<Message, Readonly<JsonObject>>;
+
 /**
  * Refuses a message whose additional attributes set a reserved field, before
  * anything is mapped or sent, matching keys after foldKey() (`Role`,
@@ -76,13 +79,26 @@ export function foldKey(key: string): string {
  * regard to case would read them as the field). The error names no field or
  * value.
  *
+ * Each user message's attributes are read once, into a frozen copy, and that
+ * copy is both what is checked here and what the mappers send (see
+ * attributesToSend()), so the keys checked are the keys sent.
+ *
  * @throws PrismError code `reserved_message_attribute`
  */
-export function refuseReservedAttributes(messages: readonly Message[]): void {
+export function refuseReservedAttributes(messages: readonly Message[]): CheckedAttributes {
+  const checked = new Map<Message, Readonly<JsonObject>>();
   for (const message of messages) {
-    if (message.type !== 'user') continue;
-    if (Object.keys(message.additionalAttributes).some((key) => RESERVED.has(foldKey(key)))) throw PrismError.reservedMessageAttribute();
+    if (message.type !== 'user' || checked.has(message)) continue;
+    const attributes: Readonly<JsonObject> = Object.freeze({ ...message.additionalAttributes });
+    if (Object.keys(attributes).some((key) => RESERVED.has(foldKey(key)))) throw PrismError.reservedMessageAttribute();
+    checked.set(message, attributes);
   }
+  return checked;
+}
+
+/** The attributes refuseReservedAttributes() checked for `message`, and nothing it did not check. */
+export function attributesToSend(checked: CheckedAttributes, message: Message): Readonly<JsonObject> {
+  return checked.get(message) ?? {};
 }
 
 /** The keys a replayed block or item is paired and typed by, on any provider. */
