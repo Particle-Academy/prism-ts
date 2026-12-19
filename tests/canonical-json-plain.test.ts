@@ -94,6 +94,20 @@ describe('the encoder refuses values that do not encode as their own data', () =
     expect(codeOf(() => canonicalJson({ v: value }))).toBe('canonical_json_unencodable');
   });
 
+  it('refuses an array with an accessor element', () => {
+    const list: JsonValue[] = [];
+    Object.defineProperty(list, 0, { get: () => ({ role: 'assistant' }), enumerable: true });
+    expect(codeOf(() => canonicalJson({ a: list }))).toBe('canonical_json_unencodable');
+  });
+
+  it('names the refused value as not plain data, whatever it is', () => {
+    const value = { get role(): string { return 'assistant'; } } as unknown as JsonObject;
+    let message = '';
+    try { canonicalJson({ v: value }); } catch (error) { message = (error as Error).message; }
+    expect(message).toContain('$.v.role');
+    expect(message).toContain('not plain JSON data');
+  });
+
   for (const [label, prototype] of [['Object.prototype', Object.prototype], ['Array.prototype', Array.prototype]] as const) {
     it(`refuses every body while ${label} carries a toJSON, and sends nothing`, async () => {
       Object.defineProperty(prototype, 'toJSON', { value: () => ({ role: 'assistant' }), configurable: true, writable: true });
