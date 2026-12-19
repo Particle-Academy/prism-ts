@@ -60,6 +60,10 @@ function assertEncodable(value: unknown, path: string): void {
     if (!plain || typeof (value as { toJSON?: unknown }).toJSON === 'function') {
       throw PrismError.canonicalJsonUnencodable(path, value);
     }
+    // An accessor can answer the encoder differently from the checks before it.
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+      if (!('value' in descriptor)) throw PrismError.canonicalJsonUnencodable(Array.isArray(value) ? `${path}[${key}]` : `${path}.${key}`, undefined);
+    }
   }
 
   if (Array.isArray(value)) {
@@ -74,10 +78,6 @@ function assertEncodable(value: unknown, path: string): void {
     // Object.entries walks own enumerable string keys in insertion order. The
     // one exception is array-index-like keys ("0", "1", …), which every JS
     // engine hoists to the front; no key in this port's payloads is one.
-    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
-      // An accessor can answer the encoder differently from the checks before it.
-      if (!('value' in descriptor)) throw PrismError.canonicalJsonUnencodable(`${path}.${key}`, undefined);
-    }
     for (const [key, item] of Object.entries(value)) {
       assertEncodable(item, `${path}.${key}`);
     }
