@@ -209,6 +209,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -281,6 +282,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # The annotation is read from the GitHub API. Three other mechanisms were
       # tried in the PHP packages and all three silently published the wrong
@@ -323,6 +325,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # The step this ecosystem was missing. A tag is not a release and a release
       # is not a distribution: particle-academy/prism-human-plus was tagged and
