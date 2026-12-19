@@ -141,9 +141,13 @@ test('the scheduled corpus job runs no package manager once prism-parity is on d
   const checkout = steps.findIndex(step => step.includes('repository: Particle-Academy/prism-parity'));
   assert(checkout > 0, 'the corpus job checks out prism-parity');
   // Anywhere in the step, a multi-line run body included.
-  const manager = /\b(?:npm|pnpm|yarn|corepack)\s+(?:[-\w=]+\s+)*?(?:ci|i|install|add|run|exec|x|dlx|rebuild|link)\b/;
-  const fetchingNpx = /\bnpx\s+(?!vitest run\b)/;
+  // Any tokens may sit between the manager and its verb on one line (options with values, paths).
+  const manager = /\b(?:npm|pnpm|yarn|corepack|bun)\b[^\n]*?\s(?:ci|i|install|add|run|exec|x|dlx|rebuild|link)\b/;
+  const fetchingNpx = /\b(?:npx|bunx)\s+(?!vitest run\b)/;
   const credential = /GH_TOKEN|GITHUB_TOKEN|github\.token|secrets\./;
+  // A token set for the whole job or workflow reaches the steps after the checkout too.
+  const header = text.slice(0, text.indexOf('\njobs:\n')) + job.slice(0, job.indexOf('\n    steps:\n'));
+  assert.doesNotMatch(header, credential, 'workflow or job env');
   assert(steps.slice(0, checkout).some(step => /^(?: {8})?run: npm ci$/m.test(step)), 'dependencies are installed before the checkout');
   for (const step of steps.slice(checkout + 1)) {
     assert.doesNotMatch(step, manager, step.split('\n')[0]);
