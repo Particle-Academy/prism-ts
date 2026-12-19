@@ -38,9 +38,10 @@ export function isJsonObject(value: unknown): value is JsonObject {
  *   `JSON.stringify` would drop or rewrite without complaint — or any object
  *   that is not plain data: an object whose prototype is neither
  *   `Object.prototype` nor `null`, an array whose prototype is not
- *   `Array.prototype`, or anything with a `toJSON` method, own or inherited.
- *   Such a value encodes as something other than the own keys every check
- *   before the encoder reads, so it is refused rather than sent.
+ *   `Array.prototype`, an object with an accessor (getter or setter)
+ *   property, or anything with a `toJSON` method, own or inherited. Such a
+ *   value can encode as something other than the own data every check before
+ *   the encoder reads, so it is refused rather than sent.
  */
 export function canonicalJson(value: JsonValue): string {
   assertEncodable(value, '$');
@@ -73,6 +74,10 @@ function assertEncodable(value: unknown, path: string): void {
     // Object.entries walks own enumerable string keys in insertion order. The
     // one exception is array-index-like keys ("0", "1", …), which every JS
     // engine hoists to the front; no key in this port's payloads is one.
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+      // An accessor can answer the encoder differently from the checks before it.
+      if (!('value' in descriptor)) throw PrismError.canonicalJsonUnencodable(`${path}.${key}`, undefined);
+    }
     for (const [key, item] of Object.entries(value)) {
       assertEncodable(item, `${path}.${key}`);
     }
