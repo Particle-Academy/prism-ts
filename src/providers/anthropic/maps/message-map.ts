@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../../../json.js';
-import { canonicalJson, isJsonObject } from '../../../json.js';
+import { canonicalJson, canonicalKey, isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import type { AssistantMessage, Message, SystemMessage, ToolResultMessage } from '../../../value-objects/messages/index.js';
 import type { ToolResultValue } from '../../../value-objects/tool-result.js';
@@ -7,8 +7,8 @@ import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
-import { ToolCall } from '../../../value-objects/tool-call.js';
+import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes, refuseUnreadableStoredContentBesideUnusableCalls } from '../../../value-objects/messages/message-attributes.js';
+import { ToolCall, changesANumber, requestArguments } from '../../../value-objects/tool-call.js';
 import { withResultsInCallOrder } from '../../../value-objects/messages/result-order.js';
 import { withWireIds } from '../../../value-objects/messages/wire-ids.js';
 import type { StoredWireIds, UnheldContent } from '../../../value-objects/messages/wire-ids.js';
@@ -74,6 +74,7 @@ export function mapMessages(messages: readonly Message[], options: MessageMapOpt
 export function mapMessagesWithMarks(given: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
   refuseReservedAttributes(given);
   refuseInvalidToolCallIds(given);
+  refuseUnreadableStoredContentBesideUnusableCalls(given, 'content_blocks');
   // Each step's results in call order where the tool name says which call
   // each answers (see withResultsInCallOrder()), then every call and result
   // under its wire ids; the duplicate check below is
@@ -380,19 +381,26 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
  * sent only if the request built answers it (refuseUnansweredStandIns()), as
  * an answered call with unusable arguments is. A stored tool_result is sent
  * as it is, and needs a `tool_use_id` as a tool_use needs an `id`; a server
- * tool use (a type ending in `_tool_use`) needs an `id` too.
+ * tool use (a type ending in `_tool_use`) needs an `id` too, and every use a
+ * string `name`.
  *
  * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `unreplayable_stored_content`
  */
 function replayableToolUse(block: JsonObject): JsonObject {
   // A result block, a server one included, is sent under the id of the use it answers.
   if ((block.type === 'tool_result' || isServerToolResult(block)) && (!isWellFormedId(block.tool_use_id) || block.tool_use_id === '')) throw PrismError.invalidToolCallId();
   // A server tool use is sent under its id, and a server result follows it by that id.
   if (isServerToolUse(block) && (!isWellFormedId(block.id) || block.id === '')) throw PrismError.invalidToolCallId();
+  // A server tool use names the tool it ran: one with no name, an empty name or a name
+  // that is not a string, records no call that can be read back.
+  if (isServerToolUse(block) && (typeof block.name !== 'string' || block.name === '')) throw PrismError.unreplayableStoredContent();
   if (block.type !== 'tool_use') return block;
   // A replayed tool_use is answered under its id, so one whose id is not a
   // non-empty, well-formed string could be neither sent nor paired as stored.
   if (!isWellFormedId(block.id) || block.id === '') throw PrismError.invalidToolCallId();
+  // Nor is one with no name, an empty name or a name that is not a string, a call.
+  if (typeof block.name !== 'string' || block.name === '') throw PrismError.unreplayableStoredContent();
   const stored = new ToolCall('', '', ToolCall.storableArguments(block.input));
   return stored.hasMalformedArguments() ? { ...block, input: {} } : block;
 }
@@ -431,7 +439,7 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
     if (!malformed && input === null) continue;
     const found = unclaimed.findIndex(({ at: place, sent, usable }) => (malformed
       ? !usable && isIdenticalRecord(stored[place]!, toolCall)
-      : usable && sent.id === toolCall.id && sent.name === toolCall.name && sameInput(sent.input, input!)));
+      : usable && sent.id === toolCall.id && sent.name === toolCall.name && sameInput(sent.input, toolCall)));
     if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
   }
   const heldBlocks = new Set(held.values());
@@ -503,7 +511,7 @@ function isServerToolResult(block: JsonObject): boolean {
  */
 function sentInput(toolCall: ToolCall): JsonObject | null {
   try {
-    return toolCall.hasMalformedArguments() ? {} : toolCall.parsedArguments();
+    return toolCall.hasMalformedArguments() ? {} : toolCall[requestArguments]();
   } catch {
     return null;
   }
@@ -536,7 +544,7 @@ function conflictOf(blocks: readonly JsonObject[], toolCalls: readonly ToolCall[
     if (sharing.some((call) => call.hasMalformedArguments()) || new ToolCall('', '', ToolCall.storableArguments(block.input)).hasMalformedArguments()) continue;
     const named = sharing.filter((call) => call.name === block.name);
     if (named.length === 0) return 'name';
-    if (!named.some((call) => sameInput(block.input, sentInput(call) ?? {}))) found = 'arguments';
+    if (!named.some((call) => sameInput(block.input, call))) found = 'arguments';
   }
   return found;
 }
@@ -564,10 +572,28 @@ function sameRawText(stored: unknown, given: unknown): boolean {
   }
 }
 
-/** Whether a stored tool_use input is this call's input, canonically. Input that cannot be encoded never matches. */
-function sameInput(stored: JsonValue | undefined, input: JsonObject): boolean {
+/**
+ * A call's arguments as the object Anthropic takes. Arguments whose text
+ * holds an integer a decoded value cannot carry exactly would go out as
+ * another number, so the call is refused instead.
+ *
+ * @throws PrismError code `unsafe_integer`
+ */
+function anthropicInput(toolCall: ToolCall): JsonObject {
+  if (toolCall[changesANumber]()) throw PrismError.unsafeInteger(toolCall.name);
+
+  return toolCall[requestArguments]();
+}
+
+/**
+ * Whether a stored tool_use input is this call's arguments, by their
+ * canonical key (see canonicalKey()). Input that cannot be encoded, and
+ * arguments that cannot be used, never match.
+ */
+function sameInput(stored: JsonValue | undefined, call: ToolCall): boolean {
+  const own = call.hasMalformedArguments() ? canonicalKey({}) : call.argumentsKey();
   try {
-    return stored !== undefined && canonicalJson(stored) === canonicalJson(input);
+    return stored !== undefined && own !== null && canonicalKey(stored) === own;
   } catch {
     return false;
   }
@@ -681,18 +707,21 @@ function mapAssistantMessage(
     // input; see isIdenticalRecord()), and a block whose input could not be
     // used holds no other call. An appended call whose arguments cannot be
     // used is refused when a stored block anywhere in the request claims its
-    // id (no record of it vouches for it); otherwise it is sent with {}, as
+    // id (no record of it vouches for it; nor can a stored list holding a
+    // value that is not an object, see
+    // refuseUnreadableStoredContentBesideUnusableCalls()); otherwise it is
+    // sent with {}, as
     // with no stored content, and only once answered (see
     // refuseUnansweredStandIns()).
     const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
     for (const [at, toolCall] of message.toolCalls.entries()) {
-      const input = toolCall.parsedArguments();
+      const input = toolCall[requestArguments]();
       const source = sources[at];
       const malformed = source?.hasMalformedArguments() === true;
       const found = unclaimed.findIndex((block) => {
         const record = unusable.get(block);
         if (malformed || record !== undefined) return malformed && record !== undefined && isIdenticalRecord(record, source!);
-        return block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, input);
+        return block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, toolCall);
       });
       if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
       if (source !== undefined && source.hasMalformedArguments() && claimed.has(originals[at]?.id ?? source.id)) {
@@ -743,7 +772,7 @@ function mapAssistantMessage(
       name: toolCall.name,
       // An OBJECT, not a JSON string. The Responses API takes a document nested
       // inside a document; Anthropic takes the arguments themselves.
-      input: toolCall.parsedArguments(),
+      input: anthropicInput(toolCall),
     };
     standIn(block, at);
     content.push(block);

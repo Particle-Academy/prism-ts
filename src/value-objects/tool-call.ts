@@ -1,6 +1,25 @@
 import type { JsonObject, JsonValue } from '../json.js';
-import { canonicalJson, isJsonObject } from '../json.js';
+import { canonicalJson, canonicalKey, canonicalKeyOfText, exactJson, holdsInexactWholeNumber, holdsUnsafeInteger, isJsonObject } from '../json.js';
 import { PrismError } from '../errors.js';
+
+/**
+ * The arguments a request is built from: decoded, but never handed to a tool
+ * (an integer they hold may not be exact here; see ToolCall.parsedArguments()).
+ * Package-internal: not exported from the package.
+ */
+export const requestArguments: unique symbol = Symbol('requestArguments');
+
+/**
+ * The arguments as JSON text for a request field that carries text, each
+ * number exactly as given (see exactJson()). Package-internal.
+ */
+export const requestArgumentsText: unique symbol = Symbol('requestArgumentsText');
+
+/**
+ * Whether sending these arguments as a decoded value would change a number
+ * they hold. Package-internal.
+ */
+export const changesANumber: unique symbol = Symbol('changesANumber');
 
 /**
  * A tool call's arguments arrive either already decoded, or as the raw JSON
@@ -22,6 +41,15 @@ export class ToolCall {
 
   readonly reasoningSummary: JsonValue[] | null;
 
+  /**
+   * The item id the provider gave the call (an OpenAI Responses
+   * function_call's `id`), or null when it gave none. A request sends an item
+   * id for the call only from this field. When it is not given, a call whose
+   * id differs from its result id takes that id as its item id, and any other
+   * call has none.
+   */
+  readonly providerItemId: string | null;
+
   constructor(
     id: string,
     name: string,
@@ -29,6 +57,7 @@ export class ToolCall {
     resultId: string | null = null,
     reasoningId: string | null = null,
     reasoningSummary: JsonValue[] | null = null,
+    providerItemId?: string | null,
   ) {
     // `arguments` cannot be a constructor parameter name — class bodies are
     // always strict mode, where `arguments` is not a legal binding — so the
@@ -39,30 +68,70 @@ export class ToolCall {
     this.resultId = resultId;
     this.reasoningId = reasoningId;
     this.reasoningSummary = reasoningSummary;
+    this.providerItemId = providerItemId !== undefined ? providerItemId : resultId !== null && id !== resultId ? id : null;
   }
 
   /**
    * The arguments as an object.
    *
-   * An empty string and the string `'0'` both decode to `{}` — the reference
-   * short-circuits on falsiness before it ever calls its JSON decoder, and both
-   * of those are falsy there. A JSON `null` and an empty list also mean none
-   * were given. Anything else that is not a map of named values is refused
-   * rather than read as no arguments, so a tool is never run on an empty object
-   * the model did not send.
+   * Usable arguments are a JSON object, or the empty string (no arguments, the
+   * same as {}). Anything else is refused as malformed, never read as no
+   * arguments: absent or null arguments, `0`, `null`, an empty list, text
+   * naming any value that is not an object, text that is not JSON, and a
+   * number with no finite value. A tool is never run on an empty object the
+   * model did not send.
+   *
+   * These are the arguments a tool runs on, so they never carry a changed
+   * number: arguments holding an integer this language cannot carry exactly
+   * (a literal whose double is another value; a decoded number outside the
+   * safe integer range) are refused.
    *
    * @throws PrismError code `malformed_tool_call_arguments`
+   * @throws PrismError code `unsafe_integer`
    */
   parsedArguments(): JsonObject {
-    if (this.arguments === '' || this.arguments === '0') {
+    const decoded = this.#decoded();
+    if (typeof this.arguments === 'string' ? holdsInexactWholeNumber(this.#text(this.arguments)) : holdsUnsafeInteger(this.arguments)) {
+      throw PrismError.unsafeInteger(this.name);
+    }
+
+    return decoded;
+  }
+
+  [requestArguments](): JsonObject {
+    return this.#decoded();
+  }
+
+  [requestArgumentsText](): string {
+    const decoded = this.#decoded();
+    if (typeof this.arguments === 'string' && Object.keys(decoded).length > 0) {
+      const text = exactJson(this.#text(this.arguments));
+      if (text !== null) return text;
+    }
+
+    return canonicalJson(decoded);
+  }
+
+  [changesANumber](): boolean {
+    return typeof this.arguments === 'string' && holdsInexactWholeNumber(this.#text(this.arguments));
+  }
+
+  /** The text as decoded: as given, or with raw control characters escaped where only that decodes. */
+  #text(text: string): string {
+    try {
+      JSON.parse(text);
+      return text;
+    } catch {
+      return escapeControlCharactersInStrings(text);
+    }
+  }
+
+  #decoded(): JsonObject {
+    if (this.arguments === '') {
       return {};
     }
 
     const decoded: unknown = typeof this.arguments === 'string' ? this.#decode(this.arguments) : this.arguments;
-
-    if (decoded === null || (Array.isArray(decoded) && decoded.length === 0)) {
-      return {};
-    }
 
     // Integer-like keys are refused because the reference binds them to a
     // handler by position, and all three languages classify a call the same way.
@@ -86,7 +155,9 @@ export class ToolCall {
    */
   static storableArguments(value: unknown): ToolCallArguments {
     if (typeof value === 'string' || isJsonObject(value)) return value;
-    if (value === null || value === undefined) return '';
+    // No arguments field, or null: no arguments were given, which is not
+    // the same as none (""): unusable.
+    if (value === null || value === undefined) return UNUSABLE_ARGUMENTS_RECORD;
     if (Array.isArray(value) && value.length === 0) return '[]';
 
     return JSON.stringify([value]);
@@ -109,7 +180,7 @@ export class ToolCall {
    * value encoded, and `{}` for no arguments or unusable ones.
    */
   replayableArgumentsText(): string {
-    if (typeof this.arguments === 'string' && !this.hasMalformedArguments() && Object.keys(this.parsedArguments()).length > 0) {
+    if (typeof this.arguments === 'string' && !this.hasMalformedArguments() && Object.keys(this.#decoded()).length > 0) {
       try {
         JSON.parse(this.arguments);
 
@@ -119,13 +190,43 @@ export class ToolCall {
       }
     }
 
-    return canonicalJson(this.withoutMalformedArguments().parsedArguments());
+    return canonicalJson(this.hasMalformedArguments() ? {} : this.#decoded());
   }
 
-  /** Whether `parsedArguments()` would refuse these arguments. */
+  /**
+   * The canonical comparison key of these arguments (see canonicalKey()), or
+   * null when they cannot be used. Read from the text as given where it is
+   * JSON naming values, so every number keeps its literal; otherwise from the
+   * arguments as parsed (no arguments are {}).
+   */
+  argumentsKey(): string | null {
+    let parsed: JsonObject;
+    try {
+      parsed = this.#decoded();
+    } catch {
+      return null;
+    }
+    if (typeof this.arguments === 'string') {
+      try {
+        const decoded: unknown = JSON.parse(this.arguments);
+        if (isJsonObject(decoded)) return canonicalKeyOfText(this.arguments);
+      } catch (error) {
+        // A value with no key (see canonicalKey()) equals nothing.
+        if (error instanceof PrismError) return null;
+        // Readable only after repair: keyed as parsed.
+      }
+    }
+    try {
+      return canonicalKey(parsed);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Whether `parsedArguments()` would refuse these arguments as malformed. */
   hasMalformedArguments(): boolean {
     try {
-      this.parsedArguments();
+      this.#decoded();
 
       return false;
     } catch (error) {
@@ -143,7 +244,7 @@ export class ToolCall {
       return this;
     }
 
-    return new ToolCall(this.id, this.name, {}, this.resultId, this.reasoningId, this.reasoningSummary);
+    return new ToolCall(this.id, this.name, {}, this.resultId, this.reasoningId, this.reasoningSummary, this.providerItemId);
   }
 
   #decode(text: string): unknown {
@@ -182,6 +283,7 @@ export class ToolCall {
       result_id: this.resultId,
       reasoning_id: this.reasoningId,
       reasoning_summary: this.reasoningSummary,
+      provider_item_id: this.providerItemId,
     };
   }
 
@@ -196,6 +298,9 @@ export class ToolCall {
       typeof object.result_id === 'string' ? object.result_id : null,
       typeof object.reasoning_id === 'string' ? object.reasoning_id : null,
       Array.isArray(object.reasoning_summary) ? object.reasoning_summary : null,
+      // A record written before the field existed has no key: its item id is
+      // read from its id and result id (see providerItemId).
+      Object.hasOwn(object, 'provider_item_id') ? (typeof object.provider_item_id === 'string' && object.provider_item_id !== '' ? object.provider_item_id : null) : undefined,
     );
   }
 }

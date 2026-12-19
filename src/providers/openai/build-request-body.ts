@@ -30,7 +30,9 @@ export function buildRequestBody(request: TextRequest): JsonObject {
   const promptCache = { prompt_cache_key: promptCacheKey(request), prompt_cache_retention: promptCacheRetention(request) };
   const body: JsonObject = {
     model: request.model(),
-    input: mapMessages(request.messages(), request.systemPrompts()),
+    // Results that open a request continuing a stored response answer calls
+    // of that response, which the body does not carry (see withWireIds()).
+    input: mapMessages(request.messages(), request.systemPrompts(), { continuesResponse: continuesResponse(request.providerOptions('previous_response_id')) }),
     max_output_tokens: request.maxTokens(),
   };
 
@@ -83,4 +85,9 @@ export function buildTools(request: TextRequest): JsonValue[] {
     ...providerTools.map((providerTool): JsonObject => ({ type: providerTool.type, ...providerToolOptions(providerTool, ['type']) })),
     ...tools,
   ];
+}
+
+/** Whether a previous_response_id names a stored response: a non-empty string. */
+function continuesResponse(id: unknown): boolean {
+  return typeof id === 'string' && id !== '';
 }

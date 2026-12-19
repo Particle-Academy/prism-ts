@@ -1,4 +1,5 @@
-import { isJsonObject, type JsonObject } from '../../json.js';
+import { canonicalKeyOfText, isJsonObject, type JsonObject } from '../../json.js';
+import { PrismError } from '../../errors.js';
 import { finishReasonFromValue, FinishReason } from '../../enums.js';
 import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
@@ -71,11 +72,15 @@ function toolCallEvent(payload: JsonObject): StreamEvent | null {
     return null;
   }
 
-  // The call is its call_id, and the event carries its item id: each one the
-  // provider did not send (or sent empty) is a fresh one.
+  // As on a complete response: the call's id is its item id (its call_id
+  // when the provider gave none), and it is answered under its call_id, a
+  // fresh one when the provider sent none. The event carries the item id.
+  const callId = resolveToolCallId(readString(item.call_id), 'openai');
+  const itemId = readString(item.id) || readString(payload.item_id) || null;
+
   return new ToolCallEvent(
-    new ToolCall(resolveToolCallId(readString(item.call_id), 'openai'), readString(item.name), ToolCall.storableArguments(item.arguments)),
-    resolveToolCallId(readString(payload.item_id) || readString(item.id), 'openai'),
+    new ToolCall(itemId ?? callId, readString(item.name), ToolCall.storableArguments(item.arguments), callId, null, null, itemId),
+    itemId ?? callId,
   );
 }
 
@@ -119,4 +124,81 @@ function readString(value: unknown): string {
 
 function readNumber(value: unknown): number {
   return typeof value === 'number' ? value : 0;
+}
+
+/**
+ * The parts of each streamed function call, checked against each other as
+ * they arrive: the item an output_item.added opens, its argument deltas, and
+ * the item its output_item.done closes. A call whose parts disagree is
+ * refused before it is handed on: other arguments (or none) where its deltas
+ * or its added item carried some, or deltas of two calls interleaved, as
+ * malformed arguments; another name, id, call_id or type, as stored content.
+ */
+export class ResponsesStreamCalls {
+  readonly #open = new Map<string, { item: JsonObject; deltas: string; hadDeltas: boolean }>();
+
+  /** The call whose argument deltas are arriving, until its arguments are done. */
+  #arguments: string | null = null;
+
+  /** The refusal this payload makes, or null. */
+  check(payload: JsonObject): PrismError | null {
+    const type = readString(payload.type);
+    const key = keyOf(payload);
+
+    if (type === 'response.output_item.added') {
+      const item = readObject(payload.item);
+      if (item !== null && item.type === 'function_call') this.#open.set(key, { item, deltas: '', hadDeltas: false });
+      return null;
+    }
+
+    if (type === 'response.function_call_arguments.delta') {
+      const open = this.#open.get(key);
+      if (open === undefined) return null;
+      if (this.#arguments !== null && this.#arguments !== key) return PrismError.malformedToolCallArguments(readString(open.item.name));
+      this.#arguments = key;
+      open.deltas += readString(payload.delta);
+      open.hadDeltas = true;
+      return null;
+    }
+
+    if (type === 'response.function_call_arguments.done') {
+      if (this.#arguments === key) this.#arguments = null;
+      return null;
+    }
+
+    if (type !== 'response.output_item.done') return null;
+
+    const open = this.#open.get(key);
+    if (open === undefined) return null;
+    this.#open.delete(key);
+    if (this.#arguments === key) this.#arguments = null;
+    const done = readObject(payload.item);
+    if (done === null || done.type !== 'function_call') return PrismError.unreplayableStoredContent();
+    for (const field of ['id', 'call_id', 'name']) {
+      const added = open.item[field];
+      if (typeof added === 'string' && added !== '' && done[field] !== added) return PrismError.unreplayableStoredContent();
+    }
+    const stated = open.hadDeltas ? open.deltas : readString(open.item.arguments);
+    if (stated === '') return null;
+    if (typeof done.arguments !== 'string' || !sameArguments(done.arguments, stated)) return PrismError.malformedToolCallArguments(readString(done.name));
+
+    return null;
+  }
+}
+
+/** A streamed call's key: its output index, else its item id. */
+function keyOf(payload: JsonObject): string {
+  if (typeof payload.output_index === 'number') return `#${payload.output_index}`;
+
+  return `id:${readString(payload.item_id) || readString(readObject(payload.item)?.id)}`;
+}
+
+function sameArguments(left: string, right: string): boolean {
+  if (left === right) return true;
+  try {
+    const key = canonicalKeyOfText(left);
+    return key !== null && key === canonicalKeyOfText(right);
+  } catch {
+    return false;
+  }
 }

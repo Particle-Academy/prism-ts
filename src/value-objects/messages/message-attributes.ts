@@ -165,3 +165,36 @@ export function refuseAmbiguousStoredContent(objects: readonly JsonObject[]): vo
     if (object.type === 'message' && 'role' in object && object.role !== 'assistant') throw PrismError.unreplayableStoredContent();
   }
 }
+
+/**
+ * Refuses a request whose stored provider content (`key`: Anthropic
+ * `content_blocks`, OpenAI `output_items`) holds, in any assistant message, a
+ * value that is not an object, when the request also answers a call whose
+ * arguments cannot be used. Such a call is sent with no arguments only where
+ * no stored record could vouch for other ones; a stored list that cannot be
+ * read is no proof of that, so the call cannot be sent as it would be.
+ *
+ * @throws PrismError code `unreplayable_stored_content`
+ */
+export function refuseUnreadableStoredContentBesideUnusableCalls(messages: readonly Message[], key: 'content_blocks' | 'output_items'): void {
+  const unreadable = messages.some((message) => {
+    if (message.type !== 'assistant') return false;
+    const stored = message.additionalContent[key];
+    return Array.isArray(stored) && stored.some((entry) => entry === null || typeof entry !== 'object' || Array.isArray(entry));
+  });
+  if (!unreadable) return;
+  const answered = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'tool_result') continue;
+    for (const result of message.toolResults) {
+      answered.add(result.toolCallId);
+      if (result.toolCallResultId !== null) answered.add(result.toolCallResultId);
+    }
+  }
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    for (const call of message.toolCalls) {
+      if (call.hasMalformedArguments() && (answered.has(call.id) || (call.resultId !== null && answered.has(call.resultId)))) throw PrismError.unreplayableStoredContent();
+    }
+  }
+}

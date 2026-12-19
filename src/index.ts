@@ -68,7 +68,7 @@ export { mapToolChoice } from './providers/openai/maps/tool-choice-map.js';
 export { lastOutputItem, mapFinishReason, mapFinishReasonFromOutput } from './providers/openai/maps/finish-reason-map.js';
 export { parseRateLimits } from './providers/openai/rate-limits.js';
 
-export { canonicalJson, getByPath, isJsonObject } from './json.js';
+export { canonicalJson, canonicalKey, canonicalKeyOfText, getByPath, isJsonObject } from './json.js';
 export type { JsonObject, JsonPrimitive, JsonValue } from './json.js';
 
 export { fetchTransport } from './http/transport.js';

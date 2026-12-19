@@ -1,3 +1,4 @@
+import { checkedAtReceipt } from '../streaming/receipt.js';
 import type { JsonObject } from '../json.js';
 import { PrismError } from '../errors.js';
 import type { ToolChoice } from '../enums.js';
@@ -278,7 +279,8 @@ export class TextPendingRequest {
     // body is built (a stream's on its first iteration), each tool result once.
     request.reportCacheMarksTo(this.cacheMarkReport());
 
-    return this.provider().stream(request);
+    // Each received tool call is checked before it is handed on (see checkedAtReceipt()).
+    return checkedAtReceipt(this.provider().stream(request));
   }
 
   async asText(callback?: TextResponseCallback): Promise<TextResponse> {

@@ -58,7 +58,7 @@ import type { StreamEvent } from '../../streaming/events.js';
 import { sseData } from '../../streaming/sse.js';
 import { ErrorEvent } from '../../streaming/events.js';
 import { failureAwareSse, StreamFailureUsageTracker } from '../../streaming/failure-usage.js';
-import { mapStreamEvent } from './stream-events.js';
+import { mapStreamEvent, ResponsesStreamCalls } from './stream-events.js';
 import type { TextRequest } from '../../text/request.js';
 import type { TextResponse } from '../../text/response.js';
 import { Provider } from '../provider.js';
@@ -220,6 +220,7 @@ export class OpenAI extends Provider {
     }
 
     const failure = new StreamFailureUsageTracker('openai');
+    const calls = new ResponsesStreamCalls();
     for await (const payload of failureAwareSse(sseData(response.chunks), () => failure.snapshot())) {
       if (payload instanceof ErrorEvent) { yield payload; continue; }
       const parsed = parsePayload(payload);
@@ -228,6 +229,11 @@ export class OpenAI extends Provider {
         break;
       }
       failure.record(parsed);
+      const refusal = calls.check(parsed);
+      if (refusal !== null) {
+        yield new ErrorEvent(refusal.code, refusal.message, undefined, undefined, false, failure.snapshot());
+        return;
+      }
       const event = mapStreamEvent(parsed, failure.snapshot());
 
       if (event !== null) {

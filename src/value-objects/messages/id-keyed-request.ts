@@ -31,6 +31,7 @@ import type { WireIdForm } from './wire-ids.js';
  * @throws PrismError code `reserved_message_attribute`
  * @throws PrismError code `malformed_tool_call_arguments`
  * @throws PrismError code `duplicate_tool_call_id`
+ * @throws PrismError code `unreplayable_stored_content`
  */
 export function buildIdKeyedMessages(
   given: readonly Message[],
@@ -45,7 +46,8 @@ export function buildIdKeyedMessages(
   // each answers (see withResultsInCallOrder()), then every call and result
   // under its wire ids, renamed in `form`; a request with no repeats is the
   // same messages.
-  const messages = withWireIds(withResultsInCallOrder(given), { form });
+  const unanswered = { found: false };
+  const messages = withWireIds(withResultsInCallOrder(given), { form, unanswered });
   const built: JsonObject[] = systemPrompts.flatMap(mapMessage);
   const standIns: { message: JsonObject; call: JsonObject; source: Message & { type: 'assistant' }; at: number }[] = [];
 
@@ -70,6 +72,9 @@ export function buildIdKeyedMessages(
   }
 
   refuseRepeatedIds(built);
+  // A call no result answers, or a result that names no call: the turn is
+  // not complete, so it cannot be sent.
+  if (unanswered.found) throw PrismError.unreplayableStoredContent();
 
   return built;
 }

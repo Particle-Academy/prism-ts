@@ -7,8 +7,8 @@ import type { ToolResult, ToolResultValue } from '../../../value-objects/tool-re
 import { mapDocument, mapImage } from './media-map.js';
 import { replayableItems } from '../replay.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
-import { ToolCall as ToolCallValue } from '../../../value-objects/tool-call.js';
+import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes, refuseUnreadableStoredContentBesideUnusableCalls } from '../../../value-objects/messages/message-attributes.js';
+import { ToolCall as ToolCallValue, requestArgumentsText } from '../../../value-objects/tool-call.js';
 import { withResultsInCallOrder } from '../../../value-objects/messages/result-order.js';
 import { wireIdOf, withWireIds } from '../../../value-objects/messages/wire-ids.js';
 import type { StoredWireIds } from '../../../value-objects/messages/wire-ids.js';
@@ -38,19 +38,21 @@ import type { StoredWireIds } from '../../../value-objects/messages/wire-ids.js'
 export function mapMessages(
   given: readonly Message[],
   systemPrompts: readonly SystemMessage[] = [],
+  options: { continuesResponse?: boolean } = {},
 ): JsonValue[] {
   refuseNonSystemPrompts(systemPrompts);
   refuseReservedAttributes(given);
   refuseInvalidToolCallIds(given, { resultIds: true });
+  refuseUnreadableStoredContentBesideUnusableCalls(given, 'output_items');
   // Each step's results in call order where the tool name says which call
   // each answers (see withResultsInCallOrder()), then every call and result
   // under its wire ids; the checks below are the
   // backstop, and a request with no repeats is the same messages.
-  const unanswered = { found: false };
+  const unanswered: { found: boolean; repeated?: boolean } = { found: false };
   // The call_ids stored function_calls anywhere in the request claim, and
   // each message's calls as given, by the message they were sent as.
   const claimed = claimedCallIds(given);
-  const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true, reasoningIds: true, unanswered });
+  const messages = withWireIds(withResultsInCallOrder(given), { resultIds: true, stored: storedWireIds, runs: true, reasoningIds: true, unanswered, continuesResponse: options.continuesResponse === true });
   const originals = new Map<Message, readonly ToolCall[]>();
   messages.forEach((message, index) => { const before = given[index]; if (message.type === 'assistant' && before?.type === 'assistant') originals.set(message, before.toolCalls); });
   refuseSharedToolCallIds(messages);
@@ -98,6 +100,9 @@ export function mapMessages(
   }
 
   for (const { item, toolResult, step } of outputs) item.call_id = resolveResultCallId(toolResult, step);
+  // Leading results continuing a stored response under one call_id: the
+  // continuation is not complete as given (see withWireIds()).
+  if (unanswered.repeated === true) throw PrismError.unreplayableStoredContent();
   refuseDuplicateCallIds(items);
   replayMalformedOnlyWhenAnswered(items, emitted, outputs.map(({ item }) => item));
   // A stored function_call no call holds and no result answers: a call the
@@ -271,16 +276,13 @@ function isSameCall(item: JsonObject, toolCall: ToolCall, storedMalformed: ToolC
     return item.name === toolCall.name && text !== null && text === rawText(toolCall.arguments);
   }
   if (item.name !== toolCall.name) return false;
-  const expected = canonicalJson(toolCall.parsedArguments());
-  try {
-    if (typeof item.arguments !== 'string') return false;
-    return canonicalJson(new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).parsedArguments()) === expected;
-  } catch {
-    return false;
-  }
+  // By the canonical key of each (see canonicalKey()).
+  const expected = toolCall.argumentsKey();
+  if (typeof item.arguments !== 'string' || expected === null) return false;
+  return new ToolCallValue('', '', ToolCallValue.storableArguments(item.arguments)).argumentsKey() === expected;
 }
 
-function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[], originals: readonly ToolCall[], claimed: ReadonlySet<string>): void {
+function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emitted: Emitted[], originals: readonly ToolCall[], claimed: { callIds: ReadonlySet<string>; itemIds: ReadonlySet<string> }): void {
   const replay = message.additionalContent.output_items;
   if (Array.isArray(replay) && replay.length > 0) {
     const { replayed, malformedStored, held, unclaimed } = readStoredCalls(replay, message.toolCalls);
@@ -292,10 +294,13 @@ function mapAssistantMessage(message: AssistantMessage, items: JsonValue[], emit
       if (held.has(at)) continue;
       // Appended after what the provider stored: with arguments that cannot
       // be used, refused when a stored function_call anywhere in the request
-      // claims its call_id (no record of it vouches for it); otherwise sent
+      // claims its call_id or its item id (no record of it vouches for it;
+      // nor can a stored list holding a value that is not an object, see
+      // refuseUnreadableStoredContentBesideUnusableCalls()); otherwise sent
       // with "{}", as with no stored items, and only once answered.
       const original = originals[at] ?? toolCall;
-      if (toolCall.hasMalformedArguments() && claimed.has(callIdOf(original))) {
+      const isClaimed = claimed.callIds.has(callIdOf(original)) || (original.providerItemId !== null && claimed.itemIds.has(original.providerItemId));
+      if (toolCall.hasMalformedArguments() && isClaimed) {
         toolCall.parsedArguments();
         throw PrismError.malformedToolCallArguments(toolCall.name);
       }
@@ -390,13 +395,18 @@ function storedWireIds(message: AssistantMessage): StoredWireIds | null {
 
 /**
  * Whether stored function_calls holding no call restate a call of their
- * message under its call_id without being it (see StoredWireIds.conflict):
- * `name` when no call sent under that call_id has the item's name, else
- * `arguments` when none of those with its name has its arguments. Where the
- * item's arguments or such a call's cannot be used, nothing is compared and
- * the item is left to the malformed-argument checks.
+ * message without being it (see StoredWireIds.conflict): `identity` when the
+ * item's id is a call's item id and its call_id is not that call's call_id
+ * (whatever the arguments); else, under a call's call_id, `name` when no
+ * call sent under that call_id has the item's name, else `arguments` when
+ * none of those with its name has its arguments. Where the item's arguments
+ * or such a call's cannot be used, those two compare nothing and the item is
+ * left to the malformed-argument checks.
  */
-function conflictOf(items: readonly JsonObject[], toolCalls: readonly ToolCall[], malformedStored: ReadonlyMap<JsonObject, ToolCall>): 'name' | 'arguments' | null {
+function conflictOf(items: readonly JsonObject[], toolCalls: readonly ToolCall[], malformedStored: ReadonlyMap<JsonObject, ToolCall>): 'name' | 'identity' | 'arguments' | null {
+  for (const item of items) {
+    if (typeof item.id === 'string' && item.id !== '' && toolCalls.some((call) => call.providerItemId !== null && call.providerItemId === item.id && callIdOf(call) !== item.call_id)) return 'identity';
+  }
   let found: 'arguments' | null = null;
   for (const item of items) {
     const sharing = toolCalls.filter((call) => callIdOf(call) === item.call_id);
@@ -408,14 +418,21 @@ function conflictOf(items: readonly JsonObject[], toolCalls: readonly ToolCall[]
   return found;
 }
 
-/** The call_ids the stored function_calls of every assistant message claim, as given. */
-function claimedCallIds(messages: readonly Message[]): Set<string> {
-  const claimed = new Set<string>();
+/**
+ * What the stored function_calls of every assistant message claim, as given:
+ * their call_ids and their item ids.
+ */
+function claimedCallIds(messages: readonly Message[]): { callIds: Set<string>; itemIds: Set<string> } {
+  const claimed = { callIds: new Set<string>(), itemIds: new Set<string>() };
   for (const message of messages) {
     if (message.type !== 'assistant') continue;
     const items = message.additionalContent.output_items;
     if (!Array.isArray(items)) continue;
-    for (const item of items) if (isJsonObject(item) && item.type === 'function_call' && typeof item.call_id === 'string') claimed.add(item.call_id);
+    for (const item of items) {
+      if (!isJsonObject(item) || item.type !== 'function_call') continue;
+      if (typeof item.call_id === 'string') claimed.callIds.add(item.call_id);
+      if (typeof item.id === 'string' && item.id !== '') claimed.itemIds.add(item.id);
+    }
   }
   return claimed;
 }
@@ -454,6 +471,9 @@ function readStoredCalls(replay: readonly JsonValue[], toolCalls: readonly ToolC
     // rather than guessed at. So is a string item id holding a lone surrogate.
     if (!isWellFormedId(item.call_id) || item.call_id === '') throw PrismError.invalidToolCallId();
     if (typeof item.id === 'string' && !isWellFormedId(item.id)) throw PrismError.invalidToolCallId();
+    // One with no name, or a name that is not a string, records no call that
+    // can be read back.
+    if (typeof item.name !== 'string' || item.name === '') throw PrismError.unreplayableStoredContent();
     const { id, ...rest } = item;
     const malformed = malformedCall(item.name, item.arguments);
     const out: JsonObject = {
@@ -503,13 +523,13 @@ function readStoredCalls(replay: readonly JsonValue[], toolCalls: readonly ToolC
  */
 function functionCallItem(toolCall: ToolCall): JsonObject {
   return {
-    ...(toolCall.resultId !== null && toolCall.id !== '' ? { id: toolCall.id } : {}),
+    ...(toolCall.providerItemId !== null && toolCall.providerItemId !== '' ? { id: toolCall.providerItemId } : {}),
     call_id: callIdOf(toolCall),
     type: 'function_call',
     name: toolCall.name,
     // Arguments that cannot be parsed go out as {} once answered; otherwise
     // the request is refused (replayMalformedOnlyWhenAnswered()).
-    arguments: toolCall.hasMalformedArguments() ? '{}' : canonicalJson(toolCall.parsedArguments()),
+    arguments: toolCall.hasMalformedArguments() ? '{}' : toolCall[requestArgumentsText](),
   };
 }
 

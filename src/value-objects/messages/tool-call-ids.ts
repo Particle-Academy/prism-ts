@@ -48,3 +48,21 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 export function isWellFormedId(value: unknown): value is string {
   return typeof value === 'string' && !LONE_SURROGATE.test(value);
 }
+
+/**
+ * Refuses one received response whose tool calls repeat an id: the model's
+ * call id (on Responses the call_id, the result id; elsewhere the id). Two
+ * calls the model sent under one id cannot each be answered by it, so none of
+ * them is handed on to run. Renaming repeated ids is for replaying stored
+ * history across steps only; it never makes a fresh response runnable.
+ *
+ * @throws PrismError code `duplicate_tool_call_id`
+ */
+export function refuseRepeatedReceivedIds(calls: readonly { id: string; resultId: string | null }[]): void {
+  const seen = new Set<string>();
+  for (const call of calls) {
+    const id = call.resultId ?? call.id;
+    if (seen.has(id)) throw PrismError.duplicateToolCallId();
+    seen.add(id);
+  }
+}

@@ -1,3 +1,4 @@
+import { refuseRepeatedReceivedIds } from '../../../value-objects/messages/tool-call-ids.js';
 import type { JsonObject } from '../../../json.js';
 import { isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
@@ -49,6 +50,10 @@ export function parseChatTextResponse(
   }
 
   const finishReason = mapChatFinishReason(firstChoice(data).finish_reason);
+
+  // Calls the model sent under one id are refused before anything else is
+  // said about them, the tool loop this port does not run included.
+  refuseRepeatedReceivedIds(mapToolCalls(message));
 
   if (finishReason === FinishReason.ToolCalls) {
     throw PrismError.toolLoopNotSupported();

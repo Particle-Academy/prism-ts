@@ -71,6 +71,8 @@ export type PrismErrorCode =
   | 'cache_breakpoint_conflict'
   /** The response finished on tool calls; the tool-execution loop is not ported. */
   | 'tool_loop_not_supported'
+  /** A tool call's arguments hold an integer this language cannot carry exactly; the call is never handed on with a changed number. */
+  | 'unsafe_integer'
   /** A value handed to the canonical encoder cannot survive a JSON round trip. */
   | 'canonical_json_unencodable'
   /** A structured request reached `toRequest()` with no schema set. */
@@ -370,6 +372,13 @@ export class PrismError extends Error {
     return new PrismError(
       'tool_loop_not_supported',
       'The response finished on tool calls. This port maps requests and parses text responses; it does not run the tool-execution loop.',
+    );
+  }
+
+  static unsafeInteger(toolName: string): PrismError {
+    return new PrismError(
+      'unsafe_integer',
+      `The arguments of the tool call "${toolName}" hold an integer that cannot be carried exactly here; the call is refused rather than handed on with a changed number.`,
     );
   }
 

@@ -1,4 +1,5 @@
-import { isJsonObject, type JsonObject } from '../../json.js';
+import { canonicalJson, canonicalKey, canonicalKeyOfText, isJsonObject, type JsonObject } from '../../json.js';
+import { PrismError } from '../../errors.js';
 import { readNullableNumber } from '../../internal/filters.js';
 import { FinishReason } from '../../enums.js';
 import { ToolCall } from '../../value-objects/tool-call.js';
@@ -49,7 +50,13 @@ export class AnthropicStreamMapper {
   #finalUsageReported = false;
 
   /** Accumulated text and tool JSON, per content-block index. */
-  readonly #blocks = new Map<number, { type: string; text: string; id: string; name: string }>();
+  readonly #blocks = new Map<number, { type: string; text: string; id: string; name: string; input: JsonObject | null; deltas: boolean }>();
+
+  /** The tool block whose argument deltas are arriving, until it stops. */
+  #argumentsOf: number | null = null;
+
+  /** Set once a received call is refused: the stream ends there. */
+  #refused = false;
 
   /**
    * Zero or one event for this payload.
@@ -59,6 +66,7 @@ export class AnthropicStreamMapper {
    */
   map(payload: JsonObject): StreamEvent | null {
     this.#failure.record(payload);
+    if (this.#refused) return null;
     switch (readString(payload.type)) {
       case 'message_start':
         return this.#messageStart(payload);
@@ -146,11 +154,15 @@ export class AnthropicStreamMapper {
     const block = readObject(payload.content_block);
     const type = readString(block?.type);
 
+    const input = readObject(block?.input);
     this.#blocks.set(index, {
       type,
       text: '',
       id: readString(block?.id),
       name: readString(block?.name),
+      // Input the start already carries, when it is not the empty object.
+      input: input !== null && Object.keys(input).length > 0 ? input : null,
+      deltas: false,
     });
 
     // A text block opening is worth announcing; a tool block opening is not,
@@ -178,6 +190,11 @@ export class AnthropicStreamMapper {
     }
 
     if (readString(delta.type) === 'input_json_delta') {
+      // One call's arguments arrive before the next call's start arriving:
+      // deltas of two calls interleaved cannot be told apart for certain.
+      if (this.#argumentsOf !== null && this.#argumentsOf !== index) return this.#refuse(PrismError.malformedToolCallArguments(block.name));
+      this.#argumentsOf = index;
+      block.deltas = true;
       block.text = ToolCall.appendArgumentFragment(block.text, delta.partial_json);
     }
 
@@ -192,6 +209,14 @@ export class AnthropicStreamMapper {
     }
 
     this.#blocks.delete(readNumber(payload.index));
+    if (this.#argumentsOf === readNumber(payload.index)) this.#argumentsOf = null;
+
+    if (block.type !== 'text' && block.input !== null) {
+      // Arguments the start carried stand unless deltas say otherwise; deltas
+      // that state other arguments contradict the start.
+      if (!block.deltas) block.text = canonicalJson(block.input);
+      else if (canonicalKeyOfTextOrNull(block.text) !== canonicalKeyOrNull(block.input)) return this.#refuse(PrismError.malformedToolCallArguments(block.name));
+    }
 
     // Truthful because it was accumulated. Anthropic's `content_block_stop`
     // carries no text of its own, so emitting a complete event without the
@@ -199,6 +224,15 @@ export class AnthropicStreamMapper {
     return block.type === 'text'
       ? new TextCompleteEvent(block.text, this.#messageId)
       : new ToolCallEvent(new ToolCall(resolveToolCallId(block.id, 'anthropic'), block.name, block.text), this.#messageId);
+  }
+
+  /** Ends the stream with a refusal: nothing after it is mapped. */
+  #refuse(error: PrismError): StreamEvent {
+    this.#failed = true;
+    this.#refused = true;
+    this.#blocks.clear();
+
+    return new ErrorEvent(error.code, error.message, undefined, undefined, false, this.failureUsage());
   }
 
   #messageDelta(payload: JsonObject): void {
@@ -257,4 +291,20 @@ function readString(value: unknown): string {
 
 function readNumber(value: unknown): number {
   return typeof value === 'number' ? value : 0;
+}
+
+function canonicalKeyOrNull(value: JsonObject): string | null {
+  try {
+    return canonicalKey(value);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalKeyOfTextOrNull(text: string): string | null {
+  try {
+    return canonicalKeyOfText(text);
+  } catch {
+    return null;
+  }
 }

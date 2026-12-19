@@ -1,3 +1,4 @@
+import { refuseRepeatedReceivedIds } from '../../value-objects/messages/tool-call-ids.js';
 import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
@@ -50,6 +51,10 @@ export function parseTextResponse(
 ): TextResponse {
   const data = validateResponse(rawBody);
   const finishReason = mapFinishReason(data);
+
+  // Calls the model sent under one id are refused before anything else is
+  // said about them, the tool loop this port does not run included.
+  refuseRepeatedReceivedIds(mapToolCalls(readArray(data.output)));
 
   if (finishReason === FinishReason.ToolCalls) {
     throw PrismError.toolLoopNotSupported();
@@ -151,17 +156,16 @@ function mapToolCalls(output: readonly JsonValue[]): ToolCall[] {
   return output
     .filter(isJsonObject)
     .filter((item) => item.type === 'function_call')
-    .map(
-      (item) =>
-        new ToolCall(
-          // The item id, and the call_id the call is answered under: each one
-          // the provider did not send (or sent empty) is a fresh one.
-          resolveToolCallId(readString(item.id, ''), 'openai'),
-          readString(item.name, ''),
-          ToolCall.storableArguments(item.arguments),
-          resolveToolCallId(typeof item.call_id === 'string' ? item.call_id : '', 'openai'),
-        ),
-    );
+    .map((item) => {
+      // The call_id the call is answered under: a fresh one when the provider
+      // sent none (or one that is empty or not text). The call's id is its
+      // item id, or its call_id when the provider gave no item id; no item id
+      // is made up for it.
+      const callId = resolveToolCallId(typeof item.call_id === 'string' ? item.call_id : '', 'openai');
+      const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : null;
+
+      return new ToolCall(itemId ?? callId, readString(item.name, ''), ToolCall.storableArguments(item.arguments), callId, null, null, itemId);
+    });
 }
 
 /**
