@@ -452,22 +452,69 @@ describe('the merge of adjacent tool-result turns the core comparison allows', (
   });
 });
 
+const CORE_ROUTES = { 'openai-responses': 'openai', 'openai-chat': 'chat', mistral: 'mistral', anthropic: 'anthropic' } as const;
+
+/** Reads one core vector row; a row this runner cannot read fails the run rather than passing unread. */
+function readCoreRow(row: unknown): CoreVector {
+  return row as CoreVector;
+}
+
+/** Runs one core vector row through the public send and compares the wire body byte for byte. */
+async function runCoreRow(row: unknown): Promise<void> {
+  const vector = readCoreRow(row);
+  const route: Route = CORE_ROUTES[vector.provider];
+  const { calls, error } = await send(route, messagesOfCore(vector), vector.provider_options ?? {});
+
+  if (vector.expected.refused !== undefined) {
+    expect(error).toBeInstanceOf(PrismError);
+    expect((error as PrismError).code).toBe(vector.expected.refused);
+    expect(calls).toHaveLength(0);
+    return;
+  }
+  expect(error).toBeNull();
+  // Byte for byte, key order included.
+  const expected = vector.expected.items ?? vector.expected.messages ?? [];
+  expect(JSON.stringify(wireOf(route, calls[0]).list)).toBe(JSON.stringify(route === 'anthropic' ? mergeAdjacentToolResultTurns(expected) : expected));
+}
+
+describe('a core vector row the runner cannot read', () => {
+  const sample = (provider: string, column: 'messages' | 'refused'): JsonObject => {
+    const found = (CORPUS.core.vectors as unknown as JsonObject[]).find((row) => row.provider === provider && (row.expected as JsonObject)[column] !== undefined);
+    if (found === undefined) throw new Error(`no ${provider} row with ${column}`);
+    return JSON.parse(JSON.stringify(found)) as JsonObject;
+  };
+  const edit = (provider: string, column: 'messages' | 'refused', change: (row: JsonObject) => void): JsonObject => {
+    const row = sample(provider, column);
+    change(row);
+    return row;
+  };
+  const expected = (row: JsonObject): JsonObject => row.expected as JsonObject;
+  const firstMessage = (row: JsonObject): JsonObject => (row.messages as JsonObject[])[0]!;
+  const rows: [string, JsonObject][] = [
+    ['an unknown provider', edit('openai-chat', 'messages', (row) => { row.provider = 'openai-chats'; })],
+    ['no expected column', edit('openai-chat', 'messages', (row) => { row.expected = {}; })],
+    ['a chat row expecting Responses items', edit('openai-chat', 'messages', (row) => { row.expected = { items: expected(row).messages! }; })],
+    ['a mistral row with a misspelt expected column', edit('mistral', 'messages', (row) => { row.expected = { message: expected(row).messages! }; })],
+    ['a mistral row expecting both a body and a refusal', edit('mistral', 'messages', (row) => { expected(row).refused = 'duplicate_tool_call_id'; })],
+    ['a chat row whose expected body is not a list', edit('openai-chat', 'messages', (row) => { expected(row).messages = {}; })],
+    ['a mistral row refused with an empty code', edit('mistral', 'refused', (row) => { expected(row).refused = ''; })],
+    ['a chat row refused with a code that is not text', edit('openai-chat', 'refused', (row) => { expected(row).refused = 1; })],
+    ['an unknown message role', edit('openai-chat', 'messages', (row) => { firstMessage(row).role = 'tool_result'; })],
+    ['a message key the runner does not read', edit('mistral', 'messages', (row) => { firstMessage(row).tool_call = []; })],
+    ['a row key the runner does not read', edit('openai-chat', 'refused', (row) => { row.expect = expected(row); })],
+    ['a row whose messages are not a list', edit('mistral', 'refused', (row) => { row.messages = {}; })],
+  ];
+  for (const [label, row] of rows) {
+    it(`fails the run: ${label}`, async () => {
+      await expect(runCoreRow(row)).rejects.toThrow(/^Unreadable core vector row/);
+    });
+  }
+});
+
 describe('the core wire-id vectors', () => {
   for (const vector of CORPUS.core.vectors) {
-    const route: Route = ({ 'openai-responses': 'openai', 'openai-chat': 'chat', mistral: 'mistral', anthropic: 'anthropic' } as const)[vector.provider];
-    it(`${route}: ${vector.id} (${vector.title})`, async () => {
-      const { calls, error } = await send(route, messagesOfCore(vector), vector.provider_options ?? {});
-
-      if (vector.expected.refused !== undefined) {
-        expect(error).toBeInstanceOf(PrismError);
-        expect((error as PrismError).code).toBe(vector.expected.refused);
-        expect(calls).toHaveLength(0);
-        return;
-      }
-      expect(error).toBeNull();
-      // Byte for byte, key order included.
-      const expected = vector.expected.items ?? vector.expected.messages ?? [];
-      expect(JSON.stringify(wireOf(route, calls[0]).list)).toBe(JSON.stringify(route === 'anthropic' ? mergeAdjacentToolResultTurns(expected) : expected));
+    it(`${CORE_ROUTES[vector.provider] ?? vector.provider}: ${vector.id} (${vector.title})`, async () => {
+      await runCoreRow(vector);
     });
   }
 
