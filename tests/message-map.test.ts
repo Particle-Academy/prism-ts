@@ -49,6 +49,7 @@ describe('mapMessages', () => {
   it('expands each tool call into its own item with JSON-STRING arguments', () => {
     const items = mapMessages([
       new AssistantMessage('', [new ToolCall('fc_1', 'weather', { city: 'Paris' }, 'call_1')]),
+      new ToolResultMessage([new ToolResult('fc_1', 'weather', { city: 'Paris' }, 'sunny', 'call_1')]),
     ]);
 
     expect(items).toEqual([
@@ -59,11 +60,15 @@ describe('mapMessages', () => {
         name: 'weather',
         arguments: '{"city":"Paris"}',
       },
+      { type: 'function_call_output', call_id: 'call_1', output: 'sunny' },
     ]);
   });
 
   it('encodes empty tool-call arguments as an object, not an array', () => {
-    const items = mapMessages([new AssistantMessage('', [new ToolCall('fc_1', 'ping', {}, 'call_1')])]);
+    const items = mapMessages([
+      new AssistantMessage('', [new ToolCall('fc_1', 'ping', {}, 'call_1')]),
+      new ToolResultMessage([new ToolResult('fc_1', 'ping', {}, 'pong', 'call_1')]),
+    ]);
 
     expect(canonicalJson(items)).toContain('"arguments":"{}"');
   });
@@ -74,16 +79,19 @@ describe('mapMessages', () => {
         new ToolCall('fc_1', 'a', {}, 'call_1', 'rs_1', [{ text: 'thinking' }]),
         new ToolCall('fc_2', 'b', {}, 'call_2', 'rs_1', [{ text: 'thinking' }]),
       ]),
+      new ToolResultMessage([new ToolResult('fc_1', 'a', {}, 'ok a', 'call_1'), new ToolResult('fc_2', 'b', {}, 'ok b', 'call_2')]),
     ]);
 
     expect(items[0]).toEqual({ type: 'reasoning', id: 'rs_1', summary: [{ text: 'thinking' }] });
-    expect(items).toHaveLength(3);
+    expect(items.filter((item) => (item as { type?: string }).type !== 'function_call_output')).toHaveLength(3);
   });
 
   it('keys a tool result by the RESULT id, not the tool call id', () => {
+    // A result opening a request that continues a stored response answers a
+    // call of that response, which the request does not carry.
     const items = mapMessages([
       new ToolResultMessage([new ToolResult('fc_1', 'weather', { city: 'Paris' }, 'sunny', 'call_1')]),
-    ]);
+    ], [], { continuesResponse: true });
 
     expect(items).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: 'sunny' }]);
   });
@@ -96,7 +104,7 @@ describe('mapMessages', () => {
         new ToolResult('fc_3', 'c', {}, null, 'call_3'),
         new ToolResult('fc_4', 'd', {}, 42, 'call_4'),
       ]),
-    ]);
+    ], [], { continuesResponse: true });
 
     expect(items.map((item) => (item as { output: string }).output)).toEqual(['plain', '{"temp":21}', '', '42']);
   });

@@ -428,7 +428,7 @@ describe('fixed cases from the wire property', () => {
       new AssistantMessage('t', [new ToolCall('fc_b', 'f', { q: 1 }), new ToolCall('a', 'f', { q: 2 }), new ToolCall('fc_b', 'g', { q: 1 })], {
         content_blocks: [{ type: 'text', text: 't' }, { type: 'tool_use', id: 'fc_b', name: 'g', input: { q: 1 } }],
       }),
-      new ToolResultMessage([new ToolResult('fc_b', 'g', { q: 1 }, 'out g'), new ToolResult('fc_b', 'f', { q: 1 }, 'out f')]),
+      new ToolResultMessage([new ToolResult('fc_b', 'g', { q: 1 }, 'out g'), new ToolResult('fc_b', 'f', { q: 1 }, 'out f'), new ToolResult('a', 'f', { q: 2 }, 'out a')]),
       new UserMessage('end'),
     ]);
 
@@ -439,7 +439,7 @@ describe('fixed cases from the wire property', () => {
       { type: 'tool_use', id: 'fc_b_1', name: 'f', input: { q: 1 } },
       { type: 'tool_use', id: 'a', name: 'f', input: { q: 2 } },
     ]);
-    expect(blocks.filter((block) => block.type === 'tool_result').map((block) => [block.tool_use_id, block.content])).toEqual([['fc_b_1', 'out f'], ['fc_b', 'out g']]);
+    expect(blocks.filter((block) => block.type === 'tool_result').map((block) => [block.tool_use_id, block.content])).toEqual([['fc_b_1', 'out f'], ['a', 'out a'], ['fc_b', 'out g']]);
   });
 
   it('anthropic: a stored block whose input cannot be used never holds a call whose arguments cannot be used either', async () => {
@@ -765,16 +765,27 @@ describe('Responses calls with no item id whose call_id repeats', () => {
     refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 
-  it('calls with different call_ids, one answered: sent, the other left unanswered', async () => {
+  it('calls with different call_ids, both answered: sent', async () => {
     const { body, error } = await send('openai', [
+      new UserMessage('go'),
+      new AssistantMessage('', [new ToolCall('', 'f', { q: '1' }, 'call_a'), new ToolCall('', 'f', { q: '2' }, 'call_b')]),
+      new ToolResultMessage([new ToolResult('', 'f', {}, 'R1', 'call_a'), new ToolResult('', 'f', {}, 'R2', 'call_b')]),
+      new UserMessage('again'),
+    ]);
+
+    expect(error).toBeNull();
+    expect(responsesWire(body)).toEqual(['call_a', 'call_b', 'call_a=R1', 'call_b=R2']);
+  });
+
+  it('calls with different call_ids, one answered: refused as stored content', async () => {
+    const { error, requests } = await send('openai', [
       new UserMessage('go'),
       new AssistantMessage('', [new ToolCall('', 'f', { q: '1' }, 'call_a'), new ToolCall('', 'f', { q: '2' }, 'call_b')]),
       new ToolResultMessage([new ToolResult('', 'f', {}, 'R1', 'call_a')]),
       new UserMessage('again'),
     ]);
 
-    expect(error).toBeNull();
-    expect(responsesWire(body)).toEqual(['call_a', 'call_b', 'call_a=R1']);
+    refusedWith(error, 'unreplayable_stored_content', requests);
   });
 
   it('more results than calls sharing it are refused', async () => {
@@ -1136,10 +1147,10 @@ describe('a result placed by a call_id several calls share', () => {
     expect(responsesWire(body)).toEqual(['call_a', 'call_a_1', 'call_a=R1', 'call_a_1=R2']);
   });
 
-  it('openai: two calls with item ids, one answered by its own id: sent (a result naming its call is placed by it)', async () => {
-    const { error } = await send('openai', step(withItemIds, [new ToolResult('fc_1', 'f', {}, 'R', 'call_a')]));
+  it('openai: two calls with item ids, one answered by its own id: refused as a call id two calls share', async () => {
+    const { error, requests } = await send('openai', step(withItemIds, [new ToolResult('fc_1', 'f', {}, 'R', 'call_a')]));
 
-    expect(error).toBeNull();
+    refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 });
 
@@ -1252,7 +1263,7 @@ describe('Responses pairing across a run', () => {
     refusedWith(error, 'duplicate_tool_call_id', requests);
   });
 
-  it('a stored item holding no call lends no call id to a result naming a call by its id', async () => {
+  it('a stored item under a call\'s item id with another call_id is refused as stored content', async () => {
     const restated = { type: 'function_call', id: 'b', call_id: 'a', name: 'f', arguments: '{"d":1}' };
     const { error, requests } = await send('openai', [
       new UserMessage('go'),
@@ -1261,6 +1272,6 @@ describe('Responses pairing across a run', () => {
       new UserMessage('again'),
     ]);
 
-    refusedWith(error, 'unresolved_tool_result', requests);
+    refusedWith(error, 'unreplayable_stored_content', requests);
   });
 });

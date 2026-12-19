@@ -414,7 +414,10 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           for (const item of calls) if (argsOf(item) === '{}' && !outputs.some((output) => output.call_id === item.call_id && input.indexOf(output) > input.indexOf(item))) fails.push(`${at} openai: ${text(item)} sent with {} though no output answers it`);
           for (const t of truth) if (!outputs.some((output) => output.output === t.content)) fails.push(`${at} openai: a result was dropped`);
           const outputCallIds = new Set(outputs.map((output) => output.call_id));
-          stats.unansweredChecked += calls.filter((item) => !outputCallIds.has(item.call_id)).length;
+          // Every client call sent is answered in the request.
+          const unansweredSent = calls.filter((item) => !outputCallIds.has(item.call_id));
+          stats.unansweredChecked += unansweredSent.length;
+          for (const item of unansweredSent) fails.push(`${at} openai: ${text(item)} sent though no output answers it`);
           for (const found of unansweredBeyondMade(messages, calls.map((item) => ({ id: item.call_id, args: item.arguments })), outputCallIds)) fails.push(`${at} openai: ${found}`);
         } else {
           const blocks = (out.body.messages as JsonObject[]).flatMap((message) => (Array.isArray(message.content) ? message.content as JsonObject[] : []));
@@ -441,7 +444,10 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           for (const t of truth) if (!results.some((result) => result.content === t.content)) fails.push(`${at} anthropic: a result was dropped`);
           for (const use of uses) if (text(use.input) === '{}' && !results.some((result) => result.tool_use_id === use.id && blocks.indexOf(result) > blocks.indexOf(use))) fails.push(`${at} anthropic: ${text(use)} sent with {} though no tool_result answers it`);
           const resultUseIds = new Set(results.map((result) => result.tool_use_id));
-          stats.unansweredChecked += uses.filter((use) => !resultUseIds.has(use.id)).length;
+          // Every client call sent is answered in the request.
+          const unansweredSent = uses.filter((use) => !resultUseIds.has(use.id));
+          stats.unansweredChecked += unansweredSent.length;
+          for (const use of unansweredSent) fails.push(`${at} anthropic: ${text(use)} sent though no tool_result answers it`);
           for (const found of unansweredBeyondMade(messages, uses.map((use) => ({ id: use.id, args: use.input })), resultUseIds)) fails.push(`${at} anthropic: ${found}`);
         }
       }
@@ -459,8 +465,8 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       expect(stats.storedMalformedSent, 'conversations with stored malformed arguments, sent').toBeGreaterThan(0);
       expect(stats.storedMalformedRefused, 'conversations with stored malformed arguments, refused as malformed').toBeGreaterThan(0);
       expect(stats.injectedRefused, 'conversations with rewriting attributes, refused').toBeGreaterThan(0);
-      // The unanswered-call oracle has unanswered calls to count.
-      expect(stats.unansweredChecked, 'unanswered calls sent, checked against the calls made').toBeGreaterThan(0);
+      // No client call is sent unanswered.
+      expect(stats.unansweredChecked, 'unanswered client calls sent').toBe(0);
     }
   }, 120_000);
 
@@ -482,7 +488,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
     const TURN_IDS = ['call_0', 'call_1', 'call_2', ''];
     const RESULT_IDS = [null, null, 'r_0', 'r_1', 'call_0', 'call_1', ''];
     const fails: string[] = [];
-    const stats = { sent: 0, refused: 0, malformedAnsweredSent: 0, repeatedInTurnSent: 0, ambiguousMalformedRefused: 0, resultIdsSent: 0, injectedRefused: 0 };
+    const stats = { sent: 0, refused: 0, malformedAnsweredSent: 0, repeatedInTurnSent: 0, ambiguousMalformedRefused: 0, resultIdsSent: 0, injectedRefused: 0, incompleteRefused: 0 };
 
     for (const seed of seeds) {
     const rnd = generator(seed ^ 0x9e3779b9);
@@ -491,6 +497,9 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       const messages: Message[] = [new UserMessage('q')];
       const turns: { ids: string[]; calls: [string, string, string][]; results: [string, string][] }[] = [];
       let mustRefuse = false;
+      // A call whose arguments can be used that no result answers: the turn
+      // is not complete, refused as such once nothing before it refuses.
+      let incomplete = false;
       let injected = false;
       let ambiguousMalformed = false;
       let malformedAnswered = false;
@@ -530,6 +539,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
           if (id !== '' && r > 0 && r < k) { mustRefuse = true; if (drawn.some((call) => call.id === id && call.malformed)) ambiguousMalformed = true; }
         }
         for (const call of drawn) {
+          if (!call.malformed && !call.answered) incomplete = true;
           if (!call.malformed) continue;
           const shared = drawn.filter((other) => other.id === call.id).length > 1;
           const named = drawn.some((other) => other.id === call.id && other.answered);
@@ -604,8 +614,13 @@ describe('G-416 wire property: what is sent pairs every result with its own call
             if (out.refused !== 'invalid_tool_call_id') fails.push(`${at} ${provider}: an empty id refused with ${out.refused}`);
             continue;
           }
-          if (!mustRefuse || !['malformed_tool_call_arguments', 'duplicate_tool_call_id'].includes(out.refused)) fails.push(`${at} ${provider}: refused with ${out.refused}, though nothing in it must be`);
-          else if (ambiguousMalformed) stats.ambiguousMalformedRefused += 1;
+          if (mustRefuse) {
+            if (!['malformed_tool_call_arguments', 'duplicate_tool_call_id'].includes(out.refused)) fails.push(`${at} ${provider}: refused with ${out.refused}, not as its malformed call or repeated id`);
+            else if (ambiguousMalformed) stats.ambiguousMalformedRefused += 1;
+          } else if (incomplete) {
+            if (out.refused !== 'unreplayable_stored_content') fails.push(`${at} ${provider}: a call no result answers refused with ${out.refused}`);
+            else stats.incompleteRefused += 1;
+          } else fails.push(`${at} ${provider}: refused with ${out.refused}, though nothing in it must be`);
           continue;
         }
         if (emptyId) { fails.push(`${at} ${provider}: sent although a call carries an empty id`); continue; }
@@ -614,6 +629,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
         if (repeatedInTurn) stats.repeatedInTurnSent += 1;
         if (resultIds) stats.resultIdsSent += 1;
         if (mustRefuse) { fails.push(`${at} ${provider}: sent although it holds a malformed call no result reaches, or an id with fewer results than calls`); continue; }
+        if (incomplete) { fails.push(`${at} ${provider}: sent although a call no result answers`); continue; }
         // Read the sent turns: each assistant message with tool calls, and the
         // tool messages up to the next assistant message.
         const sentTurns: { calls: [string, string, string][]; results: [string, string][] }[] = [];
@@ -657,6 +673,7 @@ describe('G-416 wire property: what is sent pairs every result with its own call
       expect(stats.ambiguousMalformedRefused, 'a malformed call sharing its id in its turn, refused').toBeGreaterThan(0);
       expect(stats.resultIdsSent, 'conversations with result ids, sent').toBeGreaterThan(examples / 4);
       expect(stats.injectedRefused, 'conversations with rewriting attributes, refused').toBeGreaterThan(0);
+      expect(stats.incompleteRefused, 'a call no result answers, refused as an incomplete turn').toBeGreaterThan(0);
     }
   }, 120_000);
 });

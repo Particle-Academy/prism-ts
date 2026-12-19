@@ -84,7 +84,7 @@ const result = (route: Route, id: string, content: string, name = '', args: Json
 
 describe('a result is resolved within its own step', () => {
   for (const route of ROUTES) {
-    it(`${route}: a result naming no call of its step is sent under its own id, and a later call with that id is renamed`, async () => {
+    it(`${route}: a result naming no call of its step, only a later step's, pairs with neither: refused, never sent`, async () => {
       const { body, error } = await send(route, [
         new AssistantMessage('', [call(route, 'a', 'f', { k: 1 }), call(route, 'a', 'g', { k: 2 })]),
         // In call order: a ghost in the step leaves its results where they are.
@@ -94,20 +94,9 @@ describe('a result is resolved within its own step', () => {
         new ToolResultMessage([result(route, 'a_1', 'H', 'h'), result(route, 'z', 'Z2', 'f')]),
       ]);
 
-      expect(error).toBeNull();
-      const pairs = pairsOf(route, body);
-      const ghost = pairs.find(([kind, , content]) => kind === 'result' && content === 'GHOST')!;
-      const later = pairs.filter(([kind]) => kind === 'call').slice(2);
-      // The ghost keeps its own id; the later call with that id goes out under another.
-      expect(ghost[1]).toBe('z');
-      expect(later.map(([, id]) => id)).not.toContain('z');
-      const z2 = pairs.find(([kind, , content]) => kind === 'result' && content === 'Z2')!;
-      expect(later.find(([, , name]) => name === 'f')![1]).toBe(z2[1]);
-      if (route === 'openai') {
-        // The later call's item id is renamed apart from the ghost's.
-        const items = inputOf(body).filter((item) => item.type === 'function_call').map((item) => item.id);
-        expect(new Set(items).size).toBe(items.length);
-      }
+      expect(body).toBeNull();
+      expect(error).toBeInstanceOf(PrismError);
+      expect((error as PrismError).code).toBe('unreplayable_stored_content');
     });
   }
 });
@@ -279,4 +268,31 @@ describe('a reasoning item id is sent once (OpenAI Responses)', () => {
     const ids = inputOf(body).flatMap((item) => (typeof item.id === 'string' ? [item.id] : []));
     expect(new Set(ids).size).toBe(ids.length);
   });
+});
+
+describe('a result is answered only within the turn of its call', () => {
+  for (const route of ROUTES) {
+    it(`${route}: a result for an answered call, after a user message: refused as a repeated answer, nothing sent`, async () => {
+      const { error, requests } = await send(route, [
+        new UserMessage('q'),
+        new AssistantMessage('', [call(route, 'a', 'f', { k: 1 })]),
+        new ToolResultMessage([result(route, 'a', 'F', 'f')]),
+        new UserMessage('next'),
+        new ToolResultMessage([result(route, 'a', 'LATE', 'f')]),
+      ]);
+
+      refusedWith(error, 'duplicate_tool_call_id', requests);
+    });
+
+    it(`${route}: the result of an unanswered call, after a user message: refused as a late answer, nothing sent`, async () => {
+      const { error, requests } = await send(route, [
+        new UserMessage('q'),
+        new AssistantMessage('', [call(route, 'a', 'f', { k: 1 })]),
+        new UserMessage('next'),
+        new ToolResultMessage([result(route, 'a', 'LATE', 'f')]),
+      ]);
+
+      refusedWith(error, 'duplicate_tool_call_id', requests);
+    });
+  }
 });

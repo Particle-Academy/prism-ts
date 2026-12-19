@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AssistantMessage,
   Prism,
+  PrismError,
   ToolCallEvent,
   ToolResult,
   ToolResultMessage,
@@ -82,15 +83,37 @@ function replying(replies: JsonObject[]): { transport: HttpTransport; calls: Htt
 /** The ids the tool calls of a sent body go out under (the pairing id: call_id on Responses). */
 function sentCallIds(route: Route, request: HttpRequest | undefined): string[] {
   const body = JSON.parse(String(request?.body ?? '{}')) as JsonObject;
-  if (route === 'openai') return (body.input as JsonObject[]).filter((item) => item.type === 'function_call').map((item) => String(item.id));
+  if (route === 'openai') return (body.input as JsonObject[]).filter((item) => item.type === 'function_call').map((item) => String(item.call_id));
   const messages = body.messages as JsonObject[];
   if (route === 'anthropic') return messages.flatMap((message) => (Array.isArray(message.content) ? (message.content as JsonObject[]) : [])).filter((block) => block.type === 'tool_use').map((block) => String(block.id));
   return messages.flatMap((message) => (Array.isArray(message.tool_calls) ? (message.tool_calls as JsonObject[]) : [])).map((call) => String(call.id));
 }
 
 describe('a tool call read with no id gets a fresh one', () => {
+  // A Responses call with no item id has none made up: it is read under its
+  // call_id, and sent with no item id.
+  for (const [label, id] of [['no item id', undefined], ['an empty item id', '']] as const) {
+    it(`openai: a response whose calls carry ${label} is read under their call_ids, and the next request sends no item id`, async () => {
+      const { transport, calls } = replying([replyWith('openai', id), TEXT_REPLY.openai]);
+      const response = await Prism.text().using('openai', 'm', config('openai', { transport })).withPrompt('go').asText();
+
+      expect(response.toolCalls.map((call) => [call.id, call.resultId, call.providerItemId])).toEqual([['call_a', 'call_a', null], ['call_b', 'call_b', null]]);
+      const history: Message[] = [
+        new UserMessage('go'),
+        new AssistantMessage('', response.toolCalls),
+        new ToolResultMessage(response.toolCalls.map((call) => new ToolResult(call.id, call.name, call.parsedArguments() as JsonObject, `ok ${call.id}`, call.resultId))),
+      ];
+      await Prism.text().using('openai', 'm', config('openai', { transport })).withMessages(history).asText();
+
+      const input = (JSON.parse(String(calls[1]!.body)) as { input: JsonObject[] }).input;
+      const sent = input.filter((item) => item.type === 'function_call');
+      expect(sent.map((item) => item.call_id)).toEqual(['call_a', 'call_b']);
+      for (const item of sent) expect(item).not.toHaveProperty('id');
+    });
+  }
+
   for (const route of ROUTES) {
-    for (const [label, id] of [['no id', undefined], ['an empty id', '']] as const) {
+    for (const [label, id] of route === 'openai' ? [] : [['no id', undefined], ['an empty id', '']] as const) {
       it(`${route}: a response whose calls carry ${label} is read with fresh, distinct ids, and the next request is sent under them`, async () => {
         const { transport, calls } = replying([replyWith(route, id), TEXT_REPLY[route]]);
         const response = await Prism.text().using(provider(route), 'm', config(route, { transport })).withPrompt('go').asText();
@@ -114,13 +137,26 @@ describe('a tool call read with no id gets a fresh one', () => {
     }
 
     it(`${route}: a call the provider gave an id keeps it`, async () => {
-      const { transport } = replying([replyWith(route, 'call_kept')]);
+      const reply = replyWith(route, 'call_kept');
+      // The second call under an id of its own: one response's calls under one id are refused (below).
+      const second = (route === 'anthropic' ? reply.content : route === 'openai' ? reply.output : ((reply.choices as JsonObject[])[0]!.message as JsonObject).tool_calls) as JsonObject[];
+      second[1]!.id = 'call_other';
+      const { transport } = replying([reply]);
       const response = await Prism.text().using(provider(route), 'm', config(route, { transport })).withPrompt('go').asText();
 
-      expect(response.toolCalls.map((call) => call.id)).toEqual(['call_kept', 'call_kept']);
+      expect(response.toolCalls.map((call) => call.id)).toEqual(['call_kept', 'call_other']);
     });
 
-    it(`${route}: the same response read twice gets different ids`, async () => {
+    // On Responses the model's call id is the call_id (below); a repeated item id alone repeats none.
+    if (route !== 'openai') it(`${route}: two calls the provider gave one id: refused when received, as a repeated id`, async () => {
+      const { transport } = replying([replyWith(route, 'call_kept')]);
+      const error = await Prism.text().using(provider(route), 'm', config(route, { transport })).withPrompt('go').asText().then(() => null, (thrown: unknown) => thrown);
+
+      expect(error).toBeInstanceOf(PrismError);
+      expect((error as PrismError).code).toBe('duplicate_tool_call_id');
+    });
+
+    if (route !== 'openai') it(`${route}: the same response read twice gets different ids`, async () => {
       const { transport } = replying([replyWith(route, undefined)]);
       const first = await Prism.text().using(provider(route), 'm', config(route, { transport })).withPrompt('go').asText();
       const second = await Prism.text().using(provider(route), 'm', config(route, { transport })).withPrompt('go').asText();
@@ -236,24 +272,44 @@ describe('OpenAI Responses: a call with no call_id gets a fresh one', () => {
     });
   }
 
-  it('a call with neither an item id nor a call_id gets a fresh one of each, all distinct', async () => {
+  it('a call with neither an item id nor a call_id gets a fresh call_id, is read under it, and has no item id', async () => {
     const { transport } = replying([replyWithCallId(undefined, false)]);
     const response = await Prism.text().using('openai', 'm', config('openai', { transport })).withPrompt('go').asText();
 
-    const ids = response.toolCalls.flatMap((call) => [call.id, call.resultId ?? '']);
-    for (const minted of ids) expect(isMinted('openai', minted)).toBe(true);
-    expect(new Set(ids).size).toBe(4);
+    const callIds = response.toolCalls.map((call) => call.resultId ?? '');
+    for (const minted of callIds) expect(isMinted('openai', minted)).toBe(true);
+    expect(new Set(callIds).size).toBe(2);
+    expect(response.toolCalls.map((call) => call.id)).toEqual(callIds);
+    expect(response.toolCalls.map((call) => call.providerItemId)).toEqual([null, null]);
+  });
+
+  it('the same response read twice gets different call_ids', async () => {
+    const { transport } = replying([replyWithCallId(undefined)]);
+    const first = await Prism.text().using('openai', 'm', config('openai', { transport })).withPrompt('go').asText();
+    const second = await Prism.text().using('openai', 'm', config('openai', { transport })).withPrompt('go').asText();
+
+    expect(first.toolCalls[0]!.resultId).not.toBe(second.toolCalls[0]!.resultId);
   });
 
   it('a call the provider gave a call_id keeps it', async () => {
-    const { transport } = replying([replyWithCallId('call_kept')]);
+    const reply = replyWithCallId('call_kept');
+    ((reply.output as JsonObject[])[1]!).call_id = 'call_other';
+    const { transport } = replying([reply]);
     const response = await Prism.text().using('openai', 'm', config('openai', { transport })).withPrompt('go').asText();
 
-    expect(response.toolCalls.map((call) => call.resultId)).toEqual(['call_kept', 'call_kept']);
+    expect(response.toolCalls.map((call) => call.resultId)).toEqual(['call_kept', 'call_other']);
+  });
+
+  it('two calls the provider gave one call_id: refused when received, as a repeated id', async () => {
+    const { transport } = replying([replyWithCallId('call_kept')]);
+    const error = await Prism.text().using('openai', 'm', config('openai', { transport })).withPrompt('go').asText().then(() => null, (thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(PrismError);
+    expect((error as PrismError).code).toBe('duplicate_tool_call_id');
   });
 
   for (const [label, callId] of [['no call_id', undefined], ['an empty call_id', '']] as const) {
-    it(`a streamed call with an item id and ${label} is read under a fresh call_id, not its item id`, async () => {
+    it(`a streamed call with an item id and ${label} keeps its item id as its id, and is answered under a fresh call_id`, async () => {
       const item = { type: 'function_call', id: 'fc_1', name: 'probe', arguments: '{"q":"a"}', ...(callId === undefined ? {} : { call_id: callId }) };
       const seen: ToolCallEvent[] = [];
       for await (const event of Prism.text().using('openai', 'm', config('openai', { streamTransport: frames([{ type: 'response.output_item.done', item }]) })).withPrompt('p').asStream()) {
@@ -261,20 +317,22 @@ describe('OpenAI Responses: a call with no call_id gets a fresh one', () => {
       }
 
       expect(seen).toHaveLength(1);
-      expect(isMinted('openai', seen[0]!.toolCall.id)).toBe(true);
+      expect(seen[0]!.toolCall.id).toBe('fc_1');
+      expect(seen[0]!.toolCall.providerItemId).toBe('fc_1');
+      expect(isMinted('openai', seen[0]!.toolCall.resultId ?? '')).toBe(true);
       expect(seen[0]!.messageId).toBe('fc_1');
     });
   }
 
-  it('a streamed call with neither an item id nor a call_id gets a fresh one of each', async () => {
+  it('a streamed call with neither an item id nor a call_id gets a fresh call_id, is read under it, and has no item id', async () => {
     const item = { type: 'function_call', name: 'probe', arguments: '{"q":"a"}' };
     const seen: ToolCallEvent[] = [];
     for await (const event of Prism.text().using('openai', 'm', config('openai', { streamTransport: frames([{ type: 'response.output_item.done', item }]) })).withPrompt('p').asStream()) {
       if (event instanceof ToolCallEvent) seen.push(event);
     }
 
-    expect(isMinted('openai', seen[0]!.toolCall.id)).toBe(true);
-    expect(isMinted('openai', seen[0]!.messageId)).toBe(true);
-    expect(seen[0]!.toolCall.id).not.toBe(seen[0]!.messageId);
+    expect(isMinted('openai', seen[0]!.toolCall.resultId ?? '')).toBe(true);
+    expect(seen[0]!.toolCall.id).toBe(seen[0]!.toolCall.resultId);
+    expect(seen[0]!.toolCall.providerItemId).toBeNull();
   });
 });

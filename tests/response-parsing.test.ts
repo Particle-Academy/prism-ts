@@ -127,7 +127,8 @@ describe('parseTextResponse', () => {
       searchQueries: ['prism'],
       openPageUrls: ['https://example.com'],
       reasoningSummaries: ['considering'],
-      output_items: (payload.output as JsonObject[]).filter((item) => item.type !== 'web_search_call'),
+      // The searches the provider ran are kept for replay, in order, as received.
+      output_items: payload.output as JsonObject[],
     });
   });
 

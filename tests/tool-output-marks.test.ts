@@ -177,7 +177,7 @@ describe('a built request cannot be given tool output with marks afterwards', ()
   }
 
   it('does not follow the caller\'s array: pushing a tool result onto it after the request read it sends no mark', async () => {
-    const list: Message[] = [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})])];
+    const list: Message[] = [new UserMessage('q'), new AssistantMessage('', [new ToolCall('call_1', 'lookup', {})]), new ToolResultMessage([new ToolResult('call_1', 'lookup', {}, 'plain')])];
     const request = new TextRequest({ model: 'mistral-large-latest', messages: list });
     request.messages();
     list.push(markedResult());

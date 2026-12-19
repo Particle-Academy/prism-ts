@@ -202,6 +202,7 @@ describe('a tool call whose arguments could not be parsed', () => {
       new AssistantMessage('', [new ToolCall('fc1', 'w', { a: 1 })], {
         output_items: [{ type: 'function_call', id: 'fc1', call_id: 'c1', name: 'w', arguments: '{"a":1}' }],
       }),
+      new ToolResultMessage([new ToolResult('fc1', 'w', {}, 'ok')]),
     ]).asText())).toBeNull();
 
     const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
@@ -228,6 +229,7 @@ describe('a tool call whose arguments could not be parsed', () => {
     const sent = await functionCalls(
       [new ToolCall('x', 'w', { a: 1 }), new ToolCall('y', 'w', { b: 2 }, 'c1')],
       [{ type: 'function_call', id: 'x', call_id: 'c1', name: 'w', arguments: '{"b":2}' }],
+      [new ToolResult('y', 'w', {}, 'ok', 'c1'), new ToolResult('x', 'w', {}, 'ok')],
     );
 
     // One function_call per call: B (result id c1) is the stored item, sent
@@ -244,6 +246,7 @@ describe('a tool call whose arguments could not be parsed', () => {
     const sent = await functionCalls(
       [new ToolCall('callX', 'w', { a: 1 })],
       [{ type: 'function_call', id: 'fc1', call_id: 'callX', name: 'w', arguments: '{"a":1}' }],
+      [new ToolResult('callX', 'w', {}, 'ok')],
     );
 
     expect(sent).toHaveLength(1);
@@ -315,10 +318,12 @@ describe('a tool call whose arguments could not be parsed', () => {
     ["one call's own id is another call's result id", [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }), new ToolCall('y', 'w', { b: 2 }, 'x')]),
+      new ToolResultMessage([new ToolResult('x', 'w', { a: 1 }, 'one'), new ToolResult('y', 'w', { b: 2 }, 'two', 'x')]),
     ]],
     ['two calls share a result id', [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 }, 'c1'), new ToolCall('y', 'w', { b: 2 }, 'c1')]),
+      new ToolResultMessage([new ToolResult('x', 'w', { a: 1 }, 'one', 'c1'), new ToolResult('y', 'w', { b: 2 }, 'two', 'c1')]),
     ]],
     ['calls in two turns share a call_id', [
       new UserMessage('Weather?'),
@@ -326,6 +331,7 @@ describe('a tool call whose arguments could not be parsed', () => {
       new ToolResultMessage([new ToolResult('x', 'w', { a: 1 }, 'sunny', 'x')]),
       new UserMessage('Again?'),
       new AssistantMessage('', [new ToolCall('x', 'w', { a: 1 })]),
+      new ToolResultMessage([new ToolResult('x', 'w', { a: 1 }, 'cloudy', 'x')]),
     ]],
   ];
 
@@ -337,7 +343,8 @@ describe('a tool call whose arguments could not be parsed', () => {
       const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
       expect(input.filter((item) => item.arguments === '{"secret":"s"}').length).toBeLessThanOrEqual(1);
       // Unique call_ids and item ids; each output with the call it answers.
-      expect(openAiPairs(calls[0]?.body as string | undefined).every(([, args]) => args === '{"a":1}')).toBe(true);
+      const answers: Record<string, string> = { one: '{"a":1}', two: '{"b":2}', sunny: '{"a":1}', cloudy: '{"a":1}' };
+      expect(openAiPairs(calls[0]?.body as string | undefined).every(([output, args]) => answers[output as string] === args)).toBe(true);
     });
   }
 
@@ -462,6 +469,7 @@ describe('a tool call whose arguments could not be parsed', () => {
     ['two calls share an id', [
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('toolu_1', 'w', { a: 1 }), new ToolCall('toolu_1', 'w', { b: 2 })]),
+      new ToolResultMessage([new ToolResult('toolu_1', 'w', { a: 1 }, 'one'), new ToolResult('toolu_1', 'w', { b: 2 }, 'two')]),
     ]],
   ];
 
@@ -545,27 +553,25 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(uses).toEqual([{ type: 'tool_use', id: 'toolu_1', name: 'w', input: { a: 1 } }]);
   });
 
-  it('openai: a call with a result id is not held by a stored function_call that only shares its item id, and goes out under an item id of its own', async () => {
+  it('openai: a stored function_call under a call\'s item id with another call_id is refused as stored content, sending nothing', async () => {
     const { transport, calls } = recording('openai');
     const pending = Prism.text().using('openai', 'm', { transport }).withMessages([
       new UserMessage('Weather?'),
       new AssistantMessage('', [new ToolCall('fc1', 'w', { a: 1 }, 'r1')], {
         output_items: [{ type: 'function_call', id: 'fc1', call_id: 'OTHER', name: 'w', arguments: '{"a":1}' }],
       }),
-      // The stored call is answered: stored content carrying a call nothing answers is not sent.
-      new ToolResultMessage([new ToolResult('OTHER', 'w', {}, 'ok')]),
+      new ToolResultMessage([new ToolResult('OTHER', 'w', {}, 'ok'), new ToolResult('fc1', 'w', {}, 'ok', 'r1')]),
     ]);
 
-    expect(await failureOf(() => pending.asText())).toBeNull();
-    const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
-    expect(input.filter((item) => item.type === 'function_call').map((item) => [item.id, item.call_id])).toEqual([['fc1', 'OTHER'], ['fc1_1', 'r1']]);
+    await expect(pending.asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'unreplayable_stored_content');
+    expect(calls).toHaveLength(0);
   });
 
   it('openai: a call with a result id is not held by a stored function_call with another call_id', async () => {
     const sent = await functionCalls(
       [new ToolCall('fc1', 'w', { a: 1 }, 'r1')],
       [{ type: 'function_call', id: 'fc_other', call_id: 'OTHER', name: 'w', arguments: '{"a":1}' }],
-      [new ToolResult('OTHER', 'w', {}, 'ok')],
+      [new ToolResult('OTHER', 'w', {}, 'ok'), new ToolResult('fc1', 'w', {}, 'ok', 'r1')],
     );
 
     expect(sent.filter((item) => item.call_id === 'r1')).toHaveLength(1);
@@ -659,10 +665,10 @@ describe('a tool call whose arguments could not be parsed', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('openai: a results-only request (calls held by the server) passes results with a result id through as given', async () => {
+  it('openai: a results-only request continuing a stored response passes results with a result id through as given', async () => {
     const { transport, calls } = recording('openai');
 
-    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withProviderOptions({ previous_response_id: 'resp_1' }).withMessages([
       new ToolResultMessage([new ToolResult('fc_1', 't', {}, 'one', 'call_1'), new ToolResult('fc_2', 't', {}, 'two', 'call_2')]),
     ]).asText())).toBeNull();
 
@@ -674,10 +680,10 @@ describe('a tool call whose arguments could not be parsed', () => {
     ]);
   });
 
-  it('openai: a results-only result with no result id is sent under its own id', async () => {
+  it('openai: a results-only result with no result id, continuing a stored response, is sent under its own id', async () => {
     const { transport, calls } = recording('openai');
 
-    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withMessages([
+    expect(await failureOf(() => Prism.text().using('openai', 'm', { transport }).withProviderOptions({ previous_response_id: 'resp_1' }).withMessages([
       new ToolResultMessage([new ToolResult('call_1', 't', {}, 'one')]),
     ]).asText())).toBeNull();
     const input = (JSON.parse(String(calls[0]?.body ?? '{}')) as { input: JsonObject[] }).input;
@@ -789,7 +795,7 @@ describe('a tool call whose arguments could not be parsed', () => {
   });
 
   it('openai: a call with no result id is sent without an item id; one with a result id keeps it', async () => {
-    const sent = await functionCalls([new ToolCall('callX', 'w', { a: 1 }), new ToolCall('fc_2', 'w', { b: 2 }, 'call_2')], []);
+    const sent = await functionCalls([new ToolCall('callX', 'w', { a: 1 }), new ToolCall('fc_2', 'w', { b: 2 }, 'call_2')], [], [new ToolResult('callX', 'w', {}, 'ok'), new ToolResult('fc_2', 'w', {}, 'ok', 'call_2')]);
 
     expect(sent).toEqual([
       { call_id: 'callX', type: 'function_call', name: 'w', arguments: '{"a":1}' },
@@ -822,10 +828,11 @@ describe('a tool call whose arguments could not be parsed', () => {
     ['a leading-zero key', '{"01":"x"}', false],
     ['a key past the integer range', '{"9223372036854775808":"x"}', false],
     ['an empty object', '{}', false],
-    ['an empty list', '[]', false],
-    ['null', 'null', false],
+    // Usable arguments are an object or the empty string, nothing else.
+    ['an empty list', '[]', true],
+    ['null', 'null', true],
     ['an empty string', '', false],
-    ['the string 0', '0', false],
+    ['the string 0', '0', true],
   ])('classifies %s', (_name, args, malformed) => {
     const call = new ToolCall('c', 't', args);
 
@@ -861,10 +868,17 @@ describe('parsedArguments on arguments that are not named values', () => {
     expect(() => new ToolCall('c', 'weather', { 0: 'x' }).parsedArguments()).toThrow(PrismError);
   });
 
-  it.each([['an empty string', ''], ['the string 0', '0'], ['null', 'null'], ['an empty list', '[]'], ['an empty object', '{}']])(
+  it.each([['an empty string', ''], ['an empty object', '{}']])(
     'still reads %s as no arguments',
     (_name, args) => {
       expect(new ToolCall('c', 'weather', args).parsedArguments()).toEqual({});
+    },
+  );
+
+  it.each([['the string 0', '0'], ['null', 'null'], ['an empty list', '[]']])(
+    'refuses %s rather than reading it as no arguments',
+    (_name, args) => {
+      expect(() => new ToolCall('c', 'weather', args).parsedArguments()).toThrow(expect.objectContaining({ code: 'malformed_tool_call_arguments' }) as Error);
     },
   );
 
@@ -1002,8 +1016,11 @@ describe('arguments a follow-up request could not carry', () => {
     ['false', false, true],
     ['a list', [1, 2], true],
     ['an integer-keyed map', { 0: 'x' }, true],
-    ['null', null, false],
-    ['an empty list', [], false],
+    ['null', null, true],
+    ['an empty list', [], true],
+    ['no value at all', undefined, true],
+    ['an empty object', {}, false],
+    ['an empty string', '', false],
   ];
 
   for (const [label, value, refused] of nonText) {
@@ -1153,7 +1170,7 @@ describe('the stored record of a call whose arguments are unusable', () => {
 
     expect(JSON.stringify([record, stepRecords])).not.toContain('kept-out');
     expect((response.toObject().tool_calls as JsonObject[])[0]).toEqual({
-      id: 'fc_1', name: 'probe', arguments: ']', arguments_malformed: true, result_id: 'call_1', reasoning_id: null, reasoning_summary: null,
+      id: 'fc_1', name: 'probe', arguments: ']', arguments_malformed: true, result_id: 'call_1', reasoning_id: null, reasoning_summary: null, provider_item_id: 'fc_1',
     });
   });
 
@@ -1166,7 +1183,7 @@ describe('the stored record of a call whose arguments are unusable', () => {
     const record = new AssistantMessage('', [new ToolCall('c', 'probe', args, 'r')]).toObject();
 
     expect(JSON.stringify(record.tool_calls)).toBe(
-      '[{"id":"c","name":"probe","arguments":"]","arguments_malformed":true,"result_id":"r","reasoning_id":null,"reasoning_summary":null}]',
+      '[{"id":"c","name":"probe","arguments":"]","arguments_malformed":true,"result_id":"r","reasoning_id":null,"reasoning_summary":null,"provider_item_id":"c"}]',
     );
 
     const call = AssistantMessage.fromObject(JSON.parse(JSON.stringify(record)) as JsonObject).toolCalls[0];
@@ -1199,7 +1216,7 @@ describe('the stored record of a call whose arguments are unusable', () => {
 
   it('stores usable arguments as before, with no flag', () => {
     expect(new ToolCall('c', 'probe', '{"city":"Paris"}').toObject()).toEqual({
-      id: 'c', name: 'probe', arguments: '{"city":"Paris"}', result_id: null, reasoning_id: null, reasoning_summary: null,
+      id: 'c', name: 'probe', arguments: '{"city":"Paris"}', result_id: null, reasoning_id: null, reasoning_summary: null, provider_item_id: null,
     });
     expect(new ToolCall('c', 'probe', {}).toObject()).not.toHaveProperty('arguments_malformed');
   });

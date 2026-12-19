@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   AssistantMessage,
+  ErrorEvent,
   Prism,
   PrismError,
   ToolCall,
@@ -23,7 +24,7 @@ import type { HttpRequest, HttpStreamTransport, HttpTransport, JsonObject, JsonV
  * three cores read the same file.
  */
 const RAW = readFileSync(new URL('./fixtures/wire-id-vectors.json', import.meta.url));
-const PINNED = '8a2525c69c880a86c251703efaad92c93ba46935f7a41ebdef78db8b381a47f4';
+const PINNED = 'b52c6d9e4b8c6b7bba116597b92aa535dc2690831629927f75aa80b6e6d2a40c';
 
 interface VectorCall { id: string; name: string; arguments: JsonObject; call_id?: string }
 interface VectorResult { id: string; content: string; call_id?: string; name?: string; arguments?: JsonObject }
@@ -34,7 +35,7 @@ interface ResponsesVector { id: string; title: string; items: JsonObject[]; expe
 interface CoreCall { id: string; name: string; arguments: JsonObject; call_id?: string; reasoning_id?: string }
 interface CoreResult { id: string; call_id?: string; name?: string; arguments?: JsonObject; content: string }
 interface CoreMessage { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: CoreCall[]; output_items?: JsonObject[]; content_blocks?: JsonObject[]; results?: CoreResult[] }
-interface CoreVector { id: string; title: string; provider: 'openai-responses' | 'openai-chat' | 'mistral' | 'anthropic'; messages: CoreMessage[]; expected: { items?: JsonObject[]; messages?: JsonObject[]; refused?: string } }
+interface CoreVector { id: string; title: string; provider: 'openai-responses' | 'openai-chat' | 'mistral' | 'anthropic'; provider_options?: JsonObject; messages: CoreMessage[]; expected: { items?: JsonObject[]; messages?: JsonObject[]; refused?: string } }
 interface MintedVector {
   id: string;
   title: string;
@@ -43,14 +44,56 @@ interface MintedVector {
   response: { tool_calls: JsonObject[] };
   expected: { shape: { id_pattern?: string; call_id_pattern?: string; item_ids?: string[]; unique_in_step: boolean; replay: 'sent' } };
 }
+interface ReceiptVector {
+  id: string;
+  title: string;
+  provider: 'openai-chat' | 'mistral' | 'openai-responses' | 'anthropic';
+  delivery: 'complete' | 'streamed';
+  response?: JsonObject;
+  sse?: { event: string; data: JsonObject }[];
+  expected: { calls?: { id: string; name: string; arguments: JsonObject; call_id?: string }[]; refused?: string };
+}
 interface Corpus {
   vectors: Vector[];
-  core: { vectors: CoreVector[]; minted: { vectors: MintedVector[] } };
+  core: { vectors: CoreVector[]; minted: { vectors: MintedVector[] }; receipt: { vectors: ReceiptVector[] } };
   responses: { vectors: ResponsesVector[]; built: { vectors: BuiltVector[] } };
   mistral: { alphabet: string; candidates: { id: string; n: number; candidate: string }[]; bump: { messages: VectorMessage[]; expected: { sent: VectorMessage[] } } };
 }
 
-const CORPUS = JSON.parse(RAW.toString('utf8')) as Corpus;
+// Each number whose literal its double would spell differently (1.0, 1e2,
+// 9007199254740993), or an integer literal past 2^53 (which a double may
+// spell alike, but is an integer only as text), by the object or array
+// holding it: a call's arguments holding one are handed on as that exact
+// text, as a provider would send them.
+const LITERALS = new WeakMap<object, Map<string, string>>();
+const pastTwoToThe53 = (source: string, value: number): boolean => /^-?[0-9]+$/.test(source) && Math.abs(value) > 2 ** 53;
+const CORPUS = JSON.parse(RAW.toString('utf8'), function (this: object, key: string, value: unknown, context?: { source?: string }) {
+  if (typeof value === 'number' && typeof context?.source === 'string' && (context.source !== JSON.stringify(value) || pastTwoToThe53(context.source, value))) {
+    const held = LITERALS.get(this) ?? new Map<string, string>();
+    held.set(key, context.source);
+    LITERALS.set(this, held);
+  }
+  return value;
+}) as Corpus;
+
+/** `value` as JSON text, each number as its literal in the vectors file. */
+function exactText(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item, at) => literalOf(value, String(at)) ?? exactText(item)).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}:${literalOf(value, key) ?? exactText(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function literalOf(holder: object, key: string): string | undefined {
+  return LITERALS.get(holder)?.get(key);
+}
+
+/** Whether a value holds a number its double would spell differently. */
+function holdsLiteral(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  return LITERALS.has(value) || Object.values(value).some(holdsLiteral);
+}
 
 type Route = 'anthropic' | 'openai' | 'chat' | 'mistral';
 const ROUTES: Route[] = ['anthropic', 'openai', 'chat', 'mistral'];
@@ -78,7 +121,7 @@ const REPLIES: Record<Route, JsonObject> = {
 };
 
 /** Sends `messages` on `route` through the public send, recording every request. */
-async function send(route: Route, messages: Message[]): Promise<{ calls: HttpRequest[]; error: unknown }> {
+async function send(route: Route, messages: Message[], providerOptions: JsonObject = {}): Promise<{ calls: HttpRequest[]; error: unknown }> {
   const calls: HttpRequest[] = [];
   const reply = REPLIES[route];
   const transport: HttpTransport = (request) => {
@@ -87,7 +130,7 @@ async function send(route: Route, messages: Message[]): Promise<{ calls: HttpReq
   };
   const provider = route === 'chat' ? 'openai' : route;
   const config = route === 'chat' ? { transport, apiKey: 'k', apiFormat: 'chat_completions' } : { transport, apiKey: 'k' };
-  const error = await Prism.text().using(provider, 'm', config).withMessages(messages).asText().then(() => null, (thrown: unknown) => thrown);
+  const error = await Prism.text().using(provider, 'm', config).withProviderOptions(providerOptions).withMessages(messages).asText().then(() => null, (thrown: unknown) => thrown);
 
   return { calls, error };
 }
@@ -194,9 +237,9 @@ function expectedOf(sent: VectorMessage[]): { calls: VectorCall[]; results: Vect
 }
 
 /** A refusal names no id and no content. */
-function expectQuietRefusal(error: unknown): void {
+function expectQuietRefusal(error: unknown, code = 'duplicate_tool_call_id'): void {
   expect(error).toBeInstanceOf(PrismError);
-  expect((error as PrismError).code).toBe('duplicate_tool_call_id');
+  expect((error as PrismError).code).toBe(code);
   expect((error as PrismError).message).not.toMatch(/c1|c2|Sunny|Rainy|Paris|Rome/);
 }
 
@@ -216,8 +259,7 @@ describe('the wire-id vectors', () => {
         const { calls, error } = await send(route, messagesOf(vector, route));
 
         if (vector.expected.refused !== undefined) {
-          expect(vector.expected.refused).toBe('duplicate_tool_call_id');
-          expectQuietRefusal(error);
+          expectQuietRefusal(error, vector.expected.refused);
           expect(calls).toHaveLength(0);
           return;
         }
@@ -286,7 +328,7 @@ function messagesOfItems(items: JsonObject[]): Message[] {
   for (const item of items) {
     if (item.type === 'function_call') {
       if (results.length > 0) { flush(); run = []; }
-      const call = new ToolCall(String(item.id), String(item.name), JSON.parse(String(item.arguments)) as JsonObject, String(item.call_id));
+      const call = new ToolCall(String(item.id), String(item.name), JSON.parse(String(item.arguments)) as JsonObject, String(item.call_id), null, null, typeof item.id === 'string' && item.id !== '' ? item.id : null);
       calls.push(call);
       run.push(call);
     } else if (item.type === 'function_call_output') {
@@ -350,7 +392,7 @@ function messagesOfCore(vector: CoreVector): Message[] {
   return vector.messages.map((message): Message => {
     if (message.role === 'user') return new UserMessage(message.content ?? '');
     if (message.role === 'assistant') {
-      const calls = (message.tool_calls ?? []).map((call) => new ToolCall(call.id, call.name, call.arguments, call.call_id ?? null, call.reasoning_id ?? null, call.reasoning_id !== undefined ? [] : null));
+      const calls = (message.tool_calls ?? []).map((call) => new ToolCall(call.id, call.name, holdsLiteral(call.arguments) ? exactText(call.arguments) : call.arguments, call.call_id ?? null, call.reasoning_id ?? null, call.reasoning_id !== undefined ? [] : null));
       if (calls.length > 0) latest = message.tool_calls ?? [];
       const stored: JsonObject = {};
       if (message.output_items !== undefined) stored.output_items = message.output_items;
@@ -414,7 +456,7 @@ describe('the core wire-id vectors', () => {
   for (const vector of CORPUS.core.vectors) {
     const route: Route = ({ 'openai-responses': 'openai', 'openai-chat': 'chat', mistral: 'mistral', anthropic: 'anthropic' } as const)[vector.provider];
     it(`${route}: ${vector.id} (${vector.title})`, async () => {
-      const { calls, error } = await send(route, messagesOfCore(vector));
+      const { calls, error } = await send(route, messagesOfCore(vector), vector.provider_options ?? {});
 
       if (vector.expected.refused !== undefined) {
         expect(error).toBeInstanceOf(PrismError);
@@ -662,8 +704,8 @@ describe('the minted-id vectors', () => {
       const reply = completeReply(route, vector.response.tool_calls);
       const transport: HttpTransport = () => Promise.resolve({ status: 200, headers: {}, body: reply, rawBody: JSON.stringify(reply) });
       const read = (await Prism.text().using(provider, 'm', { apiKey: 'k', transport, ...format }).withPrompt('go').asText()).toolCalls;
-      // A complete Responses call is its item id, answered under its call_id (resultId).
-      return read.map((call) => (route === 'openai' ? { call, pairing: call.resultId ?? '', item: call.id } : { call, pairing: call.id, item: null }));
+      // A Responses call is answered under its call_id (resultId), and carries the item id the provider gave, if any.
+      return read.map((call) => (route === 'openai' ? { call, pairing: call.resultId ?? '', item: call.providerItemId } : { call, pairing: call.id, item: null }));
     }
     const events = streamEvents(route, vector.response.tool_calls);
     const streamTransport: HttpStreamTransport = () => Promise.resolve({
@@ -675,8 +717,8 @@ describe('the minted-id vectors', () => {
     });
     const seen: Read[] = [];
     for await (const event of Prism.text().using(provider, 'm', { apiKey: 'k', streamTransport, ...format }).withPrompt('go').asStream()) {
-      // A streamed Responses call is its call_id, and the event carries its item id.
-      if (event instanceof ToolCallEvent) seen.push({ call: event.toolCall, pairing: event.toolCall.id, item: route === 'openai' ? event.messageId : null });
+      // A streamed Responses call has the same ids as a complete one.
+      if (event instanceof ToolCallEvent) seen.push(route === 'openai' ? { call: event.toolCall, pairing: event.toolCall.resultId ?? '', item: event.toolCall.providerItemId } : { call: event.toolCall, pairing: event.toolCall.id, item: null });
     }
     return seen;
   }
@@ -685,10 +727,10 @@ describe('the minted-id vectors', () => {
     expect(new Set(CORPUS.core.minted.vectors.map((vector) => vector.provider))).toEqual(new Set(['openai-chat', 'mistral', 'openai-responses', 'anthropic']));
   });
 
-  // A Responses function call received without an item id gets a fresh one,
-  // as its call_id does: the id is the call's identity (its result binds to
-  // it, a host's approval names it), so two parallel such calls must never be
-  // read as one. Each is answered on its own and replayed with its result.
+  // A Responses function call received without an item id has none made up
+  // for it: its id is its call_id (a fresh one when that is missing too), so
+  // two parallel such calls are never read as one. Each is answered on its
+  // own and replayed with its result, with no item id.
   const MINTED = /^openai_[0-9A-HJKMNP-TV-Z]{26}$/;
   for (const [label, calls] of [
     ['no item id', [{ type: 'function_call', call_id: 'call_x', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }, { type: 'function_call', call_id: 'call_y', name: 'probe', arguments: '{"q":"b"}', status: 'completed' }]],
@@ -696,13 +738,12 @@ describe('the minted-id vectors', () => {
     ['neither an item id nor a call_id', [{ type: 'function_call', name: 'probe', arguments: '{"q":"a"}', status: 'completed' }, { type: 'function_call', name: 'probe', arguments: '{"q":"b"}', status: 'completed' }]],
   ] as const) {
     for (const delivery of ['complete', 'streamed'] as const) {
-      it(`openai (${delivery}): two parallel function calls with ${label} get distinct fresh item ids, and each is answered on its own`, async () => {
+      it(`openai (${delivery}): two parallel function calls with ${label} keep no item id, have distinct ids, and each is answered on its own`, async () => {
         const vector = { id: 'no-item-id', title: label, provider: 'openai-responses', delivery: [delivery], response: { tool_calls: calls as unknown as JsonObject[] }, expected: { shape: { unique_in_step: true, replay: 'sent' } } } as unknown as MintedVector;
         const read = await readCalls('openai', vector, delivery);
 
         expect(read).toHaveLength(2);
-        for (const { item } of read) expect(item).toMatch(MINTED);
-        expect(new Set(read.map(({ item }) => item)).size).toBe(2);
+        for (const { item } of read) expect(item).toBeNull();
         // The id a host binds a result (or an approval) to: distinct, never empty.
         const ids = read.map(({ call }) => call.id);
         for (const id of ids) expect(id).not.toBe('');
@@ -727,8 +768,8 @@ describe('the minted-id vectors', () => {
           expect(output.output).toBe(`ok ${String((JSON.parse(String(call.arguments)) as JsonObject).q)}`);
         }
         expect(outputs).toHaveLength(2);
-        // A complete call is replayed under its fresh item id.
-        if (delivery === 'complete') expect(items.map((entry) => entry.id)).toEqual(read.map(({ item }) => item));
+        // Replayed with no item id.
+        for (const entry of items) expect(entry).not.toHaveProperty('id');
       });
     }
   }
@@ -760,7 +801,7 @@ describe('the minted-id vectors', () => {
         const wire = wireOf(route, calls[0]);
         expect(wire.calls.map((call) => pairingId(route, call))).toEqual(pairing);
         expect(wire.results).toEqual(pairing.map((id) => ({ id, content: `ok ${id}` })));
-        if (route === 'openai' && delivery === 'complete') expect(wire.calls.map((call) => call.id)).toEqual(shape.item_ids);
+        if (route === 'openai') expect(wire.calls.map((call) => call.id)).toEqual(shape.item_ids);
       });
     }
   }
@@ -789,7 +830,11 @@ describe("Mistral's nine-character form", () => {
   }
 
   it('moves past a candidate an earlier call already sent', async () => {
-    const { calls, error } = await send('mistral', messagesOf(CORPUS.mistral.bump, 'mistral'));
+    // Each call answered, in order: a call no result answers is not sent.
+    const history = messagesOf(CORPUS.mistral.bump, 'mistral');
+    const asked = CORPUS.mistral.bump.messages.flatMap((message) => message.tool_calls ?? []);
+    history.push(new ToolResultMessage(asked.map((call) => new ToolResult(call.id, call.name, call.arguments, `Sunny in ${String(call.arguments.city)}`))));
+    const { calls, error } = await send('mistral', history);
 
     expect(error).toBeNull();
     expect(wireOf('mistral', calls[0]).calls.map((call) => call.id)).toEqual(expectedOf(CORPUS.mistral.bump.expected.sent).calls.map((call) => call.id));
@@ -924,11 +969,21 @@ describe('replayed provider content', () => {
     expect(wire.results).toEqual([{ id: 'call_1', content: 'Sunny in Paris' }, { id: 'call_1_1', content: 'Rainy in Rome' }]);
   });
 
-  it('openai: a call whose result id is its id keeps the two equal when renamed', async () => {
-    const { calls, error } = await send('openai', turns([['k'], ['k']], true));
+  it('openai: a call whose item id is its call_id keeps the two equal when renamed', async () => {
+    const history = turns([['k'], ['k']], true).map((message) => (message instanceof AssistantMessage
+      ? new AssistantMessage(message.content, message.toolCalls.map((call) => new ToolCall(call.id, call.name, call.arguments, call.resultId, null, null, call.id)))
+      : message));
+    const { calls, error } = await send('openai', history);
 
     expect(error).toBeNull();
     expect(wireOf('openai', calls[0]).calls.map((call) => [call.id, call.callId])).toEqual([['k', 'k'], ['k_1', 'k_1']]);
+  });
+
+  it('openai: a call recorded with no item id, whose id is its call_id, is sent with its call_id only, renamed or not', async () => {
+    const { calls, error } = await send('openai', turns([['k'], ['k']], true));
+
+    expect(error).toBeNull();
+    expect(wireOf('openai', calls[0]).calls.map((call) => [call.id, call.callId])).toEqual([[undefined, 'k'], [undefined, 'k_1']]);
   });
 
   it('anthropic: a stored tool_use that holds no call and shares a call\'s id takes no result, so it is refused', async () => {
@@ -953,8 +1008,8 @@ describe('replayed provider content', () => {
     it(`${route}: replayed content holding no call that sends an id an earlier message sent goes out under a wire id of its own`, async () => {
       const history = turns([['c1']]);
       history.push(new AssistantMessage('', [new ToolCall('c2', 'weather', { city: 'Rome' })], stored));
-      // The stored call is answered: stored content carrying a call nothing answers is not sent.
-      history.push(new ToolResultMessage([new ToolResult('c1', 'other', {}, 'stored answer')]));
+      // The stored call and the call are answered: a call nothing answers is not sent.
+      history.push(new ToolResultMessage([new ToolResult('c1', 'other', {}, 'stored answer'), new ToolResult('c2', 'weather', { city: 'Rome' }, 'Sunny in Rome')]));
       const { calls, error } = await send(route, history);
 
       expect(error).toBeNull();
@@ -1051,7 +1106,8 @@ describe('what a result answers', () => {
   it('openai: no function_call or output of any vector is sent without a call_id', async () => {
     for (const vector of CORPUS.vectors) {
       const { calls } = await send('openai', messagesOf(vector, 'openai'));
-      if (vector.expected.refused !== undefined) continue;
+      // Whether each vector is sent or refused is checked row by row above.
+      if (vector.expected.refused !== undefined || calls.length === 0) continue;
       for (const item of wireOf('openai', calls[0]).list as JsonObject[]) {
         if (item.type !== 'function_call' && item.type !== 'function_call_output') continue;
         expect(typeof item.call_id).toBe('string');
@@ -1113,6 +1169,53 @@ describe('results that share an id', () => {
 
       expect(error).toBeNull();
       expectEachResultWithItsOwnCall(route, wireOf(route, sent[0]));
+    });
+  }
+});
+
+describe('the receipt vectors', () => {
+  const ROUTE: Record<ReceiptVector['provider'], Route> = { 'openai-chat': 'chat', mistral: 'mistral', 'openai-responses': 'openai', anthropic: 'anthropic' };
+
+  for (const vector of CORPUS.core.receipt.vectors) {
+    const route = ROUTE[vector.provider];
+    it(`${route} (${vector.delivery}): ${vector.id} (${vector.title})`, async () => {
+      const provider = route === 'chat' ? 'openai' : route;
+      const format = route === 'chat' ? { apiFormat: 'chat_completions' } : {};
+      let calls: ToolCall[] = [];
+      let code: string | null = null;
+      if (vector.delivery === 'complete') {
+        const reply = vector.response!;
+        const transport: HttpTransport = () => Promise.resolve({ status: 200, headers: {}, body: reply, rawBody: JSON.stringify(reply) });
+        try {
+          calls = [...(await Prism.text().using(provider, 'm', { apiKey: 'k', transport, ...format }).withPrompt('go').asText()).toolCalls];
+        } catch (error) {
+          code = error instanceof PrismError ? error.code : String(error);
+        }
+      } else {
+        const streamTransport: HttpStreamTransport = () => Promise.resolve({
+          status: 200,
+          headers: {},
+          chunks: (async function* () {
+            yield vector.sse!.map((frame) => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`).join('');
+          })(),
+        });
+        for await (const event of Prism.text().using(provider, 'm', { apiKey: 'k', streamTransport, ...format }).withPrompt('go').asStream()) {
+          if (event instanceof ToolCallEvent) calls.push(event.toolCall);
+          if (event instanceof ErrorEvent) code = event.code;
+        }
+      }
+
+      if (vector.expected.refused !== undefined) {
+        expect(code).toBe(vector.expected.refused);
+        return;
+      }
+      // This port runs no tool loop: a complete response that finishes on
+      // its calls is refused as such once they are read (a repeated id is
+      // refused before that, above), so its calls are checked on a stream
+      // only. A complete one must reach that refusal and no other.
+      if (code === 'tool_loop_not_supported' && vector.delivery === 'complete') return;
+      expect(code).toBeNull();
+      expect(calls.map((call) => ({ id: call.id, name: call.name, arguments: call.parsedArguments(), ...(route === 'openai' ? { call_id: call.resultId } : {}) }))).toEqual(vector.expected.calls);
     });
   }
 });

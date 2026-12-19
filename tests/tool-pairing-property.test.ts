@@ -490,13 +490,21 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
         if (refused !== null || body === null) {
           // Only a hazard may stop a request, and nothing may be sent first.
           problems = hazard[provider] && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), ${hazard[provider] ? 'a hazard' : 'with no hazard'}`];
-          // Stored content carrying a call nothing holds or answers: only a stray entry is.
+          // Refused as unreplayable: stored content carrying a call nothing
+          // holds or answers (a stray entry; Mistral stores nothing), or a turn
+          // left incomplete (a result naming no call, or one sent a turn late,
+          // leaving its call unanswered when the next turn starts).
           if (refused === 'unreplayable_stored_content') {
-            if (!shape.stray || provider === 'mistral') problems.push(`refused as unreplayable stored content with no stray entry`);
-            else strayRefused[provider] += 1;
+            const stray = shape.stray && provider !== 'mistral';
+            if (!stray && !shape.ghost && !shape.late) problems.push(`refused as unreplayable stored content with no stray entry and no incomplete turn`);
+            else if (stray) strayRefused[provider] += 1;
           }
           if (problems.length === 0) refusedRight += 1;
         } else {
+          // A result naming no call is never sent; nor is a result a turn
+          // late on a wire whose turns end where the next assistant message
+          // starts (on Responses a run of calls continues until a result).
+          if (shape.ghost || (provider !== 'openai' && shape.late)) throw new Error(`${provider}, seed ${seed} (replay: PRISM_PROPERTY_BASE_SEED=${seed} PRISM_PROPERTY_EXAMPLES=1): sent with ${shape.ghost ? 'a result naming no call' : 'a result a turn late'}`);
           problems = groundTruth(provider, body, expected, answers);
           sent[provider] = true;
           if (shape.malformed) malformedSent[provider] += 1;
@@ -518,7 +526,6 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
       expect(strayRefused.anthropic, 'Anthropic stray entries refused as unreplayable stored content').toBeGreaterThan(0);
       expect(seen.some(({ shape, sent }) => shape.items && shape.noResultId && sent.openai), 'OpenAI calls with no result id, sent').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.itemIdShape && shape.droppedResultId && sent.openai), 'OpenAI results with no result id resolved through a held call, sent').toBe(true);
-      expect(seen.some(({ shape, sent }) => shape.ghost && sent.openai), 'an OpenAI result naming no call, passed through').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.identical && sent.openai), 'two identical OpenAI calls, sent').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.repeated && shape.items && sent.openai), 'repeated ids with OpenAI stored items, sent').toBe(true);
       expect(seen.some(({ shape, sent }) => shape.repeated && shape.blocks && sent.anthropic), 'repeated ids with Anthropic stored blocks, sent').toBe(true);
@@ -619,11 +626,25 @@ describe('G-416 fixed conversations that must be sent and pair', () => {
   // A result answers the latest assistant message with tool calls before it;
   // one naming a call of an earlier message, whose id that message already
   // sent, cannot be told apart from an answer to it, and is refused.
-  it('openai: calls no output came between are one turn, whatever messages did, so their results pair with them', async () => {
-    const { body, refused } = await attempt('openai', [
+  it('openai: a result after a user message is late, even for calls no output came between: refused, sending nothing', async () => {
+    const { refused, requests } = await attempt('openai', [
       new UserMessage('q'),
       new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_c', 'lookup', { q: 3 })]),
       new UserMessage('q2'),
+      new AssistantMessage('', [new ToolCall('call_b', 'search', { q: 2 })]),
+      new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a'), new ToolResult('call_c', 'lookup', { q: 3 }, 'rc')]),
+      new UserMessage('t'),
+    ]);
+
+    expect(refused).toBe('duplicate_tool_call_id');
+    expect(requests).toBe(0);
+  });
+
+  it('openai: calls no output came between are one turn, whatever assistant messages did, so their results pair with them', async () => {
+    const { body, refused } = await attempt('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_c', 'lookup', { q: 3 })]),
+      new AssistantMessage('between', []),
       new AssistantMessage('', [new ToolCall('call_b', 'search', { q: 2 })]),
       new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a'), new ToolResult('call_c', 'lookup', { q: 3 }, 'rc')]),
       new UserMessage('t'),
