@@ -7,7 +7,7 @@ import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
+import { attributesToSend, refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
 import { ToolCall } from '../../../value-objects/tool-call.js';
 import { CacheStability } from '../../../enums.js';
 import type { CacheMarkOrigin } from '../cache-control.js';
@@ -67,7 +67,7 @@ export function mapMessages(messages: readonly Message[], options: MessageMapOpt
  * @throws PrismError code `unreplayable_stored_content`
  */
 export function mapMessagesWithMarks(messages: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
-  refuseReservedAttributes(messages);
+  const attributes = refuseReservedAttributes(messages);
   refuseInvalidToolCallIds(messages);
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
@@ -102,7 +102,7 @@ export function mapMessagesWithMarks(messages: readonly Message[], options: Mess
             ...message.images().map(mapImage),
             ...message.documents().map(mapDocument),
           ],
-          ...message.additionalAttributes,
+          ...attributesToSend(attributes, message),
         });
         break;
       case 'assistant':

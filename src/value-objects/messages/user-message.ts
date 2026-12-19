@@ -24,9 +24,9 @@ export class UserMessage extends MessageOptions {
   /**
    * Attributes that are SPREAD at item level when the message is mapped, so
    * they land as siblings of `role` and `content` rather than nested under a
-   * key of their own.
+   * key of their own. A frozen copy, fixed on the message when it is built.
    */
-  readonly additionalAttributes: Readonly<JsonObject>;
+  declare readonly additionalAttributes: Readonly<JsonObject>;
 
   constructor(
     content: string,
@@ -36,7 +36,12 @@ export class UserMessage extends MessageOptions {
     super();
     this.content = content;
     this.additionalContent = [...additionalContent, new Text(content)];
-    this.additionalAttributes = { ...additionalAttributes };
+    Object.defineProperty(this, 'additionalAttributes', {
+      value: Object.freeze({ ...additionalAttributes }),
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
   }
 
   protected copy(): this {
