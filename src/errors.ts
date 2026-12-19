@@ -115,6 +115,9 @@ export class PrismError extends Error {
 
   readonly responseBody: string | null;
 
+  /** The tool a tool call failure is about, for logs; never in the message. */
+  toolName: string | null = null;
+
   constructor(code: PrismErrorCode, message: string, options: PrismErrorOptions = {}) {
     super(message, 'cause' in options ? { cause: options.cause } : undefined);
 
@@ -257,12 +260,16 @@ export class PrismError extends Error {
     return new PrismError('unsupported_provider_action', `${action} is not supported by ${provider}.`);
   }
 
+  /**
+   * Unusable tool call arguments. The text is fixed and names no tool, byte for
+   * byte the same in every language: a tool name is chosen by the model, and
+   * this text can reach it. The name is kept on `toolName` for logs.
+   */
   static malformedToolCallArguments(toolName: string, cause?: unknown): PrismError {
-    return new PrismError(
-      'malformed_tool_call_arguments',
-      `Tool call arguments for tool ${toolName} are not valid JSON.`,
-      { cause },
-    );
+    const error = new PrismError('malformed_tool_call_arguments', 'The arguments of this tool call are not valid JSON.', { cause });
+    error.toolName = toolName;
+
+    return error;
   }
 
   static toolCallArgumentsNotAnObject(toolName: string): PrismError {
