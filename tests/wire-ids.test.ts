@@ -456,7 +456,41 @@ const CORE_ROUTES = { 'openai-responses': 'openai', 'openai-chat': 'chat', mistr
 
 /** Reads one core vector row; a row this runner cannot read fails the run rather than passing unread. */
 function readCoreRow(row: unknown): CoreVector {
-  return row as CoreVector;
+  const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+  const id = object(row) && typeof row.id === 'string' ? row.id : '?';
+  const unreadable = (why: string): never => {
+    throw new Error(`Unreadable core vector row ${id}: ${why}`);
+  };
+  const onlyKeys = (value: Record<string, unknown>, allowed: readonly string[], where: string): void => {
+    const extra = Object.keys(value).filter((key) => !allowed.includes(key));
+    if (extra.length > 0) unreadable(`${where} carries ${extra.join(', ')}, which this runner does not read`);
+  };
+  const list = (value: unknown, where: string): unknown[] => (Array.isArray(value) ? value : unreadable(`${where} is not a list`));
+  if (!object(row)) return unreadable('it is not an object');
+  onlyKeys(row, ['id', 'title', 'provider', 'provider_options', 'messages', 'expected'], 'the row');
+  if (typeof row.id !== 'string' || row.id === '' || typeof row.title !== 'string') unreadable('it has no id or title');
+  if (typeof row.provider !== 'string' || !Object.hasOwn(CORE_ROUTES, row.provider)) unreadable(`provider ${String(row.provider)} is not one this runner sends to`);
+  if (row.provider_options !== undefined && !object(row.provider_options)) unreadable('provider_options is not an object');
+  const messageKeys: Record<string, readonly string[]> = {
+    user: ['role', 'content'],
+    assistant: ['role', 'content', 'tool_calls', 'output_items', 'content_blocks'],
+    tool_results: ['role', 'results'],
+  };
+  for (const [index, message] of list(row.messages, 'messages').entries()) {
+    if (!object(message) || typeof message.role !== 'string' || !Object.hasOwn(messageKeys, message.role)) unreadable(`message ${index} has no role this runner reads`);
+    const read = message as Record<string, unknown> & { role: string };
+    onlyKeys(read, messageKeys[read.role]!, `message ${index}`);
+    for (const key of ['tool_calls', 'output_items', 'content_blocks', 'results']) if (read[key] !== undefined) list(read[key], `message ${index} ${key}`);
+  }
+  const expected = object(row.expected) ? row.expected : unreadable('expected is not an object');
+  const body = row.provider === 'openai-responses' ? 'items' : 'messages';
+  onlyKeys(expected, [body, 'refused'], 'expected');
+  const columns = [body, 'refused'].filter((key) => expected[key] !== undefined);
+  if (columns.length !== 1) unreadable(`expected names ${columns.length === 0 ? 'neither' : 'both'} ${body} and refused`);
+  if (expected.refused !== undefined && (typeof expected.refused !== 'string' || expected.refused === '')) unreadable('expected.refused is not a code');
+  if (expected[body] !== undefined) list(expected[body], `expected.${body}`);
+
+  return row as unknown as CoreVector;
 }
 
 /** Runs one core vector row through the public send and compares the wire body byte for byte. */
