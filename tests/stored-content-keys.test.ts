@@ -9,7 +9,9 @@ import {
   UserMessage,
 } from '../src/index.js';
 import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
-import { refuseAmbiguousStoredContent } from '../src/value-objects/messages/message-attributes.js';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { STRUCTURAL_KEYS, refuseAmbiguousStoredContent } from '../src/value-objects/messages/message-attributes.js';
 
 // The 30e9d74 audit (W1, W2): stored provider content is replayed with all its
 // keys, while the checks here read only the exact `id` / `call_id` / `type`.
@@ -165,7 +167,10 @@ describe('legitimate stored replays still go out unchanged', () => {
     ]);
 
     expect(code).toBeNull();
-    expect((body.messages as JsonObject[])[1]).toEqual({ role: 'assistant', content: blocks });
+    // The reply's own mark is dropped (the provider's content never carries
+    // the host's caching intent); everything else goes as stored.
+    const { cache_control: _dropped, ...toolUse } = blocks[2]!;
+    expect((body.messages as JsonObject[])[1]).toEqual({ role: 'assistant', content: [blocks[0], blocks[1], toolUse] });
   });
 
   it('openai: stored output items with status and item ids', async () => {
@@ -196,12 +201,15 @@ describe('refuseAmbiguousStoredContent', () => {
   it.each([
     [{ id: 'x', ID: 'y' }], [{ Id: 'x' }], [{ call_id: 'x', CALL_ID: 'y' }], [{ '\uff49d': 'x' }],
     [{ 'tool_u\u017fe_id': 'x' }], [{ '\u{1D42D}ype': 'tool_use' }], [{ a: 1, A: 2 }], [{ Role: 'assistant' }], [{ Output: 'x' }],
+    // The shared ASCII rule: any non-ASCII key, whatever a fold makes of it
+    // (a decoder ignoring case as Java does reads a dotless i as I).
+    [{ 'call_ıd': 'x' }], [{ 'call_İd': 'x' }], [{ 'café': 1 }],
     [{ Type: 'x' }], [{ Input: {} }], [{ Arguments: '{}' }], [{ Name: 'x' }], [{ Content: [] }], [{ Tool_Use_Id: 'x' }], [{ CALL_ID: 'x' }], [{ ID: 'x' }],
   ])('refuses %o', (object) => {
     expect(code({ type: 'text', ...object } as JsonObject)).toBe('unreplayable_stored_content');
   });
 
-  it.each([[{ id: 'x', type: 'tool_use', name: 'f', input: {}, cache_control: {} }], [{ type: 'thinking', thinking: 't', signature: 's' }], [{ Status: 'x' }], [{ 'call_\u0131d': 'x' }], [{ 'call_\u0130d': 'x' }]])(
+  it.each([[{ id: 'x', type: 'tool_use', name: 'f', input: {}, cache_control: {} }], [{ type: 'thinking', thinking: 't', signature: 's' }], [{ Status: 'x' }], [{ 'x-y.z': 'x' }]])(
     'accepts %o',
     (object) => {
       expect(code({ type: 'text', ...object } as JsonObject)).toBeNull();
@@ -247,4 +255,33 @@ describe('refuseAmbiguousStoredContent', () => {
     expect(() => refuseAmbiguousStoredContent([first, { type: 'tool_use', id: 'a', ID: 'b', name: 'T', input: {} }])).toThrow(PrismError);
     expect(() => refuseAmbiguousStoredContent([first, first, { type: 'ToolUse', id: 'a', name: 'T', input: {} }])).toThrow(PrismError);
   });
+});
+
+
+// One fixture, byte-identical in particle-academy/prism, prism-ts, prism-py and
+// prism-parity: the structural key set, the positions each language checks, and
+// the vectors, so the three cannot drift apart.
+describe('the shared stored-content key fixture', () => {
+  const bytes = readFileSync(new URL('./fixtures/stored-content-keys.json', import.meta.url));
+  const fixture = JSON.parse(bytes.toString('utf8')) as { structural: string[]; positions: Record<string, Record<string, string[]>>; vectors: Array<{ keys: string[]; refused: boolean; why: string }> };
+
+  it('is the pinned one', () => {
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe('93945290ea2a19ccb8809354808a4e4608a9dee92f226dcb7d6e4ce17e104205');
+  });
+
+  it('names the structural keys and the positions this port checks', () => {
+    expect([...STRUCTURAL_KEYS].sort()).toEqual([...fixture.structural].sort());
+    expect(fixture.positions.ts).toEqual({ anthropic: ['content_blocks', 'thinking_blocks'], openai: ['output_items'] });
+  });
+
+  for (const vector of fixture.vectors) {
+    it(`${vector.refused ? 'refuses' : 'sends'}: ${vector.why}`, () => {
+      const block: JsonObject = {};
+      for (const key of vector.keys) Object.defineProperty(block, key, { value: 'text', enumerable: true, writable: true, configurable: true });
+      if (!Object.prototype.hasOwnProperty.call(block, 'type')) block.type = 'text';
+      const run = (): void => { refuseAmbiguousStoredContent([block]); };
+      if (vector.refused) expect(run).toThrow(expect.objectContaining({ code: 'unreplayable_stored_content' }) as unknown as Error);
+      else expect(run).not.toThrow();
+    });
+  }
 });

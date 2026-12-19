@@ -15,6 +15,7 @@ import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import type { StreamFailureUsage } from '../../value-objects/stream-failure-usage.js';
 import { StreamFailureUsageTracker } from '../../streaming/failure-usage.js';
+import { resolveMistralToolCallId } from '../../internal/tool-call-id.js';
 
 /**
  * Mistral's chat-completions stream, which needs MEMORY.
@@ -106,7 +107,7 @@ export class MistralStreamMapper {
         // Flushed at the END, once the arguments are whole. Emitting a tool
         // call while its JSON is still arriving hands a consumer a fragment
         // that will not parse.
-        events.push(new ToolCallEvent(new ToolCall(call.id, call.name, call.args === '' ? '{}' : call.args), this.#messageId));
+        events.push(new ToolCallEvent(new ToolCall(resolveMistralToolCallId(call.id), call.name, call.args === '' ? '{}' : call.args), this.#messageId));
       }
 
       // Usage stays NULL when Mistral reported none, rather than becoming a
@@ -146,7 +147,8 @@ export class MistralStreamMapper {
       const existing = this.#toolCalls.get(index) ?? { id: '', name: '', args: '' };
 
       this.#toolCalls.set(index, {
-        id: readString(raw.id, '') || existing.id,
+        // The first id a fragment carries is kept.
+        id: existing.id || readString(raw.id, ''),
         name: readString(fn.name, '') || existing.name,
         args: ToolCall.appendArgumentFragment(existing.args, fn.arguments),
       });

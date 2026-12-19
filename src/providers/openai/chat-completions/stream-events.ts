@@ -18,6 +18,7 @@ import { ToolCall } from '../../../value-objects/tool-call.js';
 import type { Usage } from '../../../value-objects/usage.js';
 import { mapChatFinishReason } from './maps.js';
 import { chatUsage } from './parse-response.js';
+import { resolveToolCallId } from '../../../internal/tool-call-id.js';
 
 /**
  * The OpenAI chat-completions stream, after the reference's
@@ -136,7 +137,7 @@ export class ChatCompletionsStreamMapper {
 
       for (const call of this.#toolCalls.values()) {
         // Flushed once the arguments are whole, never as fragments.
-        events.push(new ToolCallEvent(new ToolCall(call.id, call.name, call.args), this.#messageId));
+        events.push(new ToolCallEvent(new ToolCall(resolveToolCallId(call.id, 'openai'), call.name, call.args), this.#messageId));
       }
 
       this.#finishReason = FinishReason.ToolCalls;
@@ -222,7 +223,8 @@ export class ChatCompletionsStreamMapper {
       const existing = this.#toolCalls.get(index) ?? { id: '', name: '', args: '' };
 
       this.#toolCalls.set(index, {
-        id: readString(raw.id, '') || existing.id,
+        // The first id a fragment carries is kept.
+        id: existing.id || readString(raw.id, ''),
         name: readString(fn.name, '') || existing.name,
         args: ToolCall.appendArgumentFragment(existing.args, fn.arguments),
       });

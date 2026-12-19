@@ -1,3 +1,4 @@
+import { refuseRepeatedReceivedIds } from '../../value-objects/messages/tool-call-ids.js';
 import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
@@ -21,6 +22,7 @@ import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { mapFinishReason } from './maps/finish-reason-map.js';
 import { responseContentBlocks, thinkingBlocks } from './replay.js';
+import { resolveToolCallId } from '../../internal/tool-call-id.js';
 
 export interface ParseTextResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -46,6 +48,10 @@ export function parseTextResponse(
 ): TextResponse {
   const data = validateResponse(rawBody);
   const finishReason = mapFinishReason(data);
+
+  // Calls the model sent under one id are refused before anything else is
+  // said about them, the tool loop this port does not run included.
+  refuseRepeatedReceivedIds(mapToolCalls(readArray(data.content)));
 
   if (finishReason === FinishReason.ToolCalls) {
     throw PrismError.toolLoopNotSupported();
@@ -166,10 +172,12 @@ function mapToolCalls(content: readonly JsonValue[]): ToolCall[] {
     .map(
       (block) =>
         new ToolCall(
-          readString(block.id, ''),
+          // A call the provider sent no id for gets a fresh one.
+          resolveToolCallId(readString(block.id, ''), 'anthropic'),
           readString(block.name, ''),
-          // An object on the wire, unlike the Responses API's JSON string.
-          block.input === undefined ? {} : ToolCall.storableArguments(block.input),
+          // An object on the wire, unlike the Responses API's JSON string. A
+          // call with no input field has no usable arguments.
+          ToolCall.storableArguments(block.input),
           null,
         ),
     );

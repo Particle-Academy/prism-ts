@@ -232,6 +232,43 @@ letters, digits, hyphens and dots, or an IPv6 address in brackets: a percent
 escape, a backslash, an underscore, an IPv6 zone id, an invisible character or a
 non-ASCII character is still refused.
 
+### Tool call ids on the wire
+
+A provider pairs each tool result with its call by id, so a request never sends
+two calls under one id. When an id repeats (a server that numbers every
+response's calls from `0` or `call_0`, two calls with one id in a single step),
+the first occurrence is sent as it is and each later one under an id of its own
+(`call_0_1`, or on Mistral nine letters and digits), with its result under the
+same id. What a provider stored with a turn keeps its ids ahead of anything
+appended to it. Only the request is rewritten; your stored messages keep their
+ids.
+
+A result answers the latest assistant turn with tool calls before it (on OpenAI
+Responses, the latest run of calls no result came between). When that turn
+repeats a call id, its results are sent in the order of its calls where each
+result's id, or its id and tool name, names exactly one call; otherwise they
+keep the order you gave them. Results naming one id then answer that id's calls
+strictly in order. When which call a result
+answers cannot be known (an id with fewer results than calls, or more, a result
+whose tool name or arguments are not those of the call it pairs with where that
+call's id appears more than once in the request, or a result for an earlier
+turn) the request is refused with `duplicate_tool_call_id` before anything is
+sent. A tool call or result with an empty id is refused with
+`invalid_tool_call_id`.
+
+A streamed OpenAI Responses tool call has a different shape from a complete
+one, and from the PHP reference's streamed call. Read whole, a call's `id` is
+its item id and its `resultId` is its `call_id`. Streamed, the `ToolCall`'s
+`id` is its `call_id` and it has no `resultId`; the item id is the
+`ToolCallEvent`'s `messageId`. The reference gives a streamed call the
+complete shape. Both shapes are sent and paired by their `call_id`.
+
+Provider tools (`withProviderTools()`) are sent on Anthropic and OpenAI
+Responses. Mistral and OpenAI Chat Completions have no mapping for them and
+refuse such a request with `provider_tools_unsupported`. An option that would
+replace a provider tool's own `type` (or, on Anthropic, `name`) is refused with
+`reserved_provider_tool_option`.
+
 ### Prompt caching
 
 Caching is declared on the request; what reaches the wire is each provider's
@@ -274,20 +311,78 @@ On Anthropic:
   are dropped to fit; the caller's own marks never are. A request whose own
   marks cannot all be sent is refused with `cache_breakpoint_conflict` before
   anything is sent.
-- Tool output is data. A `cache_control` inside a tool-result block
-  (`tool_result`, or a server or MCP tool's `*_tool_result` in replayed stored
-  content) is stripped before the wire, never counted against the four and
-  never a refusal; the caller's stored content is not modified. A mark on the
-  tool-result block itself is kept only when you placed it (`cacheType` on a
-  tool result message, or `tool_result_cache_type`). A local tool's output is
-  sent as text, so a mark in it is never one.
-- Every mark dropped or stripped is reported before the request is sent: to
-  the provider's `onCacheMarksDropped` hook when set (one entry per mark),
-  else as process warnings with code `PRISM_CACHE_MARK_DROPPED`, one per
-  origin, location and reason with a `count`. Each names the origin
-  (`automatic`, `derived` or `tool_output`), the location
-  (`messages.1.content.1`; a stripped tool-output mark is named at its
-  tool-result block) and the reason.
+- Tool output is data, on EVERY provider. A `cache_control` anywhere in a
+  tool result is stripped before any provider maps the request
+  (`TextRequest.messages()`), so Chat Completions, Mistral and every gateway
+  speaking their format (OpenRouter, Requesty, any `configureProviders()`
+  entry), which send a tool's result as returned, never pass one on; a
+  provider registered later reads the same messages. On Anthropic a
+  `cache_control` inside a replayed `*_tool_result` block is stripped too.
+  The strip runs on every read, and reads each value once into the plain
+  copy that is sent, so a mark written into tool output after the request
+  was built, or output that reads differently a second time, gets none
+  through. A null `cache_control` goes too. A tool's string output is text
+  and is sent as it is, whatever JSON it holds. None is counted against the
+  four or refused, and the caller's messages are not modified. Tool output
+  that refers to itself, nests deeper than 480 containers (as
+  particle-academy/prism counts them; `toJSON` results included), or would
+  be more than 1,000,000 JSON values (a shared value counted once per place;
+  an array judged by its length before anything is allocated for it),
+  or holds `Infinity` or `NaN`,
+  is refused with `invalid_tool_output` before anything is sent. A value
+  shared by several references is copied once per read, and every reference
+  gets the stripped copy. A mark on the tool result itself is kept only when you placed
+  it through the cache API (`cacheType` on a tool result message, or
+  `tool_result_cache_type`, on Anthropic). In tool output the key is a mark
+  in any ASCII case (`Cache_Control`, `CACHE_CONTROL`), and each one is
+  removed and counted; only A-Z is folded, so a key with any other character
+  is data. A replayed Anthropic block is a tool result when it holds a
+  top-level `tool_use_id`, or its type is `tool_result` or ends in
+  `_tool_result`, so a stored block cannot carry a mark through by naming its
+  type something new. A tool call (`tool_use`, or a type ending in `_use` such
+  as `server_tool_use` and `mcp_tool_use`) has its `input` value sent exactly
+  as stored; every other key of it is tool output, its marks stripped and
+  reported like a tool result's. Marks are reported under the block's
+  `tool_use_id`, or its `id` when it has none, and a block that answers a call
+  has its own mark reported too. Any other replayed block loses
+  only its own `cache_control`. Each tool result's output is read once per
+  send: the body and the report are built from that one read, and sending the
+  same request again reads, strips and reports it again. Replayed stored content
+  (Anthropic `content_blocks` and `thinking_blocks`, OpenAI `output_items`)
+  whose `type` is not one plain lower-case name, or that holds a key with a
+  non-ASCII code point, two keys equal once A-Z alone is lower-cased, or a
+  case variant of a structural key (`ID`, `Call_Id`, `Cache_Control`), is refused with
+  `unreplayable_stored_content` before anything is sent.
+  A replayed reply is sent without the `cache_control` it was stored with
+  (only that key, at the top of each block; the rest as stored).
+- Every mark dropped or stripped is reported before the request is sent, in
+  ONE call per request with drops (never with an empty list): to the pending
+  request's `withOnCacheMarksDropped(hook)` when set, else the provider's
+  `onCacheMarksDropped` hook (Anthropic, OpenAI, Mistral, and per call on a
+  compatible provider; one entry per mark, complete for every send, the same
+  tool result's marks again on a second send), else as process warnings with
+  code `PRISM_CACHE_MARK_DROPPED`. A hook that throws stops the request:
+  nothing is sent, and the error reaches the caller as thrown. Each mark
+  carries `step`, the request of the call it came from; it is always 0 here,
+  because the core runs no tool loop (see "Not included" under Scope), so
+  each call is one request and a caller's own loop sees each call reported
+  separately. `TextRequest.droppedCacheMarks()` is everything the call
+  reported, a breakpoint budget's drops included. A
+  stripped mark is `{origin: 'tool_output', reason: 'tool_output', type, id, step}`,
+  reported as its request is read for sending (a stream's on its first
+  iteration). Whether or not a hook is set, each tool result (and each
+  replayed tool result, per stored turn, type and id) is also warned
+  ONCE, however often it is read or sent, as the same line
+  particle-academy/prism logs:
+  `Prism: dropped 2 tool_output cache breakpoint(s) from "tool_result" "call_1" (tool output is data and never places a breakpoint).`
+  The type and id are JSON strings with `"` and the backslash escaped, and
+  C0, DEL, C1, U+061C, U+2028/2029, the bidi controls and U+FEFF written as
+  `\uXXXX` (a tab too: no short forms), so an id cannot break, forge
+  or visually reorder the line. A
+  dropped breakpoint names its origin (`automatic` or `derived`), location
+  and reason, warned one line per origin, location and reason with a
+  `count`. Marks stripped from tool results and breakpoints the budget
+  dropped may arrive in separate calls.
 
 ```ts
 Prism.text().using('anthropic', 'claude-sonnet-5-5', {

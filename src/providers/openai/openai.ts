@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { canonicalJson, isJsonObject } from '../../json.js';
 import type { JsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
+import type { CacheMarkReport } from '../../cache-marks.js';
 import type { StructuredRequest } from '../../structured/request.js';
 import type { StructuredResponse } from '../../structured/response.js';
 import { structuredFromTextResponse } from '../../structured/from-text.js';
@@ -57,7 +58,7 @@ import type { StreamEvent } from '../../streaming/events.js';
 import { sseData } from '../../streaming/sse.js';
 import { ErrorEvent } from '../../streaming/events.js';
 import { failureAwareSse, StreamFailureUsageTracker } from '../../streaming/failure-usage.js';
-import { mapStreamEvent } from './stream-events.js';
+import { mapStreamEvent, ResponsesStreamCalls } from './stream-events.js';
 import type { TextRequest } from '../../text/request.js';
 import type { TextResponse } from '../../text/response.js';
 import { Provider } from '../provider.js';
@@ -92,6 +93,12 @@ export interface OpenAIConfig {
   transport?: HttpTransport;
   streamTransport?: HttpStreamTransport;
   binaryTransport?: HttpBinaryTransport;
+  /**
+   * Hears every cache mark a request dropped, before it is sent: a mark
+   * stripped from tool output among them. Unset, each is reported as a process
+   * warning with code `PRISM_CACHE_MARK_DROPPED`.
+   */
+  onCacheMarksDropped?: CacheMarkReport;
 }
 
 /** @internal Read by the registry's per-call url policy. */
@@ -130,6 +137,8 @@ export class OpenAI extends Provider {
 
   constructor(config: OpenAIConfig = {}) {
     super();
+    // Anything but a function (an untyped config) still reports, as warnings.
+    if (typeof config.onCacheMarksDropped === 'function') this.cacheMarkReport = config.onCacheMarksDropped;
 
     if (config.ignoreEnvironment === true) {
       if (typeof config.url !== 'string') {
@@ -211,6 +220,7 @@ export class OpenAI extends Provider {
     }
 
     const failure = new StreamFailureUsageTracker('openai');
+    const calls = new ResponsesStreamCalls();
     for await (const payload of failureAwareSse(sseData(response.chunks), () => failure.snapshot())) {
       if (payload instanceof ErrorEvent) { yield payload; continue; }
       const parsed = parsePayload(payload);
@@ -219,6 +229,11 @@ export class OpenAI extends Provider {
         break;
       }
       failure.record(parsed);
+      const refusal = calls.check(parsed);
+      if (refusal !== null) {
+        yield new ErrorEvent(refusal.code, refusal.message, undefined, undefined, false, failure.snapshot());
+        return;
+      }
       const event = mapStreamEvent(parsed, failure.snapshot());
 
       if (event !== null) {

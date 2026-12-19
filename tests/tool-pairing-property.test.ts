@@ -22,7 +22,7 @@ import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from 
 // calls, with or without stored provider content, then one result per call.
 // Ids come from a small pool (so repeated, empty and provider-shaped `call_*`
 // / `fc_*` ids occur, in any order) or are made distinct. Stored content
-// holds some of the turn's own calls and, sometimes, a decoy: a stored call
+// holds some of the turn's own calls and, sometimes, a stray entry: a stored call
 // sharing an id with one of the turn's calls but with another name or other
 // arguments, which must never stand in for that call. Each conversation is
 // sent through Prism.text().withMessages() to every provider with a recording
@@ -34,15 +34,18 @@ import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from 
 // (with or without a result id); results sent a turn late, and in any order;
 // and, sometimes, two calls of a turn with the same name and arguments.
 //
-// Anthropic and OpenAI refuse, before sending anything, a request in which two
-// calls or two results would be sent with the same id
-// (`duplicate_tool_call_id`). OpenAI also refuses a result it cannot pair with
-// exactly one function_call (`unresolved_tool_result`). The oracle below
-// derives both from the wire: which function_calls the request carries, under
-// which call_id, and how many of them a result could be paired with (two, or
-// none, is ambiguous). Every request that IS sent is then checked against the
-// ground truth the generator knows: each result goes out under the call_id of
-// the very call it answers.
+// Every call goes out under a wire id no earlier one of the request used, so
+// ids repeated across turns, or within one, never stop a request: a
+// conversation with none of the hazards below MUST be sent, on every
+// provider. A hazard (a result a turn late, a result naming no call, an empty
+// id, a stray stored entry, unusable arguments, and on OpenAI a result id that
+// disagrees with its call) may be refused, with nothing sent. Every request
+// that IS sent is checked against the ground truth the generator knows, read
+// off the wire alone: no two calls or results share an id, each turn sends
+// exactly its calls (by name and arguments), and each result goes out under
+// the id of the very call it answers. Results naming one id within a turn
+// are delivered in the order of their calls, as a host must deliver them:
+// the wire cannot tell such results apart, so their order is the contract.
 //
 // Normal CI runs a fixed seed set. PRISM_PROPERTY_EXAMPLES sets how many
 // conversations, PRISM_PROPERTY_BASE_SEED where they start.
@@ -85,24 +88,25 @@ const ID_POOL = ['a', 'b', '', 'toolu_1', 'call_a', 'call_', 'fc_a'];
 /** What a provider sent as one call: the id its result must carry, the name, the canonical arguments. */
 interface Sent { key: string; name: string; args: string }
 
+type Provider = 'anthropic' | 'openai' | 'mistral';
+
 /** What one assistant turn must send, per provider. */
-interface Expected { anthropic: Sent[]; openai: Sent[] }
+interface Expected { anthropic: Sent[]; openai: Sent[]; mistral: Sent[] }
 
 /** A result as sent: the id it goes out under, and its content. */
 interface Delivered { key: string; content: string }
 
 interface Shape {
   steps: number; repeated: boolean; empty: boolean; blocks: boolean; items: boolean; fallback: boolean; thinking: boolean;
-  partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; decoy: boolean;
-  malformed: boolean; malformedUncertain: boolean; malformedIdShared: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; ghostPassThrough: boolean; late: boolean; identical: boolean;
-  anthropicCollides: boolean; openaiCollides: boolean; openaiUnresolved: boolean;
+  partial: boolean; noResultId: boolean; mixed: boolean; streamShape: boolean; itemIdShape: boolean; stray: boolean;
+  malformed: boolean; droppedResultId: boolean; wrongResultId: boolean; ghost: boolean; late: boolean; identical: boolean;
 }
 
 /** An OpenAI function_call the request must carry: the call it is (null for a stored item holding none), its call_id, its item id if any. */
 interface Emitted { call: ToolCall | null; wire: string; itemId: string | undefined }
 
 /** A result of the conversation: the call it really answers (null when it names none), and what it was sent with. */
-interface Answer { call: ToolCall | null; toolCallId: string; resultId: string | null; content: string }
+interface Answer { call: ToolCall | null; toolCallId: string; resultId: string | null; content: string; step: number }
 
 const canonical = (args: JsonValue): string => JSON.stringify(args);
 
@@ -131,20 +135,17 @@ const argsOf = (call: ToolCall): JsonObject => (call.hasMalformedArguments() ? {
  * non-empty call_id, and no other function_call is sent under the result's
  * own id. Anything else is two candidate pairings or none: refused.
  */
-function generate(seed: number): { messages: Message[]; shape: Shape; expected: Expected[]; anthropicWant: string | null; openaiWant: Set<string>; openaiResults: Delivered[]; anthropicResults: Delivered[] } {
+function generate(seed: number): { messages: Message[]; shape: Shape; expected: Expected[]; answers: Answer[]; hazard: Record<Provider, boolean> } {
   const rng = new Rng(seed);
   const messages: Message[] = [];
   const shape: Shape = {
     steps: 0, repeated: false, empty: false, blocks: false, items: false, fallback: false, thinking: false,
-    partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, decoy: false,
-    malformed: false, malformedUncertain: false, malformedIdShared: false, droppedResultId: false, wrongResultId: false, ghost: false, ghostPassThrough: false, late: false, identical: false,
-    anthropicCollides: false, openaiCollides: false, openaiUnresolved: false,
+    partial: false, noResultId: false, mixed: false, streamShape: false, itemIdShape: false, stray: false,
+    malformed: false, droppedResultId: false, wrongResultId: false, ghost: false, late: false, identical: false,
   };
   const expected: Expected[] = [];
   const emitted: Emitted[] = [];
   const answers: Answer[] = [];
-  // A replayed stored tool_use without a non-empty id is refused outright.
-  let anthropicInvalid = false;
   // Most conversations draw ids distinct across the whole conversation;
   // the others draw from the pool as is, so ids repeat and collide.
   const distinct = rng.chance(0.6);
@@ -174,19 +175,23 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     if (calls.some((call) => call.resultId === null)) shape.noResultId = true;
     if (calls.some((call) => call.resultId === null) && calls.some((call) => call.resultId !== null)) shape.mixed = true;
     const resultKeys = new Map<ToolCall, string>();
-    const turn: Expected = { anthropic: [], openai: [] };
+    const turn: Expected = { anthropic: [], openai: [], mistral: calls.map((call) => ({ key: call.id, name: call.name, args: canonical(argsOf(call)) })) };
     const text = rng.chance(0.6) ? `Looking ${step}.` : '';
     const additional: JsonObject = {};
 
-    /** A stored call sharing `call`'s id but not its name or not its arguments. */
-    const decoyOf = (call: ToolCall): { name: string; args: JsonObject } => (rng.chance(0.5)
-      ? { name: 'other', args: argsOf(call) }
-      : { name: call.name, args: { q: `decoy-${step}` } });
+    /**
+     * A stored call sharing `call`'s id but not its arguments, under another
+     * name or its own. (Stored content with a call's id and arguments is that
+     * call, whatever its name.)
+     */
+    const strayOf = (call: ToolCall): { name: string; args: JsonObject } => (rng.chance(0.5)
+      ? { name: 'other', args: { q: `stray-other-${step}` } }
+      : { name: call.name, args: { q: `stray-${step}` } });
 
     const anthropicHeld = new Set<ToolCall>();
     if (rng.chance(0.6)) {
       // Anthropic blocks: text, thinking, a fallback block, some of the turn's
-      // own tool_use blocks and perhaps a decoy, in a random order.
+      // own tool_use blocks and perhaps a stray entry, in a random order.
       const blocks: JsonObject[] = [];
       const own = new Map<JsonObject, ToolCall>();
       for (const call of calls) {
@@ -197,9 +202,9 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       }
       if (rng.chance(0.3)) {
         const target = rng.pick(calls);
-        const decoy = decoyOf(target);
-        blocks.push({ type: 'tool_use', id: target.id, name: decoy.name, input: decoy.args });
-        shape.decoy = true;
+        const stray = strayOf(target);
+        blocks.push({ type: 'tool_use', id: target.id, name: stray.name, input: stray.args });
+        shape.stray = true;
       }
       if (text !== '') blocks.push({ type: 'text', text });
       if (rng.chance(0.4)) { blocks.push({ type: 'thinking', thinking: 'Thinking.', signature: 'sig' }); shape.thinking = true; }
@@ -211,7 +216,6 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       const fallback = shuffled.map((block) => block.type).lastIndexOf('fallback');
       shuffled.forEach((block, index) => {
         if (block.type !== 'tool_use' || index < fallback) return;
-        if (block.id === '') anthropicInvalid = true;
         const call = own.get(block);
         if (call !== undefined) anthropicHeld.add(call);
         turn.anthropic.push({ key: String(block.id), name: String(block.name), args: canonical(block.input as JsonValue) });
@@ -223,7 +227,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     const openaiHeld = new Set<ToolCall>();
     if (rng.chance(0.6)) {
       // OpenAI output items: reasoning, the message, some of the turn's own
-      // calls and perhaps a decoy. A call with no result id is stored in
+      // calls and perhaps a stray entry. A call with no result id is stored in
       // either shape: the stream's (the call's id is the item's call_id) or
       // under its item id with a call_id the call does not know.
       const own: JsonObject[] = [];
@@ -254,18 +258,18 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         emitted.push({ call, wire: item.call_id, itemId: item.id });
       }
       if (rng.chance(0.3)) {
-        // A decoy shares the target's call_id, or, for a call with no result
+        // A stray entry shares the target's call_id, or, for a call with no result
         // id, its item id.
         const target = rng.pick(calls);
-        const decoy = decoyOf(target);
+        const stray = strayOf(target);
         const byItemId = target.resultId === null && rng.chance(0.5);
         const item = byItemId
-          ? { type: 'function_call', id: target.id, call_id: `d_${target.id}`, name: decoy.name, arguments: JSON.stringify(decoy.args) }
-          : { type: 'function_call', id: `fd_${target.id}`, call_id: target.resultId ?? target.id, name: decoy.name, arguments: JSON.stringify(decoy.args) };
+          ? { type: 'function_call', id: target.id, call_id: `d_${target.id}`, name: stray.name, arguments: JSON.stringify(stray.args) }
+          : { type: 'function_call', id: `fd_${target.id}`, call_id: target.resultId ?? target.id, name: stray.name, arguments: JSON.stringify(stray.args) };
         own.push(item);
         emitted.push({ call: null, wire: item.call_id, itemId: item.id });
-        turn.openai.push({ key: String(item.call_id), name: decoy.name, args: canonical(decoy.args) });
-        shape.decoy = true;
+        turn.openai.push({ key: String(item.call_id), name: stray.name, args: canonical(stray.args) });
+        shape.stray = true;
       }
       const items: JsonObject[] = [];
       if (rng.chance(0.5)) items.push({ type: 'reasoning', id: `rs_${step}`, summary: [] });
@@ -298,7 +302,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         shape.wrongResultId = true;
       }
       const content = `found ${step}-${at}`;
-      answers.push({ call, toolCallId: call.id, resultId, content });
+      answers.push({ call, toolCallId: call.id, resultId, content, step });
       return new ToolResult(call.id, call.name, argsOf(call), content, resultId);
     });
     if (rng.chance(0.15)) {
@@ -306,7 +310,7 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
       const wires = emitted.map((entry) => entry.wire);
       const resultId = rng.pick([null, `ghost-result~${step}`, ...(wires.length > 0 ? [rng.pick(wires)] : [])]);
       const content = `ghost ${step}`;
-      answers.push({ call: null, toolCallId: `ghost~${step}`, resultId, content });
+      answers.push({ call: null, toolCallId: `ghost~${step}`, resultId, content, step });
       toolResults.push(new ToolResult(`ghost~${step}`, 'lookup', {}, content, resultId));
       shape.ghost = true;
     }
@@ -317,88 +321,32 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     for (const result of toolResults) {
       if (step < steps - 1 && rng.chance(0.15)) { late.push(result); shape.late = true; } else now.push(result);
     }
-    // Ground truth for a malformed call: it is clearly answered when its own
-    // result names it in the very next results, no other call of its turn has
-    // its id, and the two result ids do not disagree. Only a malformed call
-    // that is not clearly answered may be refused as malformed.
-    calls.forEach((call, at) => {
-      if (!call.hasMalformedArguments()) return;
-      const result = toolResults[at]!;
-      const alone = calls.filter((other) => other.id === call.id).length === 1;
-      const agree = result.toolCallResultId === null || call.resultId === null || result.toolCallResultId === call.resultId;
-      if (!alone || !agree || late.includes(result)) shape.malformedUncertain = true;
-    });
-    if (now.length > 0) messages.push(new ToolResultMessage(rng.shuffle(now)));
+    if (now.length > 0) messages.push(new ToolResultMessage(inCallOrderPerId(rng.shuffle(now), now)));
     expected.push(turn);
   }
   messages.push(new UserMessage('Thanks.'));
-  const repeats = (keys: readonly string[]): boolean => new Set(keys).size < keys.length;
 
-  // Anthropic: a result goes out under the id of the call it names.
-  const anthropicResults = answers.map((answer) => ({ key: answer.toolCallId, content: answer.content }));
-  shape.anthropicCollides = repeats(expected.flatMap((turn) => turn.anthropic.map((sent) => sent.key))) || repeats(anthropicResults.map((r) => r.key));
-  const anthropicWant = anthropicInvalid ? 'invalid_tool_call_id' : shape.anthropicCollides ? 'duplicate_tool_call_id' : null;
+  // What may stop a request, per provider. Result ids are on OpenAI's wire
+  // only, so one that disagrees with its call is a hazard there alone.
+  const common = shape.late || shape.ghost || shape.empty || shape.stray || shape.malformed;
+  const hazard = { anthropic: common, openai: common || shape.wrongResultId, mistral: common };
 
-  // OpenAI: each result's candidate pairings, on the wire.
-  const openaiResults: Delivered[] = [];
-  for (const answer of answers) {
-    const named = emitted.filter((entry) => entry.call !== null && entry.call.id === answer.toolCallId);
-    let key: string | null;
-    if (answer.resultId !== null) {
-      const underIt = emitted.filter((entry) => entry.wire === answer.resultId);
-      const candidates = new Set([...named, ...underIt]);
-      if (candidates.size === 0) {
-        key = answer.resultId;
-        if (answer.call === null) shape.ghostPassThrough = true;
-      } else {
-        const sound = underIt.length > 0 && [...candidates].every((entry) => entry.call !== null && entry.call.id === answer.toolCallId);
-        key = sound ? answer.resultId : null;
-      }
-    } else {
-      const only = named[0];
-      const crossed = emitted.some((entry) => entry !== only && entry.wire === answer.toolCallId);
-      key = named.length === 1 && only !== undefined && only.wire !== '' && !crossed ? only.wire : null;
-    }
-    if (key === null) { shape.openaiUnresolved = true; continue; }
-    openaiResults.push({ key, content: answer.content });
-  }
-  const itemIds = emitted.map((entry) => entry.itemId).filter((id): id is string => id !== undefined && id !== '');
-  shape.openaiCollides = repeats(emitted.map((entry) => entry.wire)) || repeats(openaiResults.map((r) => r.key)) || repeats(itemIds);
-  // An unresolved result is found before duplicate ids are; when both are
-  // there, which one is met first depends on which call holds which item.
-  // Two calls of the request sharing a non-empty id are refused first: no
-  // result could say which of them it answers.
-  const sharedCallId = repeats(emitted.flatMap((entry) => (entry.call !== null && entry.call.id !== '' ? [entry.call.id] : [])));
-  if (sharedCallId) shape.openaiCollides = true;
-  const openaiWant = new Set<string>();
-  if (sharedCallId) {
-    openaiWant.add('duplicate_tool_call_id');
-  } else {
-    if (shape.openaiUnresolved) openaiWant.add('unresolved_tool_result');
-    if (shape.openaiCollides) openaiWant.add('duplicate_tool_call_id');
+  return { messages, shape, expected, answers, hazard };
+}
+
+/**
+ * `shuffled`, with the results that name one id put back in the order they
+ * have in `given` (their calls' order), each in a slot the shuffle gave that id.
+ */
+function inCallOrderPerId(shuffled: readonly ToolResult[], given: readonly ToolResult[]): ToolResult[] {
+  const out = [...shuffled];
+  for (const id of new Set(given.map((result) => result.toolCallId))) {
+    const slots = out.flatMap((result, at) => (result.toolCallId === id ? [at] : []));
+    const ordered = given.filter((result) => result.toolCallId === id);
+    slots.forEach((slot, at) => { out[slot] = ordered[at]!; });
   }
 
-  // Ground truth: when nothing is refused, each result answering a call goes
-  // out under the call_id that very call is sent under. A pairing the rule
-  // above accepts that does not do this is a fault in the rule.
-  if (openaiWant.size === 0) {
-    for (const answer of answers) {
-      if (answer.call === null) continue;
-      const own = emitted.filter((entry) => entry.call === answer.call);
-      const sent = openaiResults.find((r) => r.content === answer.content);
-      if (own.length !== 1 || sent === undefined || sent.key !== own[0]!.wire) throw new Error(`seed ${seed}: the oracle pairs ${JSON.stringify(answer.content)} with ${JSON.stringify(sent?.key)}, not with its own call`);
-    }
-  }
-  // Ground truth for a malformed call on the providers that pair by id alone
-  // (Anthropic, Mistral): its own result always names it, so it is answered
-  // whenever no other call of the conversation has its id, however late the
-  // result and whatever result ids say (they are not on those wires). Only a
-  // malformed call sharing its id may be refused as malformed there.
-  const callIds = messages.flatMap((message) => (message.type === 'assistant' ? message.toolCalls.map((call) => call.id) : []));
-  shape.malformedIdShared = messages.some((message) => message.type === 'assistant'
-    && message.toolCalls.some((call) => call.hasMalformedArguments() && callIds.filter((id) => id === call.id).length > 1));
-
-  return { messages, shape, expected, anthropicWant, openaiWant, openaiResults, anthropicResults };
+  return out;
 }
 
 const BODIES: Record<string, unknown> = {
@@ -418,17 +366,17 @@ async function attempt(provider: string, messages: Message[]): Promise<{ body: J
   try {
     await Prism.text().using(provider, MODELS[provider]!, { apiKey: 'sk-test', transport }).withMessages(messages).asText();
   } catch (error) {
-    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result', 'invalid_tool_call_id', 'malformed_tool_call_arguments'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
+    if (error instanceof PrismError && ['duplicate_tool_call_id', 'unresolved_tool_result', 'invalid_tool_call_id', 'malformed_tool_call_arguments', 'unreplayable_stored_content'].includes(error.code)) return { body: null, refused: error.code, requests: calls.length };
     throw error;
   }
   return { body: JSON.parse(String(calls[0]?.body ?? '{}')) as JsonObject, refused: null, requests: calls.length };
 }
 
-/** A sent call or result, read off the request, in the turn it was sent in. */
-interface Read { calls: Sent[][]; results: { key: string; content: string }[] }
+/** A sent call or result, read off the request, in the turn it was sent in, and the OpenAI item ids. */
+interface Read { calls: Sent[][]; results: Delivered[]; itemIds: string[] }
 
-function read(provider: 'anthropic' | 'openai', body: JsonObject): Read {
-  const out: Read = { calls: [], results: [] };
+function read(provider: Provider, body: JsonObject): Read {
+  const out: Read = { calls: [], results: [], itemIds: [] };
   if (provider === 'anthropic') {
     for (const message of body.messages as JsonObject[]) {
       const blocks = Array.isArray(message.content) ? message.content as JsonObject[] : [];
@@ -439,6 +387,18 @@ function read(provider: 'anthropic' | 'openai', body: JsonObject): Read {
     }
     return out;
   }
+  if (provider === 'mistral') {
+    for (const message of body.messages as JsonObject[]) {
+      if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+        out.calls.push((message.tool_calls as JsonObject[]).map((c) => {
+          const fn = c.function as JsonObject;
+          return { key: String(c.id), name: String(fn.name), args: canonical(JSON.parse(String(fn.arguments)) as JsonValue) };
+        }));
+      }
+      if (message.role === 'tool') out.results.push({ key: String(message.tool_call_id), content: String(message.content) });
+    }
+    return out;
+  }
   // Flat input items: a turn's calls run from one user message to the next.
   let current: Sent[] | null = null;
   for (const item of body.input as JsonObject[]) {
@@ -446,6 +406,7 @@ function read(provider: 'anthropic' | 'openai', body: JsonObject): Read {
     if (item.type === 'function_call') {
       current ??= [];
       current.push({ key: String(item.call_id), name: String(item.name), args: canonical(JSON.parse(String(item.arguments)) as JsonValue) });
+      if (typeof item.id === 'string') out.itemIds.push(item.id);
     }
     if (item.type === 'function_call_output') out.results.push({ key: String(item.call_id), content: String(item.output) });
   }
@@ -453,36 +414,56 @@ function read(provider: 'anthropic' | 'openai', body: JsonObject): Read {
   return out;
 }
 
-const bag = (sent: Sent[]): string => sent.map((s) => JSON.stringify([s.key, s.name, s.args])).sort().join(' ');
-const results = (delivered: Delivered[]): string => delivered.map((d) => JSON.stringify([d.key, d.content])).sort().join(' ');
+const bag = (sent: Sent[]): string => sent.map((s) => JSON.stringify([s.name, s.args])).sort().join(' ');
+const repeats = (keys: readonly string[]): boolean => new Set(keys).size < keys.length;
 
 /**
- * Anthropic and OpenAI: per turn, the (id, name, arguments) sent are exactly
- * the expected ones; and the results go out exactly as expected: each under
- * the id of the call it answers, once.
+ * The ground truth on a request that was sent, read off the wire alone: no
+ * two calls, results or OpenAI item ids share an id; each turn sends exactly
+ * its calls, by name and arguments (stored content included); and each
+ * result goes out once, under the id of a call of its turn that has its
+ * call's name and arguments. A result naming no call goes out at most once.
  */
-function mismatches(provider: 'anthropic' | 'openai', body: JsonObject, expected: Expected[], want: Delivered[]): string[] {
+function groundTruth(provider: Provider, body: JsonObject, expected: Expected[], answers: Answer[]): string[] {
   const sent = read(provider, body);
   const problems: string[] = [];
+  // On Mistral's id-keyed wire an empty id is no id, as in the reference: it
+  // is sent as given (the conversation is a hazard), and not counted.
+  const counted = (key: string): boolean => provider !== 'mistral' || key !== '';
+  if (repeats(sent.calls.flat().map((call) => call.key).filter(counted))) problems.push('two calls share an id');
+  if (repeats(sent.results.map((result) => result.key).filter(counted))) problems.push('two results share an id');
+  if (repeats(sent.itemIds)) problems.push('two function_calls share an item id');
   expected.forEach((turn, at) => {
-    const wantCalls = bag(turn[provider]);
+    const want = bag(turn[provider]);
     const got = bag(sent.calls[at] ?? []);
-    if (wantCalls !== got) problems.push(`turn ${at}: expected calls [${wantCalls}] sent [${got}]`);
+    if (want !== got) problems.push(`turn ${at}: expected calls [${want}] sent [${got}]`);
   });
-  if (results(sent.results) !== results(want)) problems.push(`expected results [${results(want)}] sent [${results(sent.results)}]`);
-  return problems;
-}
-
-/** Mistral: across the request, the tool messages answer exactly the calls sent, by id (results naming no call aside). */
-function mistralUnpaired(body: JsonObject): string[] {
-  const calls: string[] = [];
-  const answered: string[] = [];
-  for (const message of body.messages as JsonObject[]) {
-    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) calls.push(...(message.tool_calls as JsonObject[]).map((c) => String(c.id)));
-    if (message.role === 'tool' && !String(message.tool_call_id).startsWith('ghost~')) answered.push(String(message.tool_call_id));
+  for (const answer of answers) {
+    const delivered = sent.results.filter((result) => result.content === answer.content);
+    if (answer.call === null) {
+      if (delivered.length > 1) problems.push(`${answer.content} sent ${delivered.length} times`);
+      continue;
+    }
+    // On Responses an empty id is no id: such a result names its call by its
+    // result id (call_id) alone. It goes out once: under a call of its turn
+    // sent under that call_id (renamed or not), by name and arguments; or,
+    // when no call of its turn has it, under that call_id as it is.
+    if (provider === 'openai' && answer.toolCallId === '' && answer.resultId !== null) {
+      const byCallId = expected[answer.step]!.openai.filter((candidate) => candidate.key === answer.resultId);
+      const under = (sent.calls[answer.step] ?? []).filter((candidate) => byCallId.some((wanted) => wanted.name === candidate.name && wanted.args === candidate.args)).map((candidate) => candidate.key);
+      // Among those, only under its own call (by name and arguments).
+      const own = (sent.calls[answer.step] ?? []).filter((candidate) => candidate.name === answer.call!.name && candidate.args === canonical(argsOf(answer.call!))).map((candidate) => candidate.key);
+      const right = byCallId.length === 0 ? [answer.resultId] : under.filter((key) => own.includes(key));
+      if (delivered.length !== 1 || !right.includes(delivered[0]!.key)) problems.push(`${answer.content}, naming only ${answer.resultId}, sent under [${delivered.map((d) => d.key).join(', ')}], its calls under [${right.join(', ')}]`);
+      continue;
+    }
+    const call = answer.call;
+    const own = (sent.calls[answer.step] ?? []).filter((candidate) => candidate.name === call.name && candidate.args === canonical(argsOf(call))).map((candidate) => candidate.key);
+    if (delivered.length !== 1 || !own.includes(delivered[0]!.key)) {
+      problems.push(`${answer.content} sent under [${delivered.map((d) => d.key).join(', ')}], its call under [${own.join(', ')}]`);
+    }
   }
-  const sort = (ids: string[]): string => [...ids].sort().map((id) => JSON.stringify(id)).join(',');
-  return sort(calls) === sort(answered) ? [] : [`calls [${sort(calls)}] results [${sort(answered)}]`];
+  return problems;
 }
 
 describe('G-416 property: every tool call is sent once as itself, and every result under its own call', () => {
@@ -490,54 +471,71 @@ describe('G-416 property: every tool call is sent once as itself, and every resu
   const base = setting('PRISM_PROPERTY_BASE_SEED', FIXED_BASE_SEED);
 
   it(`holds for ${examples} generated conversations from base seed ${base}, on anthropic, openai and mistral`, async () => {
-    const seen: Shape[] = [];
+    const seen: { shape: Shape; sent: Record<Provider, boolean> }[] = [];
     let refusedRight = 0;
-    // Conversations holding a malformed call that each provider really sent.
+    // Conversations holding a malformed call, and conversations repeating an
+    // id, that each provider really sent.
     const malformedSent = { anthropic: 0, openai: 0, mistral: 0 };
+    const repeatedSent = { anthropic: 0, openai: 0, mistral: 0 };
+    // Conversations with a stray stored entry (which nothing can answer) refused as such.
+    const strayRefused = { anthropic: 0, openai: 0, mistral: 0 };
     for (let i = 0; i < examples; i += 1) {
       const seed = (base + i) >>> 0;
-      const { messages, shape, expected, anthropicWant, openaiWant, openaiResults, anthropicResults } = generate(seed);
-      seen.push(shape);
+      const { messages, shape, expected, answers, hazard } = generate(seed);
+      const sent = { anthropic: false, openai: false, mistral: false };
+      seen.push({ shape, sent });
       for (const provider of ['anthropic', 'openai', 'mistral'] as const) {
         const { body, refused, requests } = await attempt(provider, messages);
-        const want: Set<string> = provider === 'anthropic'
-          ? new Set(anthropicWant === null ? [] : [anthropicWant])
-          : provider === 'openai' ? openaiWant : new Set();
         let problems: string[];
         if (refused !== null || body === null) {
-          // A malformed call may be refused as such wherever its answer is not
-          // certain on that provider's wire; nothing may be sent first.
-          const uncertain = provider === 'openai' ? shape.malformedUncertain : shape.malformedIdShared;
-          const acceptable = refused !== null && (want.has(refused) || (uncertain && refused === 'malformed_tool_call_arguments'));
-          problems = acceptable && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), expected ${want.size === 0 ? 'no refusal' : [...want].join(' or ')}`];
+          // Only a hazard may stop a request, and nothing may be sent first.
+          problems = hazard[provider] && requests === 0 ? [] : [`refused with ${String(refused)} after ${requests} request(s), ${hazard[provider] ? 'a hazard' : 'with no hazard'}`];
+          // Refused as unreplayable: stored content carrying a call nothing
+          // holds or answers (a stray entry; Mistral stores nothing), or a turn
+          // left incomplete (a result naming no call, or one sent a turn late,
+          // leaving its call unanswered when the next turn starts).
+          if (refused === 'unreplayable_stored_content') {
+            const stray = shape.stray && provider !== 'mistral';
+            if (!stray && !shape.ghost && !shape.late) problems.push(`refused as unreplayable stored content with no stray entry and no incomplete turn`);
+            else if (stray) strayRefused[provider] += 1;
+          }
           if (problems.length === 0) refusedRight += 1;
-        } else if (want.size > 0) {
-          problems = [`sent, but expected a refusal with ${[...want].join(' or ')}`];
         } else {
-          problems = provider === 'mistral' ? mistralUnpaired(body) : mismatches(provider, body, expected, provider === 'openai' ? openaiResults : anthropicResults);
+          // A result naming no call is never sent; nor is a result a turn
+          // late on a wire whose turns end where the next assistant message
+          // starts (on Responses a run of calls continues until a result).
+          if (shape.ghost || (provider !== 'openai' && shape.late)) throw new Error(`${provider}, seed ${seed} (replay: PRISM_PROPERTY_BASE_SEED=${seed} PRISM_PROPERTY_EXAMPLES=1): sent with ${shape.ghost ? 'a result naming no call' : 'a result a turn late'}`);
+          problems = groundTruth(provider, body, expected, answers);
+          sent[provider] = true;
           if (shape.malformed) malformedSent[provider] += 1;
+          if (shape.repeated) repeatedSent[provider] += 1;
         }
         if (problems.length > 0) throw new Error(`${provider}, seed ${seed} (replay: PRISM_PROPERTY_BASE_SEED=${seed} PRISM_PROPERTY_EXAMPLES=1): ${problems.join('; ')}`);
       }
     }
     // The generator reaches every shape it is meant to.
     if (examples >= DEFAULT_EXAMPLES) {
-      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'decoy', 'droppedResultId', 'wrongResultId', 'ghost', 'ghostPassThrough', 'late', 'identical', 'malformed', 'anthropicCollides', 'openaiCollides', 'openaiUnresolved'] as const) {
-        expect(seen.some((shape) => shape[key]), key).toBe(true);
+      for (const key of ['repeated', 'empty', 'blocks', 'items', 'fallback', 'thinking', 'partial', 'noResultId', 'mixed', 'streamShape', 'itemIdShape', 'stray', 'droppedResultId', 'wrongResultId', 'ghost', 'late', 'identical', 'malformed'] as const) {
+        expect(seen.some(({ shape }) => shape[key]), key).toBe(true);
       }
-      const sent = (shape: Shape): boolean => !shape.openaiCollides && !shape.openaiUnresolved;
-      expect(seen.some((shape) => shape.steps > 1), 'several steps').toBe(true);
-      expect(seen.some((shape) => !shape.blocks && !shape.items), 'no stored provider content').toBe(true);
-      expect(seen.some((shape) => shape.items && shape.decoy && sent(shape)), 'an OpenAI decoy that is sent, not refused').toBe(true);
-      expect(seen.some((shape) => shape.items && shape.noResultId && sent(shape)), 'OpenAI calls with no result id, sent').toBe(true);
-      expect(seen.some((shape) => shape.itemIdShape && shape.droppedResultId && sent(shape)), 'OpenAI results with no result id resolved through a held call, sent').toBe(true);
-      expect(seen.some((shape) => shape.ghostPassThrough && sent(shape)), 'an OpenAI result naming no call, passed through').toBe(true);
-      expect(seen.some((shape) => shape.late && sent(shape)), 'OpenAI results a turn late, sent').toBe(true);
-      expect(seen.some((shape) => shape.identical && sent(shape)), 'two identical OpenAI calls, sent').toBe(true);
-      for (const provider of ['anthropic', 'openai', 'mistral'] as const) expect(malformedSent[provider], `${provider}: conversations with an answered malformed call, really sent`).toBeGreaterThan(0);
-      expect(seen.some((shape) => shape.wrongResultId && shape.openaiUnresolved && !shape.openaiCollides), 'a disagreeing result id, refused as unresolved').toBe(true);
-      expect(seen.some((shape) => shape.blocks && !shape.anthropicCollides), 'Anthropic stored content, sent').toBe(true);
-      expect(refusedRight, 'refusals on colliding conversations').toBeGreaterThan(0);
+      expect(seen.some(({ shape }) => shape.steps > 1), 'several steps').toBe(true);
+      expect(seen.some(({ shape }) => !shape.blocks && !shape.items), 'no stored provider content').toBe(true);
+      // A stray entry shares a call's id, or is answered by no result: it carries a
+      // call nothing holds or answers, and is refused as such.
+      expect(strayRefused.openai, 'OpenAI stray entries refused as unreplayable stored content').toBeGreaterThan(0);
+      expect(strayRefused.anthropic, 'Anthropic stray entries refused as unreplayable stored content').toBeGreaterThan(0);
+      expect(seen.some(({ shape, sent }) => shape.items && shape.noResultId && sent.openai), 'OpenAI calls with no result id, sent').toBe(true);
+      expect(seen.some(({ shape, sent }) => shape.itemIdShape && shape.droppedResultId && sent.openai), 'OpenAI results with no result id resolved through a held call, sent').toBe(true);
+      expect(seen.some(({ shape, sent }) => shape.identical && sent.openai), 'two identical OpenAI calls, sent').toBe(true);
+      expect(seen.some(({ shape, sent }) => shape.repeated && shape.items && sent.openai), 'repeated ids with OpenAI stored items, sent').toBe(true);
+      expect(seen.some(({ shape, sent }) => shape.repeated && shape.blocks && sent.anthropic), 'repeated ids with Anthropic stored blocks, sent').toBe(true);
+      for (const provider of ['anthropic', 'openai', 'mistral'] as const) {
+        expect(malformedSent[provider], `${provider}: conversations with an answered malformed call, really sent`).toBeGreaterThan(0);
+        expect(repeatedSent[provider], `${provider}: conversations repeating an id, really sent`).toBeGreaterThan(0);
+      }
+      expect(seen.some(({ shape, sent }) => shape.wrongResultId && !sent.openai), 'a disagreeing result id, refused').toBe(true);
+      expect(seen.some(({ shape, sent }) => shape.blocks && sent.anthropic), 'Anthropic stored content, sent').toBe(true);
+      expect(refusedRight, 'refusals on hazardous conversations').toBeGreaterThan(0);
     }
   }, 120_000);
 });
@@ -585,19 +583,6 @@ describe('G-416 fixed conversations that must be sent and pair', () => {
       outputs: [['call_b', 'rb'], ['call_a', 'ra']],
     },
     {
-      title: 'late: a result sent after a later turn, with and without a result id',
-      messages: [
-        new UserMessage('q'),
-        new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_c', 'lookup', { q: 3 })]),
-        new UserMessage('q2'),
-        new AssistantMessage('', [new ToolCall('call_b', 'search', { q: 2 })]),
-        new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a'), new ToolResult('call_c', 'lookup', { q: 3 }, 'rc')]),
-        new UserMessage('t'),
-      ],
-      calls: [['call_a', '{"q":1}'], ['call_c', '{"q":3}'], ['call_b', '{"q":2}']],
-      outputs: [['call_b', 'rb'], ['call_a', 'ra'], ['call_c', 'rc']],
-    },
-    {
       title: 'empty item ids: stored and sent calls with empty ids and distinct result ids',
       messages: [
         new UserMessage('q'),
@@ -637,6 +622,55 @@ describe('G-416 fixed conversations that must be sent and pair', () => {
       outputs: [['call_y', 'ry'], ['call_x', 'rx']],
     },
   ];
+
+  // A result answers the latest assistant message with tool calls before it;
+  // one naming a call of an earlier message, whose id that message already
+  // sent, cannot be told apart from an answer to it, and is refused.
+  it('openai: a result after a user message is late, even for calls no output came between: refused, sending nothing', async () => {
+    const { refused, requests } = await attempt('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_c', 'lookup', { q: 3 })]),
+      new UserMessage('q2'),
+      new AssistantMessage('', [new ToolCall('call_b', 'search', { q: 2 })]),
+      new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a'), new ToolResult('call_c', 'lookup', { q: 3 }, 'rc')]),
+      new UserMessage('t'),
+    ]);
+
+    expect(refused).toBe('duplicate_tool_call_id');
+    expect(requests).toBe(0);
+  });
+
+  it('openai: calls no output came between are one turn, whatever assistant messages did, so their results pair with them', async () => {
+    const { body, refused } = await attempt('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_c', 'lookup', { q: 3 })]),
+      new AssistantMessage('between', []),
+      new AssistantMessage('', [new ToolCall('call_b', 'search', { q: 2 })]),
+      new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a'), new ToolResult('call_c', 'lookup', { q: 3 }, 'rc')]),
+      new UserMessage('t'),
+    ]);
+
+    expect(refused).toBeNull();
+    const input = (body?.input ?? []) as JsonObject[];
+    expect(input.filter((item) => item.type === 'function_call').map((item) => [item.call_id, item.arguments]))
+      .toEqual([['call_a', '{"q":1}'], ['call_c', '{"q":3}'], ['call_b', '{"q":2}']]);
+    expect(input.filter((item) => item.type === 'function_call_output').map((item) => [item.call_id, item.output]))
+      .toEqual([['call_b', 'rb'], ['call_a', 'ra'], ['call_c', 'rc']]);
+  });
+
+  it('openai: late: a result sent after an output and a later call is refused, sending nothing', async () => {
+    const { refused, requests } = await attempt('openai', [
+      new UserMessage('q'),
+      new AssistantMessage('', [new ToolCall('fc_a', 'lookup', { q: 1 }, 'call_a'), new ToolCall('call_c', 'lookup', { q: 3 })]),
+      new ToolResultMessage([new ToolResult('call_c', 'lookup', { q: 3 }, 'rc')]),
+      new AssistantMessage('', [new ToolCall('call_b', 'search', { q: 2 })]),
+      new ToolResultMessage([new ToolResult('call_b', 'search', { q: 2 }, 'rb'), new ToolResult('fc_a', 'lookup', { q: 1 }, 'ra', 'call_a')]),
+      new UserMessage('t'),
+    ]);
+
+    expect(refused).toBe('duplicate_tool_call_id');
+    expect(requests).toBe(0);
+  });
 
   for (const { title, messages, calls, outputs } of cases) {
     it(`openai: ${title}`, async () => {

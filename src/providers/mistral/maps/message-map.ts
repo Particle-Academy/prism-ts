@@ -3,6 +3,7 @@ import { PrismError } from '../../../errors.js';
 import type { AssistantMessage, Message, SystemMessage, UserMessage } from '../../../value-objects/messages/index.js';
 import { mapDocument, mapImage } from './media-map.js';
 import { buildIdKeyedMessages } from '../../../value-objects/messages/id-keyed-request.js';
+import { requestArguments } from '../../../value-objects/tool-call.js';
 
 /**
  * Map messages onto Mistral's chat-completions shape.
@@ -28,7 +29,8 @@ export function mapMessages(
   messages: readonly Message[],
   systemPrompts: readonly SystemMessage[],
 ): JsonObject[] {
-  return buildIdKeyedMessages(messages, systemPrompts, mapMessage);
+  // Mistral takes nine characters of [a-zA-Z0-9]: a renamed id is spelled so.
+  return buildIdKeyedMessages(messages, systemPrompts, mapMessage, 'mistral');
 }
 
 function mapMessage(message: Message): JsonObject[] {
@@ -83,7 +85,8 @@ function mapAssistantMessage(message: AssistantMessage): JsonObject {
   if (message.toolCalls.length > 0) {
     body.tool_calls = message.toolCalls.map((call) => {
       // Refuses unusable arguments here, as the other providers' maps do.
-      call.parsedArguments();
+      // The text goes out as given, so an integer it holds is carried exactly.
+      call[requestArguments]();
 
       return {
         id: call.id,

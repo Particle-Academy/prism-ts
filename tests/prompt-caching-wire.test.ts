@@ -362,7 +362,6 @@ describe('G-391.2 marks Anthropic would refuse are refused locally, sending noth
     ['a top-level cache_control with an extra key', [new UserMessage('q')], { cache_control: { type: 'ephemeral', scope: 'org' } }],
     ['a top-level cache_control with an unknown ttl', [new UserMessage('q')], { cache_control: { type: 'ephemeral', ttl: '24h' } }],
     ['a tool_result_cache_type that is not ephemeral', [new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', {})]), new ToolResultMessage([new ToolResult('a', 'f', {}, 'x')])], { tool_result_cache_type: 'forever' }],
-    ['a stored block holding a mark with an unknown ttl', [new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'text', text: 'r', cache_control: { type: 'ephemeral', ttl: '24h' } }] }), new UserMessage('n')], {}],
   ] as const)('%s', async (_label, messages, providerOptions) => {
     expectRefused(await send([...messages], { providerOptions: providerOptions as JsonObject }), 'invalid_cache_control');
   });
@@ -370,6 +369,24 @@ describe('G-391.2 marks Anthropic would refuse are refused locally, sending noth
   it('refuses a tool or system prompt mark Anthropic would refuse', async () => {
     expectRefused(await send([new UserMessage('q')], { tools: [tool('a', ephemeral('1d'))] }), 'invalid_cache_control');
     expectRefused(await send([new UserMessage('q')], { system: [new SystemMessage('s').withProviderOptions({ cacheType: 'ephemeral', cacheTtl: 3600 })] }), 'invalid_cache_control');
+  });
+
+  // A replayed reply's own marks are dropped before anything is judged: the
+  // provider's content never carries the host's caching intent, so even a
+  // mark Anthropic would refuse is not the caller's to be refused for.
+  it('drops a stored block own mark, even one with an unknown ttl, and sends the rest', async () => {
+    const result = await send([new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'text', text: 'r', cache_control: { type: 'ephemeral', ttl: '24h' } }] }), new UserMessage('n')]);
+    expectSentClean(result);
+    expect(((result.body.messages as JsonObject[])[1]!.content as JsonObject[])[0]).toEqual({ type: 'text', text: 'r' });
+  });
+
+  // Tool input is data: a cache_control key inside a replayed tool_use's
+  // input is sent byte for byte, never stripped.
+  it('sends a cache_control inside a replayed tool_use input as it is', async () => {
+    const input = { cache_control: { type: 'ephemeral' }, q: 1 };
+    const result = await send([new UserMessage('q'), new AssistantMessage('r', [], { content_blocks: [{ type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input }, { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] }] }), new UserMessage('n')]);
+    const blocks = (result.body.messages as JsonObject[])[1]!.content as JsonObject[];
+    expect(JSON.stringify(blocks[0]!.input)).toBe(JSON.stringify(input));
   });
 
   it('treats a null stored mark as no mark, removing it from the copy sent and never from the caller\'s block', async () => {
@@ -590,7 +607,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
     system: [new SystemMessage('s').withProviderOptions(ephemeral())],
   });
 
-  it('sends a local tool\'s returned cache_control as text, never as a breakpoint, beside four caller marks', async () => {
+  it('sends a local tool\'s returned cache_control from its output, never a breakpoint, beside four caller marks', async () => {
     const output = { rows: fiveMarks(), cache_control: { type: 'ephemeral' } };
     const messages = [
       marked('q'),
@@ -604,7 +621,9 @@ describe('G-391.2 cache marks in tool output are data', () => {
     expect(marksOf(result.body)).toHaveLength(4);
     const block = ((result.body.messages as JsonObject[])[2]!.content as JsonObject[])[0]!;
     expect(typeof block.content).toBe('string');
-    expect(String(block.content)).toContain('cache_control');
+    // Stripped on every provider before mapping, so not even as text.
+    expect(String(block.content)).not.toContain('cache_control');
+    expect(String(block.content)).toContain('https://example.test/4');
   });
 
   it('strips five marks nested in replayed server tool output, sends the request, and leaves the caller\'s stored content untouched', async () => {
@@ -658,7 +677,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
   // The ruling: a stripped mark is recorded out of band, counted and REPORTED.
   // A list nothing reads is not a report, so these read it where a consumer
   // does: the provider's onCacheMarksDropped hook, or a process warning.
-  const toolOutput = (count: number, location: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', location, reason: 'tool_output' }));
+  const toolOutput = (count: number, id: string, type: string): DroppedCacheMark[] => Array.from({ length: count }, () => ({ origin: 'tool_output', reason: 'tool_output', type, id, step: 0 }));
 
   for (const mode of ['text', 'structured', 'stream'] as const) {
     it(`hands the consumer every mark it dropped, tool output included (${mode})`, async () => {
@@ -690,7 +709,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
         if (sent.length === 0) throw error;
       }
       expect(sent).toHaveLength(1);
-      expect(reports).toEqual([[...toolOutput(5, 'messages.1.content.1'), { origin: 'automatic', location: 'cache_control', reason: 'breakpoint_limit' }]]);
+      expect(reports).toEqual([[...toolOutput(5, 'srvtoolu_1', 'web_search_tool_result'), { origin: 'automatic', location: 'cache_control', reason: 'breakpoint_limit', step: 0 }]]);
     });
   }
 
@@ -701,7 +720,7 @@ describe('G-391.2 cache marks in tool output are data', () => {
       expectSentClean(result);
       const ours = warned.mock.calls.filter((call) => JSON.stringify(call[1]).includes('PRISM_CACHE_MARK_DROPPED'));
       // One warning for the five: a tool chooses how many marks it returns, and must not choose how many log lines.
-      expect(ours.map((call) => String(call[0]))).toEqual(['Anthropic cache marks dropped: origin=tool_output location=messages.1.content.1 reason=tool_output count=5']);
+      expect(ours.map((call) => String(call[0]))).toEqual(['Prism: dropped 5 tool_output cache breakpoint(s) from "web_search_tool_result" "srvtoolu_1" (tool output is data and never places a breakpoint).']);
     } finally {
       warned.mockRestore();
     }
@@ -716,22 +735,30 @@ describe('G-391.2 cache marks in tool output are data', () => {
       .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: searched(rows) }), new UserMessage('n')])
       .toRequest();
     expect(() => buildAnthropicRequestBody(request, undefined, (dropped) => { reports.push([...dropped]); })).not.toThrow();
-    expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
+    expect(reports).toEqual([toolOutput(1, 'srvtoolu_1', 'web_search_tool_result')]);
   });
 
-  it('walks tool output nested 100k levels deep without exhausting the stack, and strips the mark at the bottom', () => {
+  it('refuses tool output nested 100k levels deep with invalid_tool_output, as PHP refuses past 480, without exhausting the stack', () => {
     let deep: JsonObject = { type: 'web_search_result', url: 'u', cache_control: { type: 'ephemeral' } };
     for (let level = 0; level < 100_000; level += 1) deep = { type: 'wrapper', content: [deep] };
-    // Deep outside tool output too: every block of the messages is walked for marks.
+    const request = Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k' })
+      .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: searched([deep]) }), new UserMessage('n')])
+      .toRequest();
+    expect(() => buildAnthropicRequestBody(request, undefined, () => undefined)).toThrow(expect.objectContaining({ code: 'invalid_tool_output' }));
+  });
+
+  it('walks content outside tool output nested 100k levels deep without exhausting the stack, and strips the tool output\'s mark', () => {
+    // Every block of the messages is walked for marks, however deep.
     let other: JsonObject = { leaf: 'x' };
     for (let level = 0; level < 100_000; level += 1) other = { nested: [other] };
-    const stored = [...searched([deep]), { type: 'container_upload', file_id: 'f', extra: other }];
+    const shallow: JsonObject = { type: 'web_search_result', url: 'u', cache_control: { type: 'ephemeral' } };
+    const stored = [...searched([shallow]), { type: 'container_upload', file_id: 'f', extra: other }];
     const reports: DroppedCacheMark[][] = [];
     const request = Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k' })
       .withMessages([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: stored }), new UserMessage('n')])
       .toRequest();
     expect(() => buildAnthropicRequestBody(request, undefined, (dropped) => { reports.push([...dropped]); })).not.toThrow();
-    expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
+    expect(reports).toEqual([toolOutput(1, 'srvtoolu_1', 'web_search_tool_result')]);
   });
 });
 
