@@ -537,6 +537,9 @@ describe('a core vector row the runner cannot read', () => {
     ['a message key the runner does not read', edit('mistral', 'messages', (row) => { firstMessage(row).tool_call = []; })],
     ['a row key the runner does not read', edit('openai-chat', 'refused', (row) => { row.expect = expected(row); })],
     ['a row whose messages are not a list', edit('mistral', 'refused', (row) => { row.messages = {}; })],
+    ['a call key the runner does not read', edit('openai-chat', 'messages', (row) => { ((row.messages as JsonObject[]).find((message) => message.tool_calls !== undefined)!.tool_calls as JsonObject[])[0]!.callid = 'c'; })],
+    ['a result key the runner does not read', edit('mistral', 'messages', (row) => { ((row.messages as JsonObject[]).find((message) => message.results !== undefined)!.results as JsonObject[])[0]!.tool_call_id = 'c'; })],
+    ['a call that is not an object', edit('openai-chat', 'messages', (row) => { (row.messages as JsonObject[]).find((message) => message.tool_calls !== undefined)!.tool_calls = ['c']; })],
   ];
   for (const [label, row] of rows) {
     it(`fails the run: ${label}`, async () => {
