@@ -59,6 +59,36 @@ describe('stored content is sent as its own data or not at all', () => {
     expect(bodies).toEqual([]);
   });
 
+  // However many reads the checks make before the value changes, nothing is sent.
+  const flipping = (target: JsonObject, key: string, after: number, to: string): JsonObject => {
+    let reads = 0;
+    return new Proxy(target, { get: (object, name, receiver) => (name === key && ++reads > after ? to : Reflect.get(object, name, receiver) as unknown) });
+  };
+
+  it('anthropic: a stored block that reads one way when checked and another when encoded is not sent', async () => {
+    for (let after = 0; after <= 12; after++) {
+      const bodies = await wire('anthropic', [
+        new UserMessage('q'),
+        new AssistantMessage('', [], { content_blocks: [flipping({ type: 'text', text: 'a' }, 'type', after, 'tool_use')] }),
+        new UserMessage('e'),
+      ]);
+      expect(bodies.filter((body) => body.includes('"tool_use"'))).toEqual([]);
+      expect(bodies).toEqual([]);
+    }
+  });
+
+  it('openai: a stored item that reads one way when checked and another when encoded is not sent', async () => {
+    for (let after = 0; after <= 12; after++) {
+      const bodies = await wire('openai', [
+        new UserMessage('q'),
+        new AssistantMessage('', [], { output_items: [flipping({ type: 'message', role: 'assistant', content: [] }, 'role', after, 'user')] }),
+        new UserMessage('e'),
+      ]);
+      expect(bodies.filter((body) => body.includes('"role":"user","content":[]'))).toEqual([]);
+      expect(bodies).toEqual([]);
+    }
+  });
+
   it('a plain stored block is still sent as stored', async () => {
     const bodies = await wire('anthropic', [
       new UserMessage('q'),
@@ -98,6 +128,25 @@ describe('the encoder refuses values that do not encode as their own data', () =
     const list: JsonValue[] = [];
     Object.defineProperty(list, 0, { get: () => ({ role: 'assistant' }), enumerable: true });
     expect(codeOf(() => canonicalJson({ a: list }))).toBe('canonical_json_unencodable');
+  });
+
+  it('refuses an object behind a proxy, even one that forwards every read', () => {
+    expect(codeOf(() => canonicalJson({ v: new Proxy({ role: 'user' } as JsonObject, {}) }))).toBe('canonical_json_unencodable');
+  });
+
+  it('refuses an array behind a proxy', () => {
+    expect(codeOf(() => canonicalJson({ v: new Proxy([1, 2] as JsonValue[], {}) }))).toBe('canonical_json_unencodable');
+  });
+
+  it('refuses an array with a hole, which the encoder would write as null', () => {
+    const list: JsonValue[] = [1];
+    list[2] = 3;
+    expect(codeOf(() => canonicalJson({ a: list }))).toBe('canonical_json_unencodable');
+  });
+
+  it('encodes a long plain array without holding a descriptor for every element', () => {
+    const list = Array.from({ length: 200_000 }, (_, index) => index);
+    expect(canonicalJson({ a: list })).toBe(JSON.stringify({ a: list }));
   });
 
   it('names the refused value as not plain data, whatever it is', () => {
