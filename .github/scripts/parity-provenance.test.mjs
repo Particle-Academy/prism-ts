@@ -125,8 +125,8 @@ test('the scheduled corpus job runs no package manager once prism-parity is on d
   const steps = job.split(/^ {6}- /m).slice(1);
   const checkout = steps.findIndex(step => step.includes('repository: Particle-Academy/prism-parity'));
   assert(checkout > 0, 'the corpus job checks out prism-parity');
-  const manager = /^ {8}run: (?:npm|npx|pnpm|yarn|corepack)\s+(?:ci|i|install|add|run|exec|rebuild|link)\b/m;
-  assert(steps.slice(0, checkout).some(step => /^ {8}run: npm ci$/m.test(step)), 'dependencies are installed before the checkout');
+  const manager = /^(?: {8})?run: (?:npm|npx|pnpm|yarn|corepack)\s+(?:ci|i|install|add|run|exec|rebuild|link)\b/m;
+  assert(steps.slice(0, checkout).some(step => /^(?: {8})?run: npm ci$/m.test(step)), 'dependencies are installed before the checkout');
   for (const step of steps.slice(checkout + 1)) assert.doesNotMatch(step, manager, step.split('\n')[0]);
 });
 
