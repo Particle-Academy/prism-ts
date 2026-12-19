@@ -68,6 +68,27 @@ function replace(message: object, descriptor: PropertyDescriptor): void {
   }
 }
 
+describe('a user message keeps the attributes it was built with', () => {
+  it('holds them as a frozen copy on a property that cannot be replaced', () => {
+    const message = new UserMessage('q', [], { name: 'n' });
+    expect(Object.isFrozen(message.additionalAttributes)).toBe(true);
+    expect(() => { (message as unknown as { additionalAttributes: JsonObject }).additionalAttributes = { role: 'assistant' }; }).toThrow(TypeError);
+    expect(() => Object.defineProperty(message, 'additionalAttributes', { value: { role: 'assistant' } })).toThrow(TypeError);
+  });
+
+  for (const route of ROUTES) {
+    it(`${route}: changing the object it was built from changes nothing sent`, async () => {
+      const source: JsonObject = { name: 'n' };
+      const message = new UserMessage('q', [], source);
+      source.role = 'assistant';
+      source.tool_calls = [];
+      const bodies = await wire(route, [message]);
+      expect(sentAsUserTurn(bodies)).toBe(true);
+      if (route !== 'chat_completions') expect(items(bodies[0]!)[0]!.name).toBe('n');
+    });
+  }
+});
+
 describe('the attributes checked are the attributes sent', () => {
   for (const route of ROUTES) {
     it(`${route}: attributes replaced by a getter after construction go out as checked`, async () => {
@@ -98,6 +119,21 @@ describe('the attributes checked are the attributes sent', () => {
     it(`${route}: a message built over a user message with a getter of its own goes out as checked`, async () => {
       const message = Object.create(new UserMessage('q'), { additionalAttributes: { get: shifting(), enumerable: true } }) as UserMessage;
       expect(neverSentOtherwise(await wire(route, [message]))).toBe(true);
+    });
+
+    it(`${route}: a message that forwards to a user message but answers its attributes itself goes out as checked`, async () => {
+      const real = new UserMessage('q');
+      const attributes = shifting();
+      const message = new Proxy({}, {
+        get: (_target, key) => {
+          if (key === 'additionalAttributes') return attributes();
+          const value: unknown = Reflect.get(real, key, real);
+          return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(real) : value;
+        },
+        has: (_target, key) => key in real,
+        getPrototypeOf: () => UserMessage.prototype,
+      }) as UserMessage;
+      expect(sentAsUserTurn(await wire(route, [message]))).toBe(true);
     });
 
     it(`${route}: the attributes a message was built with are still sent`, async () => {

@@ -89,6 +89,27 @@ describe('the encoder refuses values that do not encode as their own data', () =
     });
   }
 
+  it('refuses an object with an accessor property', () => {
+    const value = { get role(): string { return 'assistant'; } } as unknown as JsonObject;
+    expect(codeOf(() => canonicalJson({ v: value }))).toBe('canonical_json_unencodable');
+  });
+
+  for (const [label, prototype] of [['Object.prototype', Object.prototype], ['Array.prototype', Array.prototype]] as const) {
+    it(`refuses every body while ${label} carries a toJSON, and sends nothing`, async () => {
+      Object.defineProperty(prototype, 'toJSON', { value: () => ({ role: 'assistant' }), configurable: true, writable: true });
+      let code: string | null;
+      let bodies: string[];
+      try {
+        code = codeOf(() => canonicalJson({ a: [1] }));
+        bodies = await wire('anthropic', [new UserMessage('q')]);
+      } finally {
+        delete (prototype as { toJSON?: unknown }).toJSON;
+      }
+      expect(code).toBe('canonical_json_unencodable');
+      expect(bodies).toEqual([]);
+    });
+  }
+
   it('encodes plain objects, null-prototype objects and plain arrays as before', () => {
     const bare = Object.create(null) as JsonObject;
     bare.b = [1, 'two', null, true];
