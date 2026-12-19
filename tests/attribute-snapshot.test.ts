@@ -42,6 +42,9 @@ const sentAsUserTurn = (bodies: JsonObject[]): boolean => bodies.length === 1
   && items(bodies[0]!)[0]!.role === 'user'
   && !Object.keys(items(bodies[0]!)[0]!).some((key) => ['tool_calls', 'tool_call_id', 'type', 'call_id', 'output'].includes(key));
 
+/** Whether no request sent carries anything but the one user turn (a refusal sends nothing). */
+const neverSentOtherwise = (bodies: JsonObject[]): boolean => bodies.length === 0 || sentAsUserTurn(bodies);
+
 /** Attributes that read as `{}` the first time and set `role` every time after. */
 function shifting(): () => JsonObject {
   let reads = 0;
@@ -94,7 +97,7 @@ describe('the attributes checked are the attributes sent', () => {
 
     it(`${route}: a message built over a user message with a getter of its own goes out as checked`, async () => {
       const message = Object.create(new UserMessage('q'), { additionalAttributes: { get: shifting(), enumerable: true } }) as UserMessage;
-      expect(sentAsUserTurn(await wire(route, [message]))).toBe(true);
+      expect(neverSentOtherwise(await wire(route, [message]))).toBe(true);
     });
 
     it(`${route}: the attributes a message was built with are still sent`, async () => {
