@@ -1,22 +1,15 @@
 import type { JsonObject } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { ToolResult } from '../tool-result.js';
-import { MessageOptions } from './message-options.js';
 
-export class ToolResultMessage extends MessageOptions {
+export class ToolResultMessage {
   readonly type = 'tool_result' as const;
 
   constructor(
     readonly toolResults: readonly ToolResult[] = [],
     /** Carried verbatim; see the note on `AssistantMessage.toolApprovalRequests`. */
     readonly toolApprovalResponses: readonly JsonObject[] = [],
-  ) {
-    super();
-  }
-
-  protected copy(): this {
-    return new ToolResultMessage(this.toolResults, this.toolApprovalResponses) as this;
-  }
+  ) {}
 
   toObject(): JsonObject {
     return {

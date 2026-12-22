@@ -46,15 +46,6 @@ export abstract class Provider {
   /** The name that appears in `unsupported_provider_action` failures. */
   abstract readonly providerName: string;
 
-  /**
-   * Whether `model` takes a system message in the message list (not only as a
-   * system prompt). Ask before placing one there. False here, for a provider
-   * that does not say: unknown is treated as no.
-   */
-  acceptsSystemMessagesInConversation(_model: string): boolean {
-    return false;
-  }
-
   text(_request: TextRequest): Promise<TextResponse> {
     throw PrismError.unsupportedProviderAction('text', this.providerName);
   }

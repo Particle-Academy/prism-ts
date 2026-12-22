@@ -39,7 +39,7 @@ export class StreamFailureUsageTracker {
       prompt_tokens: Object.hasOwn(raw, 'input_tokens') ? 'input_tokens' : 'prompt_tokens',
       completion_tokens: Object.hasOwn(raw, 'output_tokens') ? 'output_tokens' : 'completion_tokens',
       cache_read_input_tokens: Object.hasOwn(raw, 'input_tokens') ? 'input_tokens_details.cached_tokens' : 'prompt_tokens_details.cached_tokens',
-      cache_write_input_tokens: Object.hasOwn(raw, 'input_tokens') ? 'input_tokens_details.cache_write_tokens' : 'prompt_tokens_details.cache_write_tokens',
+      cache_write_input_tokens: 'input_tokens_details.cache_write_tokens',
       thought_tokens: Object.hasOwn(raw, 'output_tokens') ? 'output_tokens_details.reasoning_tokens' : 'completion_tokens_details.reasoning_tokens',
     };
     for (const field of fields) {

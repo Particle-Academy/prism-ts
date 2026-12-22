@@ -107,11 +107,6 @@ export const DEFAULT_URL = 'https://api.openai.com/v1';
 export class OpenAI extends Provider {
   override readonly providerName = 'OpenAI';
 
-  /** A system message in the list is sent in place, on every model. */
-  override acceptsSystemMessagesInConversation(_model: string): boolean {
-    return true;
-  }
-
   readonly apiKey: string;
 
   readonly url: string;
@@ -484,8 +479,7 @@ export class OpenAI extends Provider {
         }),
       );
 
-      // One at a time: a results file has a line per request, and a spread throws past ~150k.
-      for (const item of parseBatchResults(new TextDecoder().decode(bytes))) items.push(item);
+      items.push(...parseBatchResults(new TextDecoder().decode(bytes)));
     }
 
     return items;

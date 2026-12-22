@@ -2,7 +2,7 @@ import type { JsonObject } from '../../../json.js';
 import { isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import { FinishReason } from '../../../enums.js';
-import { readArray, readNullableNumber, readNumber, readObject, readString } from '../../../internal/filters.js';
+import { readArray, readNumber, readObject, readString } from '../../../internal/filters.js';
 import type { TextRequest } from '../../../text/request.js';
 import { ResponseBuilder } from '../../../text/response-builder.js';
 import type { TextResponse } from '../../../text/response.js';
@@ -91,20 +91,16 @@ export function validateChatResponse(rawBody: unknown): JsonObject {
 
 /**
  * Usage with cached prompt tokens taken OUT of the prompt count and reported
- * on their own, as the reference does; a cache count of zero is null. Cache
- * writes (`prompt_tokens_details.cache_write_tokens`) are taken out the same
- * way and reported as written, null when absent.
+ * on their own, as the reference does; a cache count of zero is null.
  */
 export function chatUsage(usage: JsonObject | null): Usage {
   const raw = usage ?? {};
-  const details = readObject(raw.prompt_tokens_details);
-  const cached = readNumber(details?.cached_tokens, 0);
-  const written = readNullableNumber(details?.cache_write_tokens);
+  const cached = readNumber(readObject(raw.prompt_tokens_details)?.cached_tokens, 0);
 
   return new Usage(
-    Math.max(0, readNumber(raw.prompt_tokens, 0) - cached - (written ?? 0)),
+    Math.max(0, readNumber(raw.prompt_tokens, 0) - cached),
     readNumber(raw.completion_tokens, 0),
-    written,
+    null,
     cached === 0 ? null : cached,
   );
 }

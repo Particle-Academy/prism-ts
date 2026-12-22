@@ -1,16 +1,9 @@
 import type { JsonObject } from '../../json.js';
-import { MessageOptions } from './message-options.js';
 
-export class SystemMessage extends MessageOptions {
+export class SystemMessage {
   readonly type = 'system' as const;
 
-  constructor(readonly content: string) {
-    super();
-  }
-
-  protected copy(): this {
-    return new SystemMessage(this.content) as this;
-  }
+  constructor(readonly content: string) {}
 
   toObject(): JsonObject {
     return {

@@ -43,8 +43,7 @@ export class EmbeddingsPendingRequest {
   }
 
   fromArray(inputs: readonly string[]): this {
-    // One at a time: a spread throws past ~150k inputs.
-    for (const input of inputs) this.#inputs.push(input);
+    this.#inputs.push(...inputs);
 
     return this;
   }

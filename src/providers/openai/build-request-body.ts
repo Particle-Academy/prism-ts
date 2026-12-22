@@ -4,7 +4,6 @@ import type { TextRequest } from '../../text/request.js';
 import { mapMessages } from './maps/message-map.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
-import { promptCacheKey, promptCacheRetention } from '../support/prompt-cache.js';
 
 /**
  * Build the OpenAI Responses API request body.
@@ -26,7 +25,6 @@ import { promptCacheKey, promptCacheRetention } from '../support/prompt-cache.js
  * reject outright and which silently changes `tool_choice` defaults on others.
  */
 export function buildRequestBody(request: TextRequest): JsonObject {
-  const promptCache = { prompt_cache_key: promptCacheKey(request), prompt_cache_retention: promptCacheRetention(request) };
   const body: JsonObject = {
     model: request.model(),
     input: mapMessages(request.messages(), request.systemPrompts()),
@@ -45,9 +43,6 @@ export function buildRequestBody(request: TextRequest): JsonObject {
     parallel_tool_calls: request.providerOptions('parallel_tool_calls'),
     previous_response_id: request.providerOptions('previous_response_id'),
     service_tier: request.providerOptions('service_tier'),
-    // Checked before anything is sent; see support/prompt-cache.ts. Placed
-    // where the reference places them.
-    ...promptCache,
     store: request.providerOptions('store'),
     // Gated on truthiness rather than on null, unlike its neighbours: an empty
     // verbosity is not a verbosity.

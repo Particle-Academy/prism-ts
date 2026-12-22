@@ -3,7 +3,7 @@ export { Prism } from './prism.js';
 export { PrismError, PrismUrlRefused } from './errors.js';
 export type { PrismErrorCode, PrismErrorOptions, UrlRefusalCode } from './errors.js';
 
-export { CacheStability, FinishReason, StructuredMode, ToolChoice, finishReasonFromValue, toolChoiceFromName } from './enums.js';
+export { FinishReason, StructuredMode, ToolChoice, finishReasonFromValue, toolChoiceFromName } from './enums.js';
 
 export { Tool } from './tool.js';
 export type { ToolHandler } from './tool.js';
@@ -41,8 +41,6 @@ export { ResponseBuilder } from './text/response-builder.js';
 export { Provider } from './providers/provider.js';
 export { Anthropic } from './providers/anthropic/anthropic.js';
 export type { AnthropicConfig } from './providers/anthropic/anthropic.js';
-export type { CacheMarkReport, CacheMarkOrigin, DroppedCacheMark } from './providers/anthropic/cache-control.js';
-export { CACHE_MARK_DROPPED_WARNING } from './providers/anthropic/cache-control.js';
 export { registerProvider, registeredProviders, resolveProvider } from './providers/registry.js';
 export type { ProviderFactory, RegisterProviderOptions } from './providers/registry.js';
 export { configureProviders } from './providers/compatible.js';
