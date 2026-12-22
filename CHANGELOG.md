@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.13.1 — date open
+## 0.13.1 — 2026-12-22
 
 - On Anthropic, a thinking block of a streamed reply no longer arrives as a tool call. Earlier versions reported it as a call with an empty id, name and arguments, and the next request then held that empty call; 0.13.0 refused a request with more than one of them with `duplicate_tool_call_id`.
 - Known limit: a stream does not keep thinking blocks. The next request goes out without them, and the model loses that reasoning.
