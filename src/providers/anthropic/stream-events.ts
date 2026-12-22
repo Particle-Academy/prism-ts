@@ -191,6 +191,7 @@ export class AnthropicStreamMapper {
     }
 
     this.#blocks.delete(readNumber(payload.index));
+    if (block.type === 'thinking' || block.type === 'redacted_thinking') return null;
 
     // Truthful because it was accumulated. Anthropic's `content_block_stop`
     // carries no text of its own, so emitting a complete event without the
