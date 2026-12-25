@@ -31,12 +31,12 @@ export function mapMessages(
   return buildIdKeyedMessages(messages, systemPrompts, mapMessage);
 }
 
-function mapMessage(message: Message): JsonObject[] {
+function mapMessage(message: Message, attributes: Readonly<JsonObject>): JsonObject[] {
   switch (message.type) {
     case 'system':
       return [{ role: 'system', content: message.content }];
     case 'user':
-      return [mapUserMessage(message)];
+      return [mapUserMessage(message, attributes)];
     case 'assistant':
       return [mapAssistantMessage(message)];
     case 'tool_result':
@@ -67,14 +67,14 @@ function mapMessage(message: Message): JsonObject[] {
  * transcript compared across the two ports and the reference matches byte for
  * byte rather than only semantically.
  */
-function mapUserMessage(message: UserMessage): JsonObject {
+function mapUserMessage(message: UserMessage, attributes: Readonly<JsonObject>): JsonObject {
   const content: JsonValue[] = [
     { type: 'text', text: message.text() },
     ...message.images().map(mapImage),
     ...message.documents().map(mapDocument),
   ];
 
-  return { role: 'user', content, ...message.additionalAttributes };
+  return { role: 'user', content, ...attributes };
 }
 
 function mapAssistantMessage(message: AssistantMessage): JsonObject {

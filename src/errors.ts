@@ -324,10 +324,10 @@ export class PrismError extends Error {
     );
   }
 
-  static canonicalJsonUnencodable(path: string, value: unknown): PrismError {
+  static canonicalJsonUnencodable(path: string, _value?: unknown): PrismError {
     return new PrismError(
       'canonical_json_unencodable',
-      `Cannot canonically encode ${typeof value} at ${path}: JSON.stringify would drop or rewrite it. Use an explicit null if the key should carry null, or omit the key entirely.`,
+      `Cannot canonically encode the value at ${path}: it is not plain JSON data (undefined, a function or symbol, a non-plain object or array, an accessor property, or a toJSON method), which JSON.stringify would drop or rewrite. Use an explicit null if the key should carry null, or omit the key entirely.`,
     );
   }
 }
