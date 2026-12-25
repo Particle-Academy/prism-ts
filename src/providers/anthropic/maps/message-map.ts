@@ -51,7 +51,7 @@ export function mapMessages(given: readonly Message[]): JsonValue[] {
 
   // Every call id the request's turns make: a stored tool_use no call holds
   // may not reuse one.
-  const callIds = new Set(replayable.flatMap((message) => (message.type === 'assistant' ? message.toolCalls.map((call) => call.id) : [])));
+  const callIds = new Set(replayable.flatMap((message) => (message.type === 'assistant' ? Array.from(message.toolCalls, (call) => call.id) : [])));
 
   const answered = answeredInTheirSteps(replayable);
 
@@ -302,7 +302,7 @@ function isToolShaped(block: JsonObject): boolean {
  *   reuses the id of a call another turn makes
  */
 function refuseForeignBlocks(blocks: readonly JsonValue[], toolCalls: readonly ToolCall[], step: Step): void {
-  const ids = new Set<JsonValue | undefined>(toolCalls.map((toolCall) => toolCall.id));
+  const ids = new Set<JsonValue | undefined>(Array.from(toolCalls, (toolCall) => toolCall.id));
   const unclaimed = byId(toolCalls);
   const dropped = blocks.every(isJsonObject) ? droppedBeforeFallback(blocks) : new Set<number>();
   for (const [index, block] of blocks.entries()) {

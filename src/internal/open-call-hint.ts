@@ -1,5 +1,5 @@
 import { withApprovedCallsAnswered } from '../value-objects/messages/approved-without-result.js';
-import { withoutEmptyCalls } from '../value-objects/messages/empty-calls.js';
+import { callsOf, resultsOf, withoutEmptyCalls } from '../value-objects/messages/empty-calls.js';
 import type { Message } from '../value-objects/messages/index.js';
 
 const WAY_OUT = 'This conversation holds a tool call without a result. Store a result for it, or remove the call, then send again.';
@@ -18,12 +18,12 @@ export function withWayOut(failure: string, status: number, messages: readonly M
 
 /** Whether a call has no result, by its id or its result id. One id may be used by several calls: each needs a result of its own. */
 function holdsAnOpenCall(messages: readonly Message[]): boolean {
-  const results = messages.flatMap((message) => (message.type === 'tool_result' ? message.toolResults : []));
+  const results = messages.flatMap(resultsOf);
   const byResultId = new Set(results.map((result) => result.toolCallResultId));
   const left = new Map<string, number>();
   for (const { toolCallId } of results) left.set(toolCallId, (left.get(toolCallId) ?? 0) + 1);
 
-  return messages.some((message) => message.type === 'assistant' && message.toolCalls.some((call) => {
+  return messages.some((message) => callsOf(message).some((call) => {
     if (call.resultId !== null && byResultId.has(call.resultId)) return false;
     const count = left.get(call.id) ?? 0;
     left.set(call.id, count - 1);

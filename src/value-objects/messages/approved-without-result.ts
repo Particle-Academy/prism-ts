@@ -1,6 +1,7 @@
 import { isJsonObject, type JsonObject } from '../../json.js';
 import type { ToolCall } from '../tool-call.js';
 import { ToolResult } from '../tool-result.js';
+import { callsOf, resultsOf } from './empty-calls.js';
 import type { Message } from './index.js';
 import { isEmptyId } from './tool-call-ids.js';
 import { ToolResultMessage } from './tool-result-message.js';
@@ -33,8 +34,8 @@ export function withApprovedCallsAnswered(messages: readonly Message[]): readonl
   let lastTurn = -1;
   for (const [index, message] of messages.entries()) {
     if (message.type === 'assistant') for (const { approval_id: id, tool_call_id: callId } of objectsOf(message.toolApprovalRequests)) asked.set(id, (asked.get(id) ?? new Set()).add(callId));
-    if (message.type === 'assistant') for (const call of message.toolCalls) for (const id of idsOf(call)) calls.set(id, (calls.get(id) ?? 0) + 1);
-    if (message.type === 'tool_result') for (const result of message.toolResults) answeredAt.set(result.toolCallId, index).set(result.toolCallResultId, index);
+    for (const call of callsOf(message)) for (const id of idsOf(call)) calls.set(id, (calls.get(id) ?? 0) + 1);
+    for (const result of resultsOf(message)) answeredAt.set(result.toolCallId, index).set(result.toolCallResultId, index);
     if (message.type === 'assistant' || message.type === 'user') lastTurn = index;
   }
 
@@ -54,10 +55,10 @@ export function withApprovedCallsAnswered(messages: readonly Message[]): readonl
       if (answer?.yes === false) denied.add(callId);
       else if (answer !== undefined && asked.get(id)?.size === 1 && answer.at > index && answer.at < lastTurn) allowed.add(callId);
     }
-    const made = message.toolCalls.filter((call) => allowed.has(call.id) && !isEmptyId(call.id) && idsOf(call).every((id) => !denied.has(id) && calls.get(id) === 1 && !answeredAt.has(id)) && !call.hasMalformedArguments()).map((call) => new ToolResult(call.id, call.name, {}, NO_STORED_RESULT, call.resultId));
+    const made = callsOf(message).filter((call) => allowed.has(call.id) && !isEmptyId(call.id) && idsOf(call).every((id) => !denied.has(id) && calls.get(id) === 1 && !answeredAt.has(id)) && !call.hasMalformedArguments()).map((call) => new ToolResult(call.id, call.name, {}, NO_STORED_RESULT, call.resultId));
     if (made.length === 0) continue;
     // Beside the results of the same turn's other calls, or directly after the turn.
-    const beside = next !== -1 && message.toolCalls.some((call) => answeredAt.get(call.id) === next);
+    const beside = next !== -1 && callsOf(message).some((call) => answeredAt.get(call.id) === next);
     if (!beside) { after.set(index, made); continue; }
     const own = into.get(next) ?? [];
     for (const result of made) own.push(result);

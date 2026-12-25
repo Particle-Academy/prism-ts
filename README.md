@@ -382,15 +382,16 @@ claim than three suites that each went green alone.
 ```sh
 git clone https://github.com/Particle-Academy/prism-parity .parity
 npm install ./.parity/loaders/ts
-npm run conformance                       # every suite
+npm run conformance                       # every suite this runner covers
 node conformance/runner.mjs --suite openai-text-request
 node conformance/runner.mjs --probe omit-null-keys
 ```
 
-Two rows diverge from the reference on purpose, and the corpus says which and
-why: `trq-0021` and `trq-0022`, where the reference drops a prompt of `""` or
-`"0"` and this port sends it. Read the corpus for the rest — restating its rules
-here would only give them somewhere to drift.
+The corpus this release pins skips three rows for PHP because of falsy prompts:
+`trq-0021` (`""`), `trq-0022` and `err-0003` (both `"0"`). PHP still drops a
+prompt of `""`, and this port sends it. PHP has treated `"0"` as this port does
+since 0.115.0. Read the corpus for the rest — restating its rules here would
+only give them somewhere to drift.
 
 ### Probes
 

@@ -3,7 +3,7 @@ import { isJsonObject, sortedJson } from '../../json.js';
 import type { ToolCall } from '../tool-call.js';
 import type { ToolResult } from '../tool-result.js';
 import type { Message } from './index.js';
-import { withoutEmptyCalls } from './empty-calls.js';
+import { callsOf, resultsOf, withoutEmptyCalls } from './empty-calls.js';
 
 /** The calls made under one id since it was last free: how many, and what each one still without a result asked. */
 interface OpenId { calls: number; waiting: (string | null)[] }
@@ -33,22 +33,19 @@ interface OpenId { calls: number; waiting: (string | null)[] }
 export function openCallIdsSent(messages: readonly Message[]): ReadonlySet<string> {
   const open = new Map<string, OpenId>();
   for (const message of withoutEmptyCalls(messages, true)) {
-    if (message.type === 'assistant') {
-      for (const call of message.toolCalls) {
-        const held = open.get(call.id);
-        if (held === undefined) open.set(call.id, { calls: 1, waiting: [askedBy(call)] });
-        else { held.calls += 1; held.waiting.push(askedBy(call)); }
-      }
-    } else if (message.type === 'tool_result') {
-      for (const result of message.toolResults) {
-        const held = open.get(result.toolCallId);
-        if (held === undefined) continue;
-        const answered = answeredBy(result);
-        const at = held.calls === 1 ? 0 : answered === null ? -1 : held.waiting.indexOf(answered);
-        if (at === -1) continue;
-        held.waiting.splice(at, 1);
-        if (held.waiting.length === 0) open.delete(result.toolCallId);
-      }
+    for (const call of callsOf(message)) {
+      const held = open.get(call.id);
+      if (held === undefined) open.set(call.id, { calls: 1, waiting: [askedBy(call)] });
+      else { held.calls += 1; held.waiting.push(askedBy(call)); }
+    }
+    for (const result of resultsOf(message)) {
+      const held = open.get(result.toolCallId);
+      if (held === undefined) continue;
+      const answered = answeredBy(result);
+      const at = held.calls === 1 ? 0 : answered === null ? -1 : held.waiting.indexOf(answered);
+      if (at === -1) continue;
+      held.waiting.splice(at, 1);
+      if (held.waiting.length === 0) open.delete(result.toolCallId);
     }
   }
 

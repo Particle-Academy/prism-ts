@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { callsOf, resultsOf } from '../value-objects/messages/empty-calls.js';
 import type { Message } from '../value-objects/messages/index.js';
 import { isEmptyId } from '../value-objects/messages/tool-call-ids.js';
 
@@ -41,12 +42,7 @@ export function receivedCallIds(ids: readonly string[], form: CallIdForm, histor
 
 /** Every tool call id and tool result id in a request's messages. */
 export function historyCallIds(messages: readonly Message[]): string[] {
-  return messages.flatMap((message) => {
-    if (message.type === 'assistant') return message.toolCalls.map((call) => call.id);
-    if (message.type === 'tool_result') return message.toolResults.map((result) => result.toolCallId);
-
-    return [];
-  });
+  return messages.flatMap((message) => [...callsOf(message).map((call) => call.id), ...resultsOf(message).map((result) => result.toolCallId)]);
 }
 
 /** `length` characters of ALPHANUMERIC, each from one byte below UNBIASED_BELOW: no modulo bias. */

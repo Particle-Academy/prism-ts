@@ -1,6 +1,7 @@
 # AGENTS.md — @particle-academy/prism
 
-The TypeScript port of Prism's text capability.
+The TypeScript port of Prism: every capability, with the Anthropic, Mistral and
+OpenAI providers.
 
 > **Read [the shared guide](https://github.com/Particle-Academy/prism-parity/blob/main/docs/AGENTS.md)
 > first** — the boundary, the gates, the binding decisions, the review skills.
@@ -66,13 +67,13 @@ npm run lint      # eslint
 npm run conformance
 ```
 
-CI runs `tests`, `static` and `conformance`. All four locally before pushing —
-`typecheck` covers the whole project while `build` only covers what ships, so a
-green build is not a green typecheck.
+CI runs `tests`, `static`, `conformance` and `factcheck`. All four commands
+above locally before pushing — `typecheck` covers the whole project while
+`build` only covers what ships, so a green build is not a green typecheck.
 
 `agent/server.mjs` (`npm run agent`) is the MCP surface the Lab's team talks to.
-It listens on loopback and belongs on loopback: an agent that can run a suite
-and spend tokens is remote code execution with a friendly name.
+It listens on loopback and belongs on loopback: an agent that can run a suite is
+remote code execution with a friendly name.
 
 ## When core changes
 

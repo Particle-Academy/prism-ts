@@ -7,9 +7,14 @@ import { ToolResultMessage } from './tool-result-message.js';
 
 const isNone = (value: unknown): boolean => value === undefined || value === null || value === '';
 
-// A stored message may be anything. What is no list holds nothing here, and is left to the mapping, which refuses it.
-const callsOf = (message: Message): readonly ToolCall[] => (isJsonObject(message) && message.type === 'assistant' && Array.isArray(message.toolCalls) ? message.toolCalls.filter((call): boolean => isJsonObject(call)) : []);
-const resultsOf = (message: Message): readonly ToolResult[] => (isJsonObject(message) && message.type === 'tool_result' && Array.isArray(message.toolResults) ? message.toolResults.filter((result): boolean => isJsonObject(result)) : []);
+/**
+ * The calls a stored message holds. A stored message may be anything: what is
+ * no list holds no calls, and an entry that is no object is skipped. This
+ * refuses nothing; whether the message can be sent is decided where it is mapped.
+ */
+export const callsOf = (message: Message): readonly ToolCall[] => (isJsonObject(message) && message.type === 'assistant' && Array.isArray(message.toolCalls) ? message.toolCalls.filter((call): boolean => isJsonObject(call)) : []);
+/** The results a stored message holds, read as callsOf() reads calls. */
+export const resultsOf = (message: Message): readonly ToolResult[] => (isJsonObject(message) && message.type === 'tool_result' && Array.isArray(message.toolResults) ? message.toolResults.filter((result): boolean => isJsonObject(result)) : []);
 
 /** The ids of a call or a result: its id, where a missing one is an empty one, and its result id when it has one. */
 const idsOf = (id: unknown, resultId: unknown): unknown[] => (isNone(resultId) ? [id ?? ''] : [id ?? '', resultId]);

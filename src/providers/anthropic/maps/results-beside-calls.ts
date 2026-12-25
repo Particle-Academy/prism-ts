@@ -1,3 +1,4 @@
+import { callsOf, resultsOf } from '../../../value-objects/messages/empty-calls.js';
 import type { Message } from '../../../value-objects/messages/index.js';
 import { ToolResultMessage } from '../../../value-objects/messages/tool-result-message.js';
 
@@ -21,8 +22,8 @@ function count(ids: readonly string[]): ReadonlyMap<string, number> {
  * changed.
  */
 export function withResultsBesideTheirCalls(messages: readonly Message[]): readonly Message[] {
-  const calls = count(messages.flatMap((message) => (message.type === 'assistant' ? message.toolCalls.map((call) => call.id) : [])));
-  const results = count(messages.flatMap((message) => (message.type === 'tool_result' ? message.toolResults.map((result) => result.toolCallId) : [])));
+  const calls = count(messages.flatMap(callsOf).map((call) => call.id));
+  const results = count(messages.flatMap(resultsOf).map((result) => result.toolCallId));
   const placed: Message[] = [];
   // The calls of the last assistant message, and what came after its own results.
   let asked: ReadonlySet<string> = new Set();
@@ -36,18 +37,18 @@ export function withResultsBesideTheirCalls(messages: readonly Message[]): reado
     if (message.type === 'assistant') {
       close();
       placed.push(message);
-      asked = new Set(message.toolCalls.map((call) => call.id));
+      asked = new Set(callsOf(message).map((call) => call.id));
     } else if (message.type === 'tool_result' && after.length === 0) {
       placed.push(message);
     } else if (message.type === 'tool_result') {
-      const moves = message.toolResults.map(({ toolCallId: id }) => asked.has(id) && calls.get(id) === 1 && results.get(id) === 1);
-      const moved = message.toolResults.filter((_result, at) => moves[at]);
+      const moved = resultsOf(message).filter(({ toolCallId: id }) => asked.has(id) && calls.get(id) === 1 && results.get(id) === 1);
       if (moved.length === 0) {
         after.push(message);
         continue;
       }
       placed.push(new ToolResultMessage(moved));
-      if (moved.length < message.toolResults.length) after.push(new ToolResultMessage(message.toolResults.filter((_result, at) => !moves[at]), message.toolApprovalResponses));
+      const went = new Set(moved);
+      if (moved.length < message.toolResults.length) after.push(new ToolResultMessage(message.toolResults.filter((result) => !went.has(result)), message.toolApprovalResponses));
     } else {
       after.push(message);
     }

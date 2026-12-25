@@ -3,6 +3,7 @@ import { isJsonObject } from '../json.js';
 import { ErrorEvent } from '../streaming/events.js';
 import type { StreamFailureUsage } from '../value-objects/stream-failure-usage.js';
 import type { ToolCall } from '../value-objects/tool-call.js';
+import { callsOf, resultsOf } from '../value-objects/messages/empty-calls.js';
 import type { Message } from '../value-objects/messages/index.js';
 import { isEmptyId } from '../value-objects/messages/tool-call-ids.js';
 
@@ -75,16 +76,14 @@ export function repeatedResponsesIds(calls: readonly ToolCall[], messages: reado
 function responsesHistoryIds(messages: readonly Message[]): string[] {
   const ids: string[] = [];
   for (const message of messages) {
-    if (message.type === 'assistant') {
-      for (const call of message.toolCalls) ids.push(call.id, call.resultId ?? call.id);
-      const stored = message.additionalContent.output_items;
-      for (const item of Array.isArray(stored) ? stored : []) {
-        if (!isJsonObject(item) || item.type !== 'function_call') continue;
-        for (const id of [item.call_id, item.id]) if (typeof id === 'string') ids.push(id);
-      }
-    } else if (message.type === 'tool_result') {
-      for (const result of message.toolResults) ids.push(result.toolCallId, result.toolCallResultId ?? result.toolCallId);
+    for (const call of callsOf(message)) ids.push(call.id, call.resultId ?? call.id);
+    const content: unknown = isJsonObject(message) && message.type === 'assistant' ? message.additionalContent : null;
+    const stored = isJsonObject(content) ? content.output_items : null;
+    for (const item of Array.isArray(stored) ? stored : []) {
+      if (!isJsonObject(item) || item.type !== 'function_call') continue;
+      for (const id of [item.call_id, item.id]) if (typeof id === 'string') ids.push(id);
     }
+    for (const result of resultsOf(message)) ids.push(result.toolCallId, result.toolCallResultId ?? result.toolCallId);
   }
 
   return ids;
