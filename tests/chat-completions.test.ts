@@ -285,7 +285,7 @@ describe.each(ROUTES)('tool calls on $label', ({ name, config }) => {
       .withMessages([
         new UserMessage('Weather?'),
         new AssistantMessage('', [new ToolCall('call_1', 'weather', '{"city": ', 'call_1')]),
-        new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'Tool call arguments are not valid JSON', 'call_1')]),
+        new ToolResultMessage([new ToolResult('call_1', 'weather', {}, 'Tool call arguments for tool weather are not valid JSON', 'call_1')]),
         new UserMessage('Again'),
       ])
       .asText();

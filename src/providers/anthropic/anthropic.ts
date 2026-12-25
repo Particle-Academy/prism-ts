@@ -1,4 +1,6 @@
-import { canonicalJson, isJsonObject } from '../../json.js';
+import { withWayOut } from '../../internal/open-call-hint.js';
+import { eventOf } from '../../internal/filters.js';
+import { canonicalJson } from '../../json.js';
 import type { JsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import type { StructuredRequest } from '../../structured/request.js';
@@ -16,8 +18,11 @@ import type { TextRequest } from '../../text/request.js';
 import type { TextResponse } from '../../text/response.js';
 import { Provider } from '../provider.js';
 import { buildRequestBody, buildStructuredBody } from './build-request-body.js';
+import { historyCallIds } from '../../internal/mint-call-id.js';
 import { parseTextResponse } from './parse-response.js';
+import { readJson, replyBody } from '../../internal/exact-numbers.js';
 import { parseRateLimits } from './rate-limits.js';
+import { headerKey, headerSetting } from '../../http/header-values.js';
 import { withoutTrailingSlashes } from '../../internal/url.js';
 import { anthropicBeta, configuredString, configuredUrl, inheritsEnvironmentCredentials, scopedString, thinkingBudgetDefault } from '../../internal/provider-config.js';
 
@@ -99,13 +104,13 @@ export class Anthropic extends Provider {
     });
 
     if (response.status >= 400) {
-      throw PrismError.providerResponseError(describeHttpFailure(this.providerName, response.status, response.body), {
+      throw PrismError.providerResponseError(withWayOut(describeHttpFailure(this.providerName, response.status, response.body), response.status, request.messages()), {
         httpStatus: response.status,
         responseBody: response.rawBody,
       });
     }
 
-    return parseTextResponse(request, response.body, { rateLimits: parseRateLimits(response.headers) });
+    return parseTextResponse(request, replyBody(response), { rateLimits: parseRateLimits(response.headers) });
   }
 
   /**
@@ -128,13 +133,16 @@ export class Anthropic extends Provider {
 
     if (response.status >= 400) {
       throw PrismError.providerResponseError(
-        describeHttpFailure(this.providerName, response.status, await collectJson(response.chunks)),
+        withWayOut(describeHttpFailure(this.providerName, response.status, await collectJson(response.chunks)), response.status, request.messages()),
         { httpStatus: response.status },
       );
     }
 
-    const mapper = new AnthropicStreamMapper();
+    const mapper = new AnthropicStreamMapper(historyCallIds(request.messages()));
 
+    // The stream ends at message_stop: the calls and the end are released
+    // there, and nothing after it is read. One that fails before it reports
+    // one error and no call, then ends.
     for await (const payload of failureAwareSse(sseData(response.chunks), () => mapper.failureUsage())) {
       if (payload instanceof ErrorEvent) { yield payload; continue; }
       const parsed = parsePayload(payload);
@@ -144,9 +152,10 @@ export class Anthropic extends Provider {
       if (event !== null) {
         yield event;
       }
+      if (mapper.failed() || mapper.stopped()) break;
     }
 
-    yield* mapper.finish();
+    for (const event of mapper.finish()) yield event;
   }
 
   /** Structured output through Anthropic's native output_config.format. */
@@ -164,16 +173,14 @@ export class Anthropic extends Provider {
   headers(): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'anthropic-version': this.apiVersion,
+      'anthropic-version': headerSetting(this.apiVersion, 'Anthropic', 'API version'),
     };
 
-    if (this.apiKey !== '') {
-      headers['x-api-key'] = this.apiKey;
-    }
+    const apiKey = headerKey(this.apiKey, 'Anthropic');
+    if (apiKey !== '') headers['x-api-key'] = apiKey;
 
-    if (this.betaFeatures !== null && this.betaFeatures !== '') {
-      headers['anthropic-beta'] = this.betaFeatures;
-    }
+    const betaFeatures = headerSetting(this.betaFeatures ?? '', 'Anthropic', 'beta features');
+    if (betaFeatures !== '') headers['anthropic-beta'] = betaFeatures;
 
     return headers;
   }
@@ -184,19 +191,17 @@ function describeHttpFailure(provider: string, status: number, body: unknown): s
     typeof body === 'object' && body !== null && 'error' in body ? (body as { error: unknown }).error : undefined;
 
   const detail =
-    typeof error === 'object' && error !== null && 'message' in error
-      ? String((error as { message: unknown }).message)
+    typeof error === 'object' && error !== null && 'message' in error && typeof error.message !== 'object'
+      ? String(error.message)
       : 'Unknown error';
 
   return `${provider} error [${status}]: ${detail}`;
 }
 
-/** An SSE payload that is not JSON is skipped rather than fatal. */
+/** One event, or null for one that cannot be read. */
 function parsePayload(payload: string): JsonObject | null {
   try {
-    const parsed: unknown = JSON.parse(payload);
-
-    return isJsonObject(parsed) ? parsed : {};
+    return eventOf(readJson(payload));
   } catch {
     return null;
   }

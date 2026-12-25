@@ -1,3 +1,4 @@
+import { usageMissingMember } from '../value-objects/usage.js';
 import type { JsonObject } from '../json.js';
 import { TextStep } from '../text/step.js';
 import type { TextStepOptions } from '../text/step.js';
@@ -20,6 +21,7 @@ export class StructuredStep extends TextStep {
       text: this.text,
       finish_reason: this.finishReason,
       usage: this.usage.toObject(),
+      ...usageMissingMember(this.usageMissing),
       meta: this.meta.toObject(),
       messages: this.messages.map((message) => message.toObject()),
       system_prompts: this.systemPrompts.map((prompt) => prompt.toObject()),

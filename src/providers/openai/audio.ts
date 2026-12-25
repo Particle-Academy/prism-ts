@@ -94,7 +94,7 @@ export function parseTranscriptionResponse(rawBody: unknown): AudioTextResponse 
     // providers and they report no tokens at all; zero would claim it was free.
     usage === null
       ? null
-      : new Usage(readNumber(usage.input_tokens ?? usage.prompt_tokens), readNumber(usage.output_tokens)),
+      : Usage.fromCounts(usage.input_tokens ?? usage.prompt_tokens, usage.output_tokens),
     rawBody,
   );
 }
@@ -124,8 +124,4 @@ const EXTENSIONS: Readonly<Record<string, string>> = {
 
 function extensionFor(mimeType: string | null): string {
   return mimeType === null ? 'mp3' : (EXTENSIONS[mimeType] ?? 'mp3');
-}
-
-function readNumber(value: unknown): number {
-  return typeof value === 'number' ? value : 0;
 }

@@ -2,6 +2,7 @@ import type { JsonObject } from '../json.js';
 import type { GeneratedImage } from '../value-objects/generated-image.js';
 import type { Meta } from '../value-objects/meta.js';
 import type { Usage } from '../value-objects/usage.js';
+import { usageMissingMember } from '../value-objects/usage.js';
 
 export interface ImagesResponseOptions {
   images: readonly GeneratedImage[];
@@ -41,10 +42,16 @@ export class ImagesResponse {
     return this.images[0] ?? null;
   }
 
+  /** True when the provider sent no usage, or left out a count it always sends: the counts are then not real. */
+  get usageMissing(): boolean {
+    return this.usage.usageMissing;
+  }
+
   toObject(): JsonObject {
     return {
       images: this.images.map((image) => image.toObject()),
       usage: this.usage.toObject(),
+      ...usageMissingMember(this.usageMissing),
       meta: this.meta.toObject(),
       additional_content: { ...this.additionalContent },
       raw: this.raw === null ? null : { ...this.raw },

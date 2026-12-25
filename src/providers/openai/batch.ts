@@ -241,6 +241,11 @@ function extractUsage(body: JsonObject): Usage {
     null,
     typeof inputDetails.cached_tokens === 'number' ? inputDetails.cached_tokens : null,
     typeof outputDetails.reasoning_tokens === 'number' ? outputDetails.reasoning_tokens : null,
+    null,
+    null,
+    null,
+    // Marked missing when the provider left out a count it always sends.
+    typeof (usage.input_tokens ?? usage.prompt_tokens) !== 'number' || typeof (usage.output_tokens ?? usage.completion_tokens) !== 'number',
   );
 }
 

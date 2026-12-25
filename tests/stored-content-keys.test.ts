@@ -197,11 +197,13 @@ describe('refuseAmbiguousStoredContent', () => {
     [{ id: 'x', ID: 'y' }], [{ Id: 'x' }], [{ call_id: 'x', CALL_ID: 'y' }], [{ '\uff49d': 'x' }],
     [{ 'tool_u\u017fe_id': 'x' }], [{ '\u{1D42D}ype': 'tool_use' }], [{ a: 1, A: 2 }], [{ Role: 'assistant' }], [{ Output: 'x' }],
     [{ Type: 'x' }], [{ Input: {} }], [{ Arguments: '{}' }], [{ Name: 'x' }], [{ Content: [] }], [{ Tool_Use_Id: 'x' }], [{ CALL_ID: 'x' }], [{ ID: 'x' }],
+    // Keys must be printable ASCII.
+    [{ 'call_\u0131d': 'x' }], [{ 'call_\u0130d': 'x' }], [{ 'caf\u00e9': 'x' }], [{ 'na\u0007me': 'x' }], [{ 'te\u007fxt': 'x' }],
   ])('refuses %o', (object) => {
     expect(code({ type: 'text', ...object } as JsonObject)).toBe('unreplayable_stored_content');
   });
 
-  it.each([[{ id: 'x', type: 'tool_use', name: 'f', input: {}, cache_control: {} }], [{ type: 'thinking', thinking: 't', signature: 's' }], [{ Status: 'x' }], [{ 'call_\u0131d': 'x' }], [{ 'call_\u0130d': 'x' }]])(
+  it.each([[{ id: 'x', type: 'tool_use', name: 'f', input: {}, cache_control: {} }], [{ type: 'thinking', thinking: 't', signature: 's' }], [{ Status: 'x' }], [{ text: 'h\u00e9llo \u65e5\u672c', ' note~!': 'x' }]])(
     'accepts %o',
     (object) => {
       expect(code({ type: 'text', ...object } as JsonObject)).toBeNull();

@@ -1,3 +1,4 @@
+import { TOOL_RESULT_PAIRING, type ToolResultPairing } from '../value-objects/messages/tool-call-ids.js';
 import { PrismError } from '../errors.js';
 import type { TextRequest } from '../text/request.js';
 import type { TextResponse } from '../text/response.js';
@@ -45,6 +46,14 @@ import type { StructuredResponse } from '../structured/response.js';
 export abstract class Provider {
   /** The name that appears in `unsupported_provider_action` failures. */
   abstract readonly providerName: string;
+
+  /**
+   * The key this provider pairs a tool result with its call by, as its sends
+   * do: the tool call id, unless a provider says otherwise.
+   */
+  toolResultPairing(): ToolResultPairing {
+    return TOOL_RESULT_PAIRING.BY_ID;
+  }
 
   text(_request: TextRequest): Promise<TextResponse> {
     throw PrismError.unsupportedProviderAction('text', this.providerName);

@@ -1,6 +1,8 @@
 export { Prism } from './prism.js';
 
 export { PrismError, PrismUrlRefused } from './errors.js';
+export { TOOL_RESULT_PAIRING } from './value-objects/messages/tool-call-ids.js';
+export type { ToolResultPairing } from './value-objects/messages/tool-call-ids.js';
 export type { PrismErrorCode, PrismErrorOptions, UrlRefusalCode } from './errors.js';
 
 export { FinishReason, StructuredMode, ToolChoice, finishReasonFromValue, toolChoiceFromName } from './enums.js';

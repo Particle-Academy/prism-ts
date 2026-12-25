@@ -5,6 +5,7 @@ import type { Provider } from '../providers/provider.js';
 import { resolveProvider } from '../providers/registry.js';
 import { EmbeddingsRequest } from './request.js';
 import type { EmbeddingsResponse } from './response.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 /**
  * The fluent builder for embeddings.
@@ -43,7 +44,8 @@ export class EmbeddingsPendingRequest {
   }
 
   fromArray(inputs: readonly string[]): this {
-    this.#inputs.push(...inputs);
+    // One at a time: a spread throws past ~150k inputs.
+    for (const input of inputs) this.#inputs.push(input);
 
     return this;
   }
@@ -72,7 +74,7 @@ export class EmbeddingsPendingRequest {
   }
 
   withClientOptions(options: Record<string, unknown>): this {
-    this.#clientOptions = { ...options };
+    this.#clientOptions = { ...checkedClientOptions(options) };
 
     return this;
   }

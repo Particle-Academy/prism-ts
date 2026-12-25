@@ -1,8 +1,16 @@
+import { historyCallIds, receivedCallIds } from '../../internal/mint-call-id.js';
+import { refuseRepeatedReceivedIds } from '../../internal/received-call-ids.js';
+import type { Message } from '../../value-objects/messages/index.js';
+import { openCallIdsSent } from '../../value-objects/messages/open-call-ids.js';
+import { chatMessageHidesAField, respells } from '../../internal/hidden-fields.js';
+import { refuseChangedNumbers } from '../../internal/received-numbers.js';
+import { refuseUnsendableReply } from '../../internal/reply-can-go-back.js';
+import { receivedToolName } from '../../internal/tool-name.js';
 import type { JsonObject } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { FinishReason } from '../../enums.js';
-import { readArray, readNullableNumber, readNumber, readObject, readString, whereNotNull } from '../../internal/filters.js';
+import { listAt, readArray, readNullableNumber, readNumber, readObject, readString, whereNotNull } from '../../internal/filters.js';
 import type { TextRequest } from '../../text/request.js';
 import { ResponseBuilder } from '../../text/response-builder.js';
 import type { TextResponse } from '../../text/response.js';
@@ -11,7 +19,9 @@ import { Meta } from '../../value-objects/meta.js';
 import type { ProviderRateLimit } from '../../value-objects/provider-rate-limit.js';
 import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
-import { mapFinishReason } from './maps/finish-reason-map.js';
+import { isCompleteFinish, mapFinishReason } from './maps/finish-reason-map.js';
+import { mapMessages } from './maps/message-map.js';
+import { argumentsReceived } from '../../internal/cut-off-arguments.js';
 
 export interface ParseTextResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -98,10 +108,17 @@ export function validateResponse(rawBody: unknown): JsonObject {
 }
 
 /** The first choice, or an empty object. Mistral returns one unless `n` was set. */
-export function firstChoiceMessage(data: JsonObject): JsonObject {
+function firstChoice(data: JsonObject): JsonObject {
   const choice = readArray(data.choices)[0];
 
-  return isJsonObject(choice) ? (readObject(choice.message) ?? {}) : {};
+  return isJsonObject(choice) ? choice : {};
+}
+
+/** The first choice's message, or an empty object. */
+export function firstChoiceMessage(data: JsonObject): JsonObject {
+  if (respells(data, ['choices']) || listAt(data.choices) === null || respells(firstChoice(data), ['message'])) throw PrismError.hiddenField();
+
+  return readObject(firstChoice(data).message) ?? {};
 }
 
 function buildStep(
@@ -116,13 +133,18 @@ function buildStep(
   return new TextStep({
     text: extractText(message),
     finishReason,
-    toolCalls: mapToolCalls(message),
+    toolCalls: mapToolCalls(message, request.messages(), isCompleteFinish(firstChoice(data).finish_reason)),
     usage: new Usage(
       readNumber(usage.prompt_tokens, 0),
       readNumber(usage.completion_tokens, 0),
       null,
       null,
       readNullableNumber(usage.reasoning_tokens),
+      null,
+      null,
+      null,
+      // Marked missing when the provider left out a count it always sends.
+      typeof usage.prompt_tokens !== 'number' || typeof usage.completion_tokens !== 'number',
     ),
     meta: new Meta(readString(data.id, ''), readString(data.model, ''), rateLimits, null),
     messages: request.messages(),
@@ -164,20 +186,31 @@ export function extractThinking(message: JsonObject): string | null {
   return parts.length > 0 ? parts.join('') : null;
 }
 
-function mapToolCalls(message: JsonObject): ToolCall[] {
-  return readArray(message.tool_calls)
-    .filter(isJsonObject)
-    .map((call) => {
+function mapToolCalls(message: JsonObject, history: readonly Message[], complete: boolean): ToolCall[] {
+  const calls = readArray(message.tool_calls).filter(isJsonObject);
+  if (chatMessageHidesAField(message)) throw PrismError.hiddenField();
+  const received = calls.map((call) => readString(call.id, ''));
+  refuseRepeatedReceivedIds(received, openCallIdsSent(history));
+  // A call received with no usable id is given one (receivedCallIds()).
+  const ids = receivedCallIds(received, 'mistral', historyCallIds(history));
+
+  const mapped = calls
+    .map((call, at) => {
       const fn = readObject(call.function) ?? {};
+      const args = argumentsReceived(ToolCall.storableArguments(fn.arguments), at === calls.length - 1, complete);
 
       return new ToolCall(
-        readString(call.id, ''),
-        readString(fn.name, ''),
+        ids[at]!,
+        receivedToolName(fn.name),
         // A JSON STRING on the wire, like OpenAI's chat completions and unlike
         // Anthropic's decoded object. Kept as the string; `parsedArguments()`
         // is the one place it is decoded.
-        fn.arguments === undefined ? '{}' : ToolCall.storableArguments(fn.arguments),
+        fn.arguments === undefined && args === '' ? '{}' : args,
         null,
       );
     });
+  refuseChangedNumbers(mapped);
+  refuseUnsendableReply((messages) => mapMessages(messages, []), '', mapped, {});
+
+  return mapped;
 }

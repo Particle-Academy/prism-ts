@@ -4,6 +4,7 @@ import type { Provider } from '../providers/provider.js';
 import { resolveProvider } from '../providers/registry.js';
 import { ModerationRequest } from './request.js';
 import type { ModerationResponse } from './response.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 export class ModerationPendingRequest {
   #provider: Provider | null = null;
@@ -28,7 +29,7 @@ export class ModerationPendingRequest {
 
   /** APPENDS, so several calls moderate several inputs in one request. */
   withInput(...inputs: readonly string[]): this {
-    this.#inputs.push(...inputs);
+    for (const input of inputs) this.#inputs.push(input);
 
     return this;
   }
@@ -40,7 +41,7 @@ export class ModerationPendingRequest {
   }
 
   withClientOptions(options: Record<string, unknown>): this {
-    this.#clientOptions = { ...options };
+    this.#clientOptions = { ...checkedClientOptions(options) };
 
     return this;
   }

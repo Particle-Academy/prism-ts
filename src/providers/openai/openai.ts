@@ -1,3 +1,12 @@
+import { argumentsReceived } from '../../internal/cut-off-arguments.js';
+import { eventOf } from '../../internal/filters.js';
+import { eventHidesAField, itemHidesAField } from '../../internal/hidden-fields.js';
+import { hasNoId, repeatedIdEvent, repeatedResponsesIds } from '../../internal/received-call-ids.js';
+import { readJson, replyBody } from '../../internal/exact-numbers.js';
+import { changedNumberEvent } from '../../internal/received-numbers.js';
+import { unsendableReplyEvent } from '../../internal/reply-can-go-back.js';
+import { withWayOut } from '../../internal/open-call-hint.js';
+import { mapMessages } from './maps/message-map.js';
 import { randomUUID } from 'node:crypto';
 import { canonicalJson, isJsonObject } from '../../json.js';
 import type { JsonObject } from '../../json.js';
@@ -50,14 +59,20 @@ import {
   parseBatchResults,
 } from './batch.js';
 import type { HttpTransport } from '../../http/transport.js';
+import { headerKey, headerSetting } from '../../http/header-values.js';
 import { fetchTransport, fetchStreamTransport } from '../../http/transport.js';
 import type { HttpBinaryTransport, HttpStreamTransport, MultipartBody } from '../../http/transport.js';
 import { fetchBinaryTransport } from '../../http/transport.js';
 import type { StreamEvent } from '../../streaming/events.js';
-import { sseData } from '../../streaming/sse.js';
-import { ErrorEvent } from '../../streaming/events.js';
+import { sseData, sseDataWithDone } from '../../streaming/sse.js';
+import { FinishReason } from '../../enums.js';
+import { ToolCall } from '../../value-objects/tool-call.js';
+import { ErrorEvent, StreamEndEvent, ToolCallEvent } from '../../streaming/events.js';
 import { failureAwareSse, StreamFailureUsageTracker } from '../../streaming/failure-usage.js';
+import { TOOL_RESULT_PAIRING, type ToolResultPairing } from '../../value-objects/messages/tool-call-ids.js';
+import { chatFormatStream } from '../../streaming/chat-format.js';
 import { mapStreamEvent } from './stream-events.js';
+import { isCompleted, isCompletedCall, lastCallOf, StreamedCalls } from './streamed-arguments.js';
 import type { TextRequest } from '../../text/request.js';
 import type { TextResponse } from '../../text/response.js';
 import { Provider } from '../provider.js';
@@ -200,26 +215,97 @@ export class OpenAI extends Provider {
       // Read the body before failing: an error response is not an event stream,
       // and the message inside it is the only useful thing about this call.
       throw PrismError.providerResponseError(
-        describeHttpFailure(this.providerName, response.status, await collectJson(response.chunks)),
+        withWayOut(describeHttpFailure(this.providerName, response.status, await collectJson(response.chunks)), response.status, request.messages()),
         { httpStatus: response.status },
       );
     }
 
     const failure = new StreamFailureUsageTracker('openai');
+    // The stream ends at its terminal event. At `response.completed` the
+    // function calls and the end are released and nothing after it is read: a
+    // connection held open, an error or a failure after it changes nothing.
+    // A response that fails, is incomplete, reports an error or stops without
+    // completing reports no call: one error, and no end after it.
+    const held: ToolCallEvent[] = [];
+    const streamed = new StreamedCalls();
+    // The words the model declined with, per content part: the end then says so, whatever else it wrote.
+    const refusal = new Map<string, string>();
+    const failed = (error: ErrorEvent): StreamEvent[] => [error];
     for await (const payload of failureAwareSse(sseData(response.chunks), () => failure.snapshot())) {
-      if (payload instanceof ErrorEvent) { yield payload; continue; }
+      if (payload instanceof ErrorEvent) { held.length = 0; yield payload; continue; }
       const parsed = parsePayload(payload);
       if (parsed === null) {
-        yield new ErrorEvent('stream_decode_error', 'The stream contained invalid JSON.', undefined, undefined, false, failure.snapshot());
-        break;
+        for (const event of failed(new ErrorEvent('stream_decode_error', 'The stream contained invalid JSON.', undefined, undefined, false, failure.snapshot()))) yield event;
+        return;
       }
       failure.record(parsed);
-      const event = mapStreamEvent(parsed, failure.snapshot());
-
-      if (event !== null) {
-        yield event;
+      if (eventHidesAField(parsed) || streamedItems(parsed).some(itemHidesAField)) {
+        for (const event of failed(new ErrorEvent('stream_decode_error', PrismError.hiddenField().message, undefined, undefined, false, failure.snapshot()))) yield event;
+        return;
       }
+      if (streamed.record(parsed)) continue;
+      // The done event holds a part's whole text, in place of its deltas.
+      const part = `${String(parsed.item_id)}:${String(parsed.content_index)}`;
+      if (parsed.type === 'response.refusal.delta' && typeof parsed.delta === 'string') refusal.set(part, (refusal.get(part) ?? '') + parsed.delta);
+      if (parsed.type === 'response.refusal.done' && typeof parsed.refusal === 'string') refusal.set(part, parsed.refusal);
+      let event = mapStreamEvent(parsed, failure.snapshot());
+
+      if (event instanceof ToolCallEvent) {
+        held.push(event);
+        continue;
+      }
+      if (event instanceof ErrorEvent) { for (const end of failed(event)) yield end; return; }
+      if (event instanceof StreamEndEvent) {
+        const response = isJsonObject(parsed.response) ? parsed.response : null;
+        const undecodable = (): StreamEvent[] => failed(new ErrorEvent('stream_decode_error', 'The stream did not finish a tool call, described one call in ways that differ, or gave arguments for no call it named.', undefined, undefined, false, failure.snapshot()));
+        // A completed event whose response was cut off gives no call, and its end says so. With any other status it may hold none.
+        if (parsed.type === 'response.completed' && !isCompleted(response?.status) && response?.status !== 'incomplete' && streamed.calls(response)?.length !== 0) { for (const end of undecodable()) yield end; return; }
+        if (parsed.type === 'response.completed' && isCompleted(response?.status)) {
+          // The model declined, in the stream or in the response itself (mapStreamEvent()), or stopped at the token limit.
+          const stopped = refusal.size > 0 || event.finishReason === FinishReason.Refusal || event.finishReason === FinishReason.Length;
+          const calls = streamed.calls(response, stopped);
+          // A call that is not completed would be lost without a sign.
+          if (calls === null || !calls.every(isCompletedCall)) { for (const end of undecodable()) yield end; return; }
+          // The finished items come first in calls(), as they do here.
+          for (const call of calls.slice(held.length)) {
+            const mapped = mapStreamEvent({ type: 'response.output_item.done', item: call.source }, failure.snapshot());
+            if (mapped instanceof ErrorEvent) { for (const end of failed(mapped)) yield end; return; }
+            if (mapped instanceof ToolCallEvent) held.push(mapped);
+          }
+          // A finished item may leave out the call_id its opened item gave: the call keeps it.
+          const named = held.map(({ toolCall }, at) => {
+            const { callId, source } = calls[at]!;
+            return callId !== '' && typeof source.call_id !== 'string' ? new ToolCall(callId, toolCall.name, toolCall.arguments, toolCall.resultId) : toolCall;
+          });
+          if (named.some(hasNoId)) {
+            const { code, message } = PrismError.toolCallWithoutId();
+            for (const end of failed(new ErrorEvent(code, message, undefined, undefined, false, failure.snapshot()))) yield end;
+            return;
+          }
+          const repeated = repeatedResponsesIds(named, request.messages());
+          if (repeated !== null) {
+            for (const end of failed(repeatedIdEvent(repeated, failure.snapshot()))) yield end;
+            return;
+          }
+          const given = streamed.argumentsOf(calls);
+          if (given === null) { for (const end of undecodable()) yield end; return; }
+          const last = lastCallOf(calls);
+          const received = named.map((toolCall, at) => new ToolCall(toolCall.id, toolCall.name, argumentsReceived(ToolCall.storableArguments(given[at]), calls[at] === last, !stopped), toolCall.resultId));
+          const changed = changedNumberEvent(received, failure.snapshot());
+          if (changed !== null) { for (const end of failed(changed)) yield end; return; }
+          const unsendable = unsendableReplyEvent(mapMessages, received, failure.snapshot());
+          if (unsendable !== null) { for (const end of failed(unsendable)) yield end; return; }
+          for (const [at, { messageId, id, timestamp }] of held.entries()) {
+            yield new ToolCallEvent(received[at]!, messageId || calls[at]!.itemId, id, timestamp);
+          }
+          if (refusal.size > 0) event = new StreamEndEvent(FinishReason.Refusal, event.usage, event.id, event.timestamp, event.usageMissing, { refusal: [...refusal.values()].join('') });
+        }
+        yield event;
+        return;
+      }
+      if (event !== null) yield event;
     }
+    for (const event of failed(new ErrorEvent('incomplete_stream', 'The stream ended before the response completed.', undefined, undefined, false, failure.snapshot()))) yield event;
   }
 
   /**
@@ -479,7 +565,8 @@ export class OpenAI extends Provider {
         }),
       );
 
-      items.push(...parseBatchResults(new TextDecoder().decode(bytes)));
+      // One at a time: a results file has a line per request, and a spread throws past ~150k.
+      for (const item of parseBatchResults(new TextDecoder().decode(bytes))) items.push(item);
     }
 
     return items;
@@ -532,6 +619,17 @@ export class OpenAI extends Provider {
   }
 
   /**
+   * The key a result pairs by, as the api format the sends use: the call_id
+   * on Responses, the call id on Chat Completions.
+   *
+   * @throws PrismError code `unsupported_provider_action` for an api format
+   *   this port does not implement, as a send would
+   */
+  override toolResultPairing(): ToolResultPairing {
+    return this.#format('tool result pairing') === 'chat_completions' ? TOOL_RESULT_PAIRING.BY_ID : TOOL_RESULT_PAIRING.BY_CALL_ID;
+  }
+
+  /**
    * The api format for a text, structured or stream call. Only the two this
    * port implements are accepted; anything else is refused before a request.
    */
@@ -553,13 +651,13 @@ export class OpenAI extends Provider {
     });
 
     if (response.status >= 400) {
-      throw PrismError.providerResponseError(describeHttpFailure(this.providerName, response.status, response.body), {
+      throw PrismError.providerResponseError(withWayOut(describeHttpFailure(this.providerName, response.status, response.body), response.status, request.messages()), {
         httpStatus: response.status,
         responseBody: response.rawBody,
       });
     }
 
-    return parseChatTextResponse(request, response.body, {
+    return parseChatTextResponse(request, replyBody(response), {
       rateLimits: parseRateLimits(response.headers),
       structured,
     });
@@ -576,25 +674,14 @@ export class OpenAI extends Provider {
 
     if (response.status >= 400) {
       throw PrismError.providerResponseError(
-        describeHttpFailure(this.providerName, response.status, await collectJson(response.chunks)),
+        withWayOut(describeHttpFailure(this.providerName, response.status, await collectJson(response.chunks)), response.status, request.messages()),
         { httpStatus: response.status },
       );
     }
 
-    const mapper = new ChatCompletionsStreamMapper(request.model());
+    const mapper = new ChatCompletionsStreamMapper(request.model(), request.messages());
 
-    for await (const payload of failureAwareSse(sseData(response.chunks), () => mapper.failureUsage())) {
-      if (payload instanceof ErrorEvent) { yield payload; continue; }
-      // The stream closes with a literal `[DONE]`, which is not JSON.
-      if (payload === '[DONE]') break;
-
-      const parsed = parsePayload(payload);
-      if (parsed === null) { yield mapper.decodeFailure(); return; }
-
-      yield* mapper.map(parsed);
-    }
-
-    yield* mapper.finish();
+    yield* chatFormatStream(failureAwareSse(sseDataWithDone(response.chunks), () => mapper.failureUsage()), mapper);
   }
 
   async #send(action: string, request: TextRequest, body: JsonObject): Promise<TextResponse> {
@@ -607,13 +694,13 @@ export class OpenAI extends Provider {
     });
 
     if (response.status >= 400) {
-      throw PrismError.providerResponseError(describeHttpFailure(this.providerName, response.status, response.body), {
+      throw PrismError.providerResponseError(withWayOut(describeHttpFailure(this.providerName, response.status, response.body), response.status, request.messages()), {
         httpStatus: response.status,
         responseBody: response.rawBody,
       });
     }
 
-    return parseTextResponse(request, response.body, {
+    return parseTextResponse(request, replyBody(response), {
       rateLimits: parseRateLimits(response.headers),
       structured: action === 'structured',
     });
@@ -623,17 +710,14 @@ export class OpenAI extends Provider {
   headers(): Record<string, string> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 
-    if (this.organization !== null && this.organization !== '') {
-      headers['OpenAI-Organization'] = this.organization;
-    }
+    const organization = headerSetting(this.organization ?? '', 'OpenAI', 'organization');
+    if (organization !== '') headers['OpenAI-Organization'] = organization;
 
-    if (this.project !== null && this.project !== '') {
-      headers['OpenAI-Project'] = this.project;
-    }
+    const project = headerSetting(this.project ?? '', 'OpenAI', 'project');
+    if (project !== '') headers['OpenAI-Project'] = project;
 
-    if (this.apiKey !== '') {
-      headers.Authorization = `Bearer ${this.apiKey}`;
-    }
+    const apiKey = headerKey(this.apiKey, 'OpenAI');
+    if (apiKey !== '') headers.Authorization = `Bearer ${apiKey}`;
 
     return headers;
   }
@@ -652,8 +736,8 @@ function describeHttpFailure(provider: string, status: number, body: unknown): s
     typeof body === 'object' && body !== null && 'error' in body ? (body as { error: unknown }).error : undefined;
 
   const detail =
-    typeof error === 'object' && error !== null && 'message' in error
-      ? String((error as { message: unknown }).message)
+    typeof error === 'object' && error !== null && 'message' in error && typeof error.message !== 'object'
+      ? String(error.message)
       : 'Unknown error';
 
   return `${provider} error [${status}]: ${detail}`;
@@ -662,9 +746,7 @@ function describeHttpFailure(provider: string, status: number, body: unknown): s
 /** Recognized malformed JSON is an observable stream failure. */
 function parsePayload(payload: string): JsonObject | null {
   try {
-    const parsed: unknown = JSON.parse(payload);
-
-    return isJsonObject(parsed) ? parsed : {};
+    return eventOf(readJson(payload));
   } catch {
     return null;
   }
@@ -693,4 +775,12 @@ function decodeJson(bytes: Uint8Array): unknown {
   } catch {
     return null;
   }
+}
+
+/** The output items a stream event holds: the one it opens or finishes, or those of the response it ends with. */
+function streamedItems(event: JsonObject): JsonObject[] {
+  if (event.type === 'response.output_item.added' || event.type === 'response.output_item.done') return isJsonObject(event.item) ? [event.item] : [];
+  const output = event.type === 'response.completed' && isJsonObject(event.response) ? event.response.output : null;
+
+  return Array.isArray(output) ? output.filter(isJsonObject) : [];
 }

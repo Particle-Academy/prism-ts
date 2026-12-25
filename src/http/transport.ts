@@ -8,7 +8,9 @@
 
 import { PrismUrlRefused } from '../errors.js';
 import { foldHeaderName } from './header-names.js';
+import { checkedHeaders } from './header-values.js';
 import { abortable, DEFAULT_STREAM_IDLE_TIMEOUT, RequestDeadline, timeoutSeconds, withRequestDeadline } from './deadline.js';
+import { checkedClientOptions } from './client-options.js';
 
 export interface HttpRequest {
   url: string;
@@ -16,7 +18,7 @@ export interface HttpRequest {
   headers: Readonly<Record<string, string>>;
   /** Already-serialized canonical JSON. */
   body: string;
-  /** Whatever `withClientOptions()` was given, passed through untouched. */
+  /** The client options `withClientOptions()` was given: only `timeout`, `read_timeout` and `signal` (checkedClientOptions()). */
   clientOptions: Readonly<Record<string, unknown>>;
 }
 
@@ -34,12 +36,14 @@ export type HttpTransport = (request: HttpRequest) => Promise<HttpResponse>;
 
 /** The default transport: `fetch`, available as a global from Node 18. */
 export const fetchTransport: HttpTransport = async (request: HttpRequest): Promise<HttpResponse> => {
-  return withRequestDeadline(request.clientOptions, async (signal) => {
+  // Client options choose timeouts and a signal only (checkedClientOptions());
+  // nothing in them reaches fetch's init.
+  const options = checkedClientOptions(request.clientOptions);
+  return withRequestDeadline(options, async (signal) => {
   const response = await fetchSameOrigin(request.url, {
     method: request.method,
-    headers: { ...request.headers },
+    headers: checkedHeaders(request.headers),
     body: request.body,
-    ...request.clientOptions,
   }, signal);
 
   const rawBody = await abortable(response.text(), signal);
@@ -75,8 +79,8 @@ const BODY_HEADERS = ['content-type', 'content-length', 'content-encoding', 'con
  *
  * Provider requests carry credentials in headers, and `fetch` keeps most
  * headers when it follows a redirect to another host. So redirects are handled
- * here, with `redirect: 'manual'` set after the caller's client options so they
- * cannot turn it back on. A redirect to any other origin is refused before a
+ * here, with `redirect: 'manual'` set by this package alone (client options never
+ * reach fetch's init, see checkedClientOptions()). A redirect to any other origin is refused before a
  * second request is made. Same-origin hops keep the method, body and headers,
  * except that a 303, or a 301/302 answering a POST, becomes a GET without a body,
  * as `fetch` itself would do.
@@ -252,15 +256,15 @@ export type HttpStreamTransport = (request: HttpRequest) => Promise<HttpStreamRe
 export const fetchStreamTransport: HttpStreamTransport = async (
   request: HttpRequest,
 ): Promise<HttpStreamResponse> => {
-  const idleTimeout = timeoutSeconds(request.clientOptions.read_timeout, DEFAULT_STREAM_IDLE_TIMEOUT);
-  const deadline = new RequestDeadline(timeoutSeconds(request.clientOptions.timeout), request.clientOptions.signal as AbortSignal | null | undefined);
+  const options = checkedClientOptions(request.clientOptions);
+  const idleTimeout = timeoutSeconds(options.read_timeout, DEFAULT_STREAM_IDLE_TIMEOUT);
+  const deadline = new RequestDeadline(timeoutSeconds(options.timeout), options.signal as AbortSignal | undefined);
   try {
   deadline.signal.throwIfAborted();
   const response = await fetchSameOrigin(request.url, {
     method: request.method,
-    headers: { ...request.headers },
+    headers: checkedHeaders(request.headers),
     body: request.body,
-    ...request.clientOptions,
   }, deadline.signal);
   deadline.clear();
 
@@ -380,7 +384,8 @@ export type HttpBinaryTransport = (
  * rather than a flag on this one.
  */
 export const fetchBinaryTransport: HttpBinaryTransport = async (request): Promise<HttpBinaryResponse> => {
-  const headers = { ...request.headers };
+  const options = checkedClientOptions(request.clientOptions);
+  const headers = checkedHeaders(request.headers);
   let body: string | FormData = request.body;
 
   if (request.multipart !== undefined) {
@@ -414,12 +419,11 @@ export const fetchBinaryTransport: HttpBinaryTransport = async (request): Promis
     delete headers['content-type'];
   }
 
-  return withRequestDeadline(request.clientOptions, async (signal) => {
+  return withRequestDeadline(options, async (signal) => {
   const response = await fetchSameOrigin(request.url, {
     method: request.method,
     headers,
     body,
-    ...request.clientOptions,
   }, signal);
 
   const responseHeaders: Record<string, string> = {};

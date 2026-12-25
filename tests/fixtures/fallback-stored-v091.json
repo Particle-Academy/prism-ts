@@ -1,0 +1,133 @@
+{
+ "version": "0.9.1",
+ "shapes": {
+  "R1x": {
+   "stored": {
+    "type": "assistant",
+    "content": "again",
+    "tool_calls": [
+     {
+      "id": "toolu_1",
+      "name": "lookup",
+      "arguments": {
+       "q": "a"
+      },
+      "result_id": null,
+      "reasoning_id": null,
+      "reasoning_summary": null
+     },
+     {
+      "id": "toolu_2",
+      "name": "lookup",
+      "arguments": {
+       "q": "b"
+      },
+      "result_id": null,
+      "reasoning_id": null,
+      "reasoning_summary": null
+     }
+    ],
+    "additional_content": {
+     "content_blocks": [
+      {
+       "type": "thinking",
+       "thinking": "a",
+       "signature": "s1"
+      },
+      {
+       "type": "fallback"
+      },
+      {
+       "type": "text",
+       "text": "again"
+      }
+     ],
+     "stop_reason": "end_turn"
+    },
+    "tool_approval_requests": []
+   },
+   "replay": {
+    "code": null,
+    "requests": 1,
+    "body": "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"fallback\"},{\"type\":\"text\",\"text\":\"again\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"r toolu_1\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_2\",\"content\":\"r toolu_2\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"e\"}]}],\"max_tokens\":4096}"
+   }
+  },
+  "fallbackNoCalls": {
+   "stored": {
+    "type": "assistant",
+    "content": "again",
+    "tool_calls": [],
+    "additional_content": {
+     "content_blocks": [
+      {
+       "type": "thinking",
+       "thinking": "a",
+       "signature": "s1"
+      },
+      {
+       "type": "fallback"
+      },
+      {
+       "type": "text",
+       "text": "again"
+      }
+     ],
+     "stop_reason": "end_turn"
+    },
+    "tool_approval_requests": []
+   },
+   "replay": {
+    "code": null,
+    "requests": 1,
+    "body": "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"fallback\"},{\"type\":\"text\",\"text\":\"again\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"e\"}]}],\"max_tokens\":4096}"
+   }
+  },
+  "noFallback": {
+   "stored": {
+    "type": "assistant",
+    "content": "hi",
+    "tool_calls": [
+     {
+      "id": "toolu_1",
+      "name": "lookup",
+      "arguments": {
+       "q": "a"
+      },
+      "result_id": null,
+      "reasoning_id": null,
+      "reasoning_summary": null
+     }
+    ],
+    "additional_content": {
+     "thinking_blocks": [
+      {
+       "type": "thinking",
+       "thinking": "a",
+       "signature": "s1"
+      }
+     ],
+     "thinking": "a",
+     "thinking_signature": "s1",
+     "content_blocks": [
+      {
+       "type": "thinking",
+       "thinking": "a",
+       "signature": "s1"
+      },
+      {
+       "type": "text",
+       "text": "hi"
+      }
+     ],
+     "stop_reason": "end_turn"
+    },
+    "tool_approval_requests": []
+   },
+   "replay": {
+    "code": null,
+    "requests": 1,
+    "body": "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"a\",\"signature\":\"s1\"},{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"r toolu_1\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"e\"}]}],\"max_tokens\":4096}"
+   }
+  }
+ }
+}

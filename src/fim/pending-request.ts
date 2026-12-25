@@ -4,6 +4,7 @@ import type { Provider } from '../providers/provider.js';
 import { resolveProvider } from '../providers/registry.js';
 import { FimRequest } from './request.js';
 import type { FimResponse } from './response.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 /**
  * The builder for fill-in-the-middle.
@@ -90,7 +91,7 @@ export class FimPendingRequest {
   }
 
   withClientOptions(options: Record<string, unknown>): this {
-    this.#clientOptions = { ...options };
+    this.#clientOptions = { ...checkedClientOptions(options) };
 
     return this;
   }

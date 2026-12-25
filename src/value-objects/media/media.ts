@@ -12,7 +12,7 @@ export interface PublicFetchOptions {
   maxRedirects?: number;
   /**
    * The largest body accepted, in bytes. Default: 32 MiB, the largest inline document the providers take. Refused with
-   * `media_too_large` while the body streams, so an oversized answer is never held whole (G-90).
+   * `media_too_large` while the body streams, so an oversized answer is never held whole.
    */
   maxBytes?: number;
   /** Total seconds across checks, redirects and the body. Zero disables it. */
@@ -248,11 +248,11 @@ export abstract class Media {
 
     const url = this.url;
     return withRequestDeadline({}, async (signal) => {
-      const response = await abortable(globalThis.fetch(url, { signal }), signal);
+      const response = await abortable(fetchOrRefuse(url, { signal }), signal);
 
       if (!response.ok) {
         void response.body?.cancel().catch(() => undefined);
-        throw PrismError.unfetchableMedia(`${safeUrl(url)} responded ${response.status}`);
+        throw PrismError.unfetchableMedia(`the server responded ${response.status}`);
       }
 
       this.setRawContent(
@@ -290,32 +290,32 @@ export abstract class Media {
         await abortable(assertPublicUrl(url, resolver), signal);
       } catch (error) {
         if (hop > 0 && error instanceof PrismUrlRefused) {
-          throw new PrismUrlRefused('redirect_refused', `${safeUrl(initialUrl)} redirected to a refused destination.`);
+          throw new PrismUrlRefused('redirect_refused', 'The media URL redirected to a refused destination.');
         }
         throw error;
       }
       signal.throwIfAborted();
-      const response = await abortable(globalThis.fetch(url, { redirect: 'manual', signal }), signal);
+      const response = await abortable(fetchOrRefuse(url, { redirect: 'manual', signal }, hop > 0), signal);
       const location = response.headers.get('location');
       if (response.status >= 300 && response.status < 400 && location !== null && location !== '') {
         // We do not consume redirect bodies; release their transport before
         // following another hop or refusing the redirect chain.
         await abortable(response.body?.cancel() ?? Promise.resolve(), signal);
         if (hop === maxRedirects) {
-          throw new PrismUrlRefused('too_many_redirects', `${safeUrl(initialUrl)} redirected more than ${maxRedirects} times.`);
+          throw new PrismUrlRefused('too_many_redirects', `The media URL redirected more than ${maxRedirects} times.`);
         }
         try {
           url = new URL(location, url).href;
         } catch {
-          throw new PrismUrlRefused('redirect_refused', `${safeUrl(initialUrl)} redirected to an invalid URL.`);
+          throw new PrismUrlRefused('redirect_refused', 'The media URL redirected to an invalid URL.');
         }
         continue;
       }
       if (!response.ok) {
         await abortable(response.body?.cancel() ?? Promise.resolve(), signal);
-        throw PrismError.unfetchableMedia(`${safeUrl(url)} responded ${response.status}`);
+        throw PrismError.unfetchableMedia(`the server responded ${response.status}`);
       }
-      this.setRawContent(await abortable(boundedBody(response, maxBytes, safeUrl(url)), signal), this.#mimeType ?? response.headers.get('content-type'));
+      this.setRawContent(await abortable(boundedBody(response, maxBytes), signal), this.#mimeType ?? response.headers.get('content-type'));
       return this;
     }
     // Every redirect at the bound throws above; this is unreachable.
@@ -429,41 +429,51 @@ export function guessMimeType(path: string): string | null {
 }
 
 /**
- * A url with its secret-bearing parts removed, for a message that gets logged.
- *
- * An error message is logged and shipped to an error tracker as a matter of
- * course, and a url carries credentials often enough that it belongs in
- * neither: userinfo holds them outright (`https://user:pass@host/…`), and a
- * presigned object-storage url puts a bearer-equivalent token in the query
- * string. Scheme, host, port and path say WHICH fetch failed, which is the
- * whole job of the message.
- *
- * A query string that was present is marked rather than dropped silently —
- * "there was one, and it is not shown" is a different fact from "there was
- * none". Matches `Media::safeUrl()` in the PHP reference.
+ * `fetch`, with its refusal of a url it cannot send replaced: its own error
+ * quotes the url, and with it any credentials, so it is not kept as a cause
+ * either. The same for a redirect to something that is no url, which it quotes
+ * in its cause beside the url it asked for. Any other failure is rethrown
+ * untouched. `redirected`: this url came from a redirect.
  */
-function safeUrl(url: string): string {
+async function fetchOrRefuse(url: string, init: RequestInit, redirected = false): Promise<Response> {
+  try {
+    return await globalThis.fetch(url, init);
+  } catch (error) {
+    const refusal = error instanceof TypeError ? unsendable(url) : null;
+    if (refusal === null) {
+      if (error instanceof TypeError && (error.cause as { code?: unknown } | undefined)?.code === 'ERR_INVALID_URL') {
+        throw new PrismUrlRefused('redirect_refused', 'The media URL redirected to an invalid URL.');
+      }
+      throw error;
+    }
+    if (redirected) throw new PrismUrlRefused('redirect_refused', 'The media URL redirected to a refused destination.');
+    throw PrismError.unfetchableMedia(refusal);
+  }
+}
+
+/** Why `fetch` cannot send this url, or null when the url itself is not the reason. */
+function unsendable(url: string): string | null {
   let parsed: URL;
 
   try {
     parsed = new URL(url);
   } catch {
-    return '[unreadable url]';
+    return 'its url is not an absolute url';
   }
 
-  return `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search === '' ? '' : '?[redacted]'}`;
+  return parsed.username !== '' || parsed.password !== '' ? 'its url carries userinfo (a user name or password before the host), which fetch cannot send' : null;
 }
 
 /**
  * The body, read chunk by chunk and refused the moment it passes `maxBytes`, so an oversized answer is never held
  * whole. A declared content-length over the cap is refused before anything is read. The URL was one the caller does
- * not trust, so the size of its answer is not theirs to choose either (G-90).
+ * not trust, so the size of its answer is not theirs to choose either.
  */
-async function boundedBody(response: Response, maxBytes: number, label: string): Promise<Uint8Array> {
+async function boundedBody(response: Response, maxBytes: number): Promise<Uint8Array> {
   const declared = response.headers.get('content-length');
   if (declared !== null && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
     await response.body?.cancel();
-    throw new PrismUrlRefused('media_too_large', `${label} declares ${declared} bytes, over the ${maxBytes}-byte cap.`);
+    throw new PrismUrlRefused('media_too_large', `The media response declares ${declared} bytes, over the ${maxBytes}-byte cap.`);
   }
   if (response.body === null) return new Uint8Array(0);
   const reader = response.body.getReader();
@@ -475,7 +485,7 @@ async function boundedBody(response: Response, maxBytes: number, label: string):
     size += value.byteLength;
     if (size > maxBytes) {
       await reader.cancel();
-      throw new PrismUrlRefused('media_too_large', `${label} sent more than the ${maxBytes}-byte cap.`);
+      throw new PrismUrlRefused('media_too_large', `The media response sent more than the ${maxBytes}-byte cap.`);
     }
     chunks.push(value);
   }

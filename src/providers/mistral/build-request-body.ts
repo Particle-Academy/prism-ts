@@ -62,7 +62,7 @@ export function buildStructuredBody(request: StructuredRequest): JsonObject {
         schema: schema.toObject(),
         name: schema.name,
         // Mistral's own strict mode, so this IS enforced rather than requested
-        // — unlike the Anthropic path, which can only ask. See G-08.
+        // — unlike the Anthropic path, which can only ask.
         strict: true,
       },
     },

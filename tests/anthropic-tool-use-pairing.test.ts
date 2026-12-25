@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AssistantMessage,
   Prism,
+  PrismError,
   ToolCall,
   ToolResult,
   ToolResultMessage,
@@ -62,14 +63,32 @@ const thinking = { type: 'thinking', thinking: 'Need to look.', signature: 'sig_
 const text = { type: 'text', text: 'Looking it up.' };
 const toolUse = { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 'x' } };
 
-describe('G-416: a replayed Anthropic turn still sends its tool calls', () => {
+describe('a replayed Anthropic turn still sends its tool calls', () => {
   const cases: [string, JsonObject[]][] = [
     ['[text]', [text]],
     ['[thinking, text]', [thinking, text]],
     ['[text, tool_use]', [text, toolUse]],
-    ['[fallback, text]', [{ type: 'fallback' }, text]],
-    ['[tool_use, fallback, text] (the tool_use ahead of the fallback block is not replayed)', [toolUse, { type: 'fallback' }, text]],
+    // A turn after a fallback block places its calls by their stored tool_use.
+    ['[fallback, text, tool_use]', [{ type: 'fallback' }, text, toolUse]],
   ];
+
+  it('content_blocks [fallback, text]: a call no stored tool_use places after the fallback block cannot be told from a declining model\'s, and is refused, sending nothing', async () => {
+    const calls: HttpRequest[] = [];
+    const transport: HttpTransport = (request) => { calls.push(request); return Promise.resolve({ status: 200, headers: {}, body: OK_BODY, rawBody: JSON.stringify(OK_BODY) }); };
+    await expect(Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'sk-test', transport })
+      .withMessages([new UserMessage('Hi.'), new AssistantMessage('Looking it up.', [call], { content_blocks: [{ type: 'fallback' }, text] }), new ToolResultMessage([new ToolResult(call.id, call.name, {}, 'r')]), new UserMessage('Again.')])
+      .asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'unreplayable_stored_content');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('content_blocks [tool_use, fallback, text]: a call whose tool_use is ahead of the fallback block is a declining model\'s, and is refused, sending nothing', async () => {
+    const calls: HttpRequest[] = [];
+    const transport: HttpTransport = (request) => { calls.push(request); return Promise.resolve({ status: 200, headers: {}, body: OK_BODY, rawBody: JSON.stringify(OK_BODY) }); };
+    await expect(Prism.text().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'sk-test', transport })
+      .withMessages([new UserMessage('Hi.'), new AssistantMessage('Looking it up.', [call], { content_blocks: [toolUse, { type: 'fallback' }, text] }), new ToolResultMessage([new ToolResult(call.id, call.name, {}, 'r')]), new UserMessage('Again.')])
+      .asText()).rejects.toSatisfy((error: unknown) => error instanceof PrismError && error.code === 'unreplayable_stored_content');
+    expect(calls).toHaveLength(0);
+  });
 
   for (const [label, contentBlocks] of cases) {
     it(`content_blocks ${label}: every tool_result is paired with a tool_use in the turn before it, and the call is sent once`, async () => {

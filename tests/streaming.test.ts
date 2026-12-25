@@ -128,6 +128,7 @@ describe('streaming', () => {
       'data: {"type":"response.created","response":{"model":"gpt-4o"}}\n\n',
       'data: {"type":"response.some_future_thing","payload":{}}\n\n',
       'data: {"type":"response.output_text.delta","delta":"Hi","item_id":"m1"}\n\n',
+      'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
     ]);
 
     const events = await collect(
@@ -137,6 +138,7 @@ describe('streaming', () => {
     expect(events.map((event) => event.type())).toEqual([
       StreamEventType.StreamStart,
       StreamEventType.TextDelta,
+      StreamEventType.StreamEnd,
     ]);
   });
 

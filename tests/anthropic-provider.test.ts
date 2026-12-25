@@ -255,7 +255,7 @@ describe('Anthropic provider', () => {
     expect(response.finishReason).toBe('unknown');
   });
 
-  describe('thinking options (G-57)', () => {
+  describe('thinking options', () => {
     async function bodyFor(configure: (pending: ReturnType<typeof Prism.text>) => ReturnType<typeof Prism.text>) {
       const { transport, calls } = recordingTransport();
 

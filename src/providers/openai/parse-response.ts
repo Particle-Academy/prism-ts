@@ -1,3 +1,10 @@
+import { argumentsReceived } from '../../internal/cut-off-arguments.js';
+import { itemHidesAField, responseHidesAField } from '../../internal/hidden-fields.js';
+import { hasNoId, repeatedIdError, repeatedResponsesIds } from '../../internal/received-call-ids.js';
+import { refuseChangedNumbers } from '../../internal/received-numbers.js';
+import { refuseUnsendableReply } from '../../internal/reply-can-go-back.js';
+import { receivedToolName } from '../../internal/tool-name.js';
+import { isCompleted } from './streamed-arguments.js';
 import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
@@ -18,9 +25,11 @@ import { TextStep } from '../../text/step.js';
 import { GeneratedImage } from '../../value-objects/generated-image.js';
 import { Meta } from '../../value-objects/meta.js';
 import type { ProviderRateLimit } from '../../value-objects/provider-rate-limit.js';
+import { isEmptyId } from '../../value-objects/messages/tool-call-ids.js';
 import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
-import { lastOutputItem, mapFinishReason } from './maps/finish-reason-map.js';
+import { lastOutputItem, mapFinishReason, refusalOf } from './maps/finish-reason-map.js';
+import { mapMessages } from './maps/message-map.js';
 import { responseReplayItems } from './replay.js';
 
 export interface ParseTextResponseOptions {
@@ -79,6 +88,7 @@ function validateResponse(rawBody: unknown): JsonObject {
       `OpenAI error [${readString(error.type, 'unknown')}]: ${readString(error.message, 'unknown')}`,
     );
   }
+  if (responseHidesAField(rawBody)) throw PrismError.hiddenField();
 
   return rawBody;
 }
@@ -95,11 +105,16 @@ function buildStep(
   const inputTokenDetails = readObject(usage.input_tokens_details) ?? {};
   const outputTokenDetails = readObject(usage.output_tokens_details) ?? {};
   const replay = responseReplayItems(output);
+  if (output.filter(isJsonObject).some(itemHidesAField)) throw PrismError.hiddenField();
+  // The model declined, or stopped at the token limit, which a completed response may say too.
+  const stopped = finishReason === FinishReason.Refusal || readObject(data.incomplete_details)?.reason === 'max_output_tokens';
+  const toolCalls = mapToolCalls(finishedCalls(data, output), request, !stopped);
+  refuseUnsendableReply(mapMessages, outputText(data), toolCalls, replay.length > 0 ? { output_items: replay } : {});
 
   return new TextStep({
     text: outputText(data),
     finishReason,
-    toolCalls: mapToolCalls(output),
+    toolCalls,
     usage: new Usage(
       // Prompt tokens EXCLUDE the cached ones — they are reported separately so
       // a caller can see what the cache saved instead of paying for it twice.
@@ -108,6 +123,11 @@ function buildStep(
       null,
       readNullableNumber(inputTokenDetails.cached_tokens),
       readNullableNumber(outputTokenDetails.reasoning_tokens),
+      null,
+      null,
+      null,
+      // Marked missing when the provider left out a count it always sends.
+      typeof usage.input_tokens !== 'number' || typeof usage.output_tokens !== 'number',
     ),
     meta: new Meta(
       readString(data.id, ''),
@@ -118,6 +138,7 @@ function buildStep(
     messages: request.messages(),
     systemPrompts: request.systemPrompts(),
     additionalContent: structured ? whereNotNull({
+      refusal: refusalOf(data),
       output_items: replay.length > 0 ? replay : null,
     }) : whereNotNull({
       searchQueries: webSearchValues(output, 'search', 'query'),
@@ -126,15 +147,21 @@ function buildStep(
       reasoningSummaries: reasoningSummaries(output),
       generatedImages: generatedImages(output),
       imageGenerationCalls: imageGenerationCalls(output),
+      refusal: refusalOf(data),
       output_items: replay.length > 0 ? replay : null,
     }),
     raw: data,
   });
 }
 
-/** The reply text: the first content part of the last output item, or nothing. */
+/**
+ * The reply text: the first content part of the last output item, or nothing.
+ * Of a response that was cut off, that of its last message: what was cut off
+ * may stand behind it.
+ */
 function outputText(data: JsonObject): string {
-  const content = lastOutputItem(data)?.content;
+  const last = data.status === 'incomplete' ? readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message').at(-1) : lastOutputItem(data);
+  const content = last?.content;
 
   if (!Array.isArray(content)) {
     return '';
@@ -145,19 +172,41 @@ function outputText(data: JsonObject): string {
   return isJsonObject(first) ? readString(first.text, '') : '';
 }
 
-function mapToolCalls(output: readonly JsonValue[]): ToolCall[] {
-  return output
-    .filter(isJsonObject)
-    .filter((item) => item.type === 'function_call')
-    .map(
-      (item) =>
-        new ToolCall(
-          readString(item.id, ''),
-          readString(item.name, ''),
-          ToolCall.storableArguments(item.arguments),
-          typeof item.call_id === 'string' ? item.call_id : null,
-        ),
+/**
+ * The call items of a response that is finished. One that was cut off gives
+ * none: a call in it may be half a call, and is not checked as one. What names
+ * no status counts as completed, as in a stream.
+ *
+ * @throws PrismError code `provider_response_error` when a response that is
+ *   neither completed nor incomplete holds a call, or a completed one holds
+ *   a call that is not completed: it would be lost without a sign
+ */
+function finishedCalls(data: JsonObject, output: readonly JsonValue[]): JsonObject[] {
+  const calls = output.filter(isJsonObject).filter((item) => item.type === 'function_call');
+  if (calls.length === 0 || data.status === 'incomplete') return [];
+  if (isCompleted(data.status) && calls.every((item) => isCompleted(item.status))) return calls;
+  throw PrismError.providerResponseError('OpenAI did not complete the response or one of its tool calls, so your app got no tool call from it.');
+}
+
+function mapToolCalls(items: readonly JsonObject[], request: TextRequest, complete: boolean): ToolCall[] {
+  const calls = items.map((item, at) => {
+    const itemId = readString(item.id, '');
+    const callId = typeof item.call_id === 'string' ? item.call_id : null;
+
+    return new ToolCall(
+      // A call whose item has no usable id goes under its call_id: two such
+      // calls would otherwise reach the app under one id.
+      isEmptyId(itemId) && callId !== null ? callId : itemId,
+      receivedToolName(item.name),
+      argumentsReceived(ToolCall.storableArguments(item.arguments), at === items.length - 1, complete),
+      callId,
     );
+  });
+  if (calls.some(hasNoId)) throw PrismError.toolCallWithoutId();
+  const repeated = repeatedResponsesIds(calls, request.messages());
+  if (repeated !== null) throw repeatedIdError(repeated);
+  refuseChangedNumbers(calls);
+  return calls;
 }
 
 /**
@@ -197,7 +246,7 @@ function webSearchValues(
  * serialised form, which is byte-identical once the step is serialised — so the
  * cross-language corpora agree and only the in-process ergonomics differ. That
  * difference is general to `additionalContent` in the ports rather than
- * anything about images, and is recorded as G-43 in the envelope's register.
+ * anything about images.
  *
  * Constructed through the value object rather than assembling the literal by
  * hand, so the key names and the revised-prompt handling come from one place

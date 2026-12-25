@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue } from '../json.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 export interface FimRequestOptions {
   model: string;
@@ -51,7 +52,7 @@ export class FimRequest {
     this.#temperature = options.temperature ?? null;
     this.#topP = options.topP ?? null;
     this.#stop = options.stop ?? [];
-    this.#clientOptions = options.clientOptions ?? {};
+    this.#clientOptions = checkedClientOptions(options.clientOptions ?? {});
     this.#providerOptions = { ...(options.providerOptions ?? {}) };
   }
 

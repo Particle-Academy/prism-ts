@@ -1,3 +1,4 @@
+import { checkedClientOptions } from '../http/client-options.js';
 import type { JsonObject } from '../json.js';
 import { PrismError } from '../errors.js';
 import type { Provider } from '../providers/provider.js';
@@ -42,7 +43,7 @@ export class FilesPendingRequest {
   }
 
   withClientOptions(options: Record<string, unknown>): this {
-    this.#clientOptions = { ...options };
+    this.#clientOptions = { ...checkedClientOptions(options) };
 
     return this;
   }

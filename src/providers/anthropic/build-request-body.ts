@@ -56,7 +56,6 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
     metadata: request.providerOptions('metadata'),
     stop_sequences: request.providerOptions('stop_sequences'),
     // `effort` is Prism's name for it; Anthropic reads it from output_config.
-    // This port used to drop it while the reference sent it (G-57).
     output_config: isPresent(effort) ? { effort } : null,
   };
 

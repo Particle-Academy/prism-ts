@@ -29,7 +29,9 @@ jobs:
         node: [22, 24, 26]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # The probe tests are part of the suite, not a separate category, so the
       # corpus has to be here for `npm test` to mean anything.
@@ -37,8 +39,8 @@ jobs:
       # The alternative — letting those tests skip themselves when the loader is
       # absent — is the failure this whole project is about: a mechanism that is
       # correct and silently not running, reporting green.
-      - name: Test parity pin guards
-        run: node --test .github/scripts/parity-pin.test.mjs .github/scripts/parity-provenance.test.mjs
+      - name: Test the scripts and the form of the workflows
+        run: node --test .github/scripts/parity-pin.test.mjs .github/scripts/parity-provenance.test.mjs .github/scripts/release-guard.test.mjs .github/scripts/package-files.test.mjs .github/scripts/workflows.test.mjs
 
       - name: Read pinned parity revision
         id: parity
@@ -49,7 +51,7 @@ jobs:
         run: node .github/scripts/parity-pin.mjs
 
       - name: Checkout prism-parity
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-parity
           ref: ${{ steps.parity.outputs.sha }}
@@ -70,37 +72,55 @@ jobs:
       #
       # So CI supplies the siblings instead. PRISM_PORTS_ROOT points the probes
       # at them, the same seam PRISM_PARITY_ROOT already uses for the corpus.
+      #
+      # Each is taken at the commit of a release, written here and nowhere else.
+      # A branch would let the same commit of this repository test green one day
+      # and red the next, and would run code here that nobody has looked at.
       - name: Checkout the sibling ports
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-harness-ts
+          ref: 0ad3b1b688b6a675fa5db83beae0af4e3e69754a # v0.11.3
           path: .ports/prism-harness-ts
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-perplexity-ts
+          ref: 6f48743034fd0e36b5519f6e44d3542451ddd6e8 # v0.3.1
           path: .ports/prism-perplexity-ts
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-opentelemetry-ts
+          ref: 4cb63d047fcd5ea3f4e103dd488358bbe8f1fef3 # v0.7.0
           path: .ports/prism-opentelemetry-ts
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-memory-ts
+          ref: fd8ea0f261a36f59d3cf5a8d512502cde17d03ae # v0.2.0
           path: .ports/prism-memory-ts
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-mcp-ts
+          ref: 17519e64659dbd6d491ce59e0dd91c5f3053fc3b # v0.4.1
           path: .ports/prism-mcp-ts
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-browser-ts
+          ref: 8380640802cf48240ac83659a36385504fcde4c0 # v0.3.0
           path: .ports/prism-browser-ts
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-human-plus-ts
+          ref: 623f4e9553a7966986dc06b558ccb9989abd842b # v0.5.1
           path: .ports/prism-human-plus-ts
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
 
@@ -140,7 +160,7 @@ jobs:
     steps:
       # This job only reads files, so it keeps no token in .git/config for
       # the fetched checker to find.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -149,7 +169,7 @@ jobs:
       # to drift. The release guard requires this workflow to have succeeded for
       # the tagged commit, so a failure here also stops a publish.
       - name: Fetch the third-party allowlist
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
           ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
@@ -225,7 +245,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -236,7 +256,7 @@ jobs:
       # that has already drifted without telling anyone -- prism-parity found 38
       # of 111 hand-maintained copies stale. So it is diffed, not trusted.
       - name: Fetch the canonical checker
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
           ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732

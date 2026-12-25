@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { Corpus } from '@particle-academy/prism-conformance';
 import type { Probe } from '@particle-academy/prism-conformance';
 import * as lib from '../src/index.js';
-import { failuresBySuite, runCorpus } from '../conformance/driver.mjs';
+import { judgeProbe, probeVerdict, runCorpus } from '../conformance/driver.mjs';
 import { isKnownProbe } from '../conformance/mutations.mjs';
 
 /**
@@ -67,25 +67,21 @@ function flatten(failures: Record<string, string[]>): string[] {
     .sort();
 }
 
-async function observe(probeId: string): Promise<string[]> {
-  return flatten(failuresBySuite(await runCorpus({ lib, corpus, probe: probeId, language: LANGUAGE })));
+/**
+ * What a probe caught: rows whose compared output differs by bytes. A row the
+ * probe threw on, or an error with no code, is a guard failure and is never
+ * counted as catching anything.
+ */
+async function observe(probeId: string): Promise<{ detected: string[]; guardFailures: string[] }> {
+  const { detected, guardFailures } = judgeProbe(await runCorpus({ lib, corpus, probe: probeId, language: LANGUAGE }));
+
+  return { detected: flatten(detected), guardFailures };
 }
 
 function expectation(probe: Probe): string[] {
   const correction = CORPUS_CORRECTIONS[probe.id];
 
   return flatten(correction?.failures ?? corpus.expectedProbeFailures(probe.id, LANGUAGE));
-}
-
-/** Both directions of the difference, so a red test says which way it went. */
-function difference(expected: string[], observed: string[]): { missing: string[]; unexpected: string[] } {
-  const expectedSet = new Set(expected);
-  const observedSet = new Set(observed);
-
-  return {
-    missing: expected.filter((id) => !observedSet.has(id)),
-    unexpected: observed.filter((id) => !expectedSet.has(id)),
-  };
 }
 
 describe('the corpus itself', () => {
@@ -112,9 +108,13 @@ describe('the corpus itself', () => {
     // 0.1.30..0.1.44 were each reviewed against this runner: they add or change
     // security-corpus rows, value-object-roundtrip rows (0.1.30, rtp-0018..0020)
     // and probe declarations (0.1.43), and no golden-based suite; 0.1.44 is the
-    // G-386 media-fetch-guard candidate (security-corpus rows only). The runnable
-    // inventory below is the same as 0.1.29's, which is what this asserts.
-    const reviewedAfter029 = Array.from({ length: 15 }, (_, i) => `0.1.${30 + i}`);
+    // media-fetch-guard candidate (security-corpus rows only). 0.1.45..0.1.52
+    // change only harness suites, which this runner does not run. 0.1.53 also
+    // changes suites it does run: it adds provider-replay-request row rpl-0009
+    // (rpl-0008 changes in its notes only), adds and corrects text-errors rows,
+    // and names rpl-0009 in the probe declarations.
+    // The runnable inventory below is the same as 0.1.29's, which is what this asserts.
+    const reviewedAfter029 = Array.from({ length: 24 }, (_, i) => `0.1.${30 + i}`);
     expect(['0.1.13', '0.1.14', '0.1.15', '0.1.16', '0.1.17', '0.1.18', '0.1.19', '0.1.20', '0.1.21', '0.1.22', '0.1.23', '0.1.24', '0.1.25', '0.1.26', '0.1.27', '0.1.28', '0.1.29', ...reviewedAfter029]).toContain(corpus.version);
     const structuredSuites = ['0.1.14', '0.1.15', '0.1.16', '0.1.17', '0.1.18', '0.1.19', '0.1.20', '0.1.21', '0.1.22', '0.1.23', '0.1.24', '0.1.25', '0.1.26', '0.1.27', '0.1.28', '0.1.29', ...reviewedAfter029].includes(corpus.version)
       ? ['mistral-structured-response', 'structured-response']
@@ -157,7 +157,7 @@ describe('the faithful control', () => {
    * prove only that the port is broken.
    */
   it('fails nothing, in any suite', async () => {
-    expect(await observe('faithful')).toEqual([]);
+    expect(await observe('faithful')).toEqual({ detected: [], guardFailures: [] });
   });
 
   it('reports every case in the corpus, skips included', async () => {
@@ -183,15 +183,17 @@ describe('discrimination probes', () => {
   for (const probe of probes.filter((candidate) => candidate.kind === 'mutant')) {
     it(`${probe.id} fails exactly the declared set`, async () => {
       const expected = expectation(probe);
-      const observed = await observe(probe.id);
+      const verdict = probeVerdict(await runCorpus({ lib, corpus, probe: probe.id, language: LANGUAGE }), expected);
 
-      expect(difference(expected, observed)).toEqual({ missing: [], unexpected: [] });
+      expect(verdict.guardFailures).toEqual([]);
+      expect({ missing: verdict.missing, unexpected: verdict.unexpected }).toEqual({ missing: [], unexpected: [] });
+      expect(verdict.ok).toBe(true);
     });
 
     it(`${probe.id} fails something`, async () => {
       // A mutant that fails nothing is not a mutant; it means the defect was
       // never actually injected, and every other assertion about it is vacuous.
-      expect((await observe(probe.id)).length).toBeGreaterThan(0);
+      expect((await observe(probe.id)).detected.length).toBeGreaterThan(0);
     });
   }
 });

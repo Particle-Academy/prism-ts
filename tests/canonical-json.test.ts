@@ -80,3 +80,21 @@ describe('getByPath', () => {
     expect(getByPath(source, 'nope.at.all')).toBeUndefined();
   });
 });
+
+describe('canonicalJson on a value nested past any depth a payload has', () => {
+  it('refuses it with a code, never a raw error, and a value as deep as a payload has encodes', () => {
+    let deep: JsonObject = { leaf: true };
+    for (let level = 0; level < 20_000; level += 1) deep = { nested: [deep] };
+    let caught: unknown = null;
+    try {
+      canonicalJson(deep);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PrismError);
+    expect((caught as PrismError).code).toBe('canonical_json_unencodable');
+    let shallow: JsonObject = { leaf: true };
+    for (let level = 0; level < 200; level += 1) shallow = { nested: [shallow] };
+    expect(canonicalJson(shallow)).toBe(JSON.stringify(shallow));
+  });
+});

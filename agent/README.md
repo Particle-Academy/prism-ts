@@ -1,6 +1,6 @@
 # prism.ts — the local contributor agent
 
-This loopback MCP server exposes source discovery, test and conformance tools for this port. Its paid `explain` and `consensus` tools currently refuse every call with typed `paid_call_not_authorised`, before a provider builder can run. A provider key, owner label, approval flag or caller-supplied run ID grants no authority. G246 tracks the future reviewed cross-process run-authority contract.
+This loopback MCP server exposes source discovery, test and conformance tools for this port. Its paid `explain` and `consensus` tools currently refuse every call with typed `paid_call_not_authorised`, before a provider builder can run. A provider key, owner label, approval flag or caller-supplied run ID grants no authority. The future reviewed cross-process run-authority contract is tracked separately.
 
 ## Run
 

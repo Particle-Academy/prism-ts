@@ -46,6 +46,14 @@ export function parseImagesResponse(rawBody: unknown, model: string): ImagesResp
     usage: new Usage(
       readNumber(rawBody, 'usage.input_tokens', 'usage.prompt_tokens'),
       readNumber(rawBody, 'usage.output_tokens', 'usage.completion_tokens'),
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      // Marked missing when neither spelling of a count was sent.
+      !hasNumber(rawBody, 'usage.input_tokens', 'usage.prompt_tokens') || !hasNumber(rawBody, 'usage.output_tokens', 'usage.completion_tokens'),
     ),
     meta: new Meta(readString(rawBody.id), readString(rawBody.model) || model),
     raw: rawBody,
@@ -59,6 +67,10 @@ function readOptional(value: unknown): string | null {
 
 function readString(value: unknown): string {
   return typeof value === 'string' ? value : '';
+}
+
+function hasNumber(body: JsonObject, ...paths: readonly string[]): boolean {
+  return paths.some((path) => typeof path.split('.').reduce<unknown>((carry, key) => (isJsonObject(carry) ? carry[key] : undefined), body) === 'number');
 }
 
 function readNumber(body: JsonObject, ...paths: readonly string[]): number {

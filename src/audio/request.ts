@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from '../json.js';
 import type { Audio } from '../value-objects/media/audio.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 interface BaseOptions {
   model: string;
@@ -20,7 +21,7 @@ abstract class AudioRequestBase {
   constructor(options: BaseOptions) {
     this.#model = options.model;
     this.#providerKey = options.providerKey;
-    this.#clientOptions = options.clientOptions ?? {};
+    this.#clientOptions = checkedClientOptions(options.clientOptions ?? {});
     this.#providerOptions = { ...(options.providerOptions ?? {}) };
   }
 

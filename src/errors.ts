@@ -18,7 +18,7 @@ export type UrlRefusalCode =
   | 'too_many_redirects'
   /** A per-call provider url host is not ASCII; give an international name in punycode. */
   | 'non_ascii_host_use_punycode'
-  /** The answer was larger than `maxBytes` (G-90). */
+  /** The answer was larger than `maxBytes`. */
   | 'media_too_large';
 
 export type PrismErrorCode =
@@ -33,14 +33,22 @@ export type PrismErrorCode =
   | 'unsupported_provider_action'
   /** A tool call's `arguments` string is not valid JSON. */
   | 'malformed_tool_call_arguments'
+  /** A tool call's arguments hold a whole number JavaScript cannot hold and write back exactly. */
+  | 'unsafe_integer'
   /** Two tool calls or two tool results in one request would be sent with the same id. */
   | 'duplicate_tool_call_id'
   /** A tool result does not name exactly one tool call of the request. */
   | 'unresolved_tool_result'
   /** A tool call's or tool result's id, or result id, is not a string (a result id may also be null), or is empty where an id is required. */
   | 'invalid_tool_call_id'
+  /** A tool in the request has a name that is not a string, is empty, or is made only of invisible characters. */
+  | 'invalid_tool_name'
   /** A message's additional attributes set a field the request's structure rests on (role, content, tool-call fields). */
   | 'reserved_message_attribute'
+  /** A client option is not one of `timeout`, `read_timeout` and `signal`, or `signal` is not an AbortSignal. */
+  | 'unsupported_client_option'
+  /** A header value holds a character a header cannot carry, or a header name is not one. */
+  | 'invalid_request_header'
   /** Replayed stored provider content could be read as something other than what was checked (a key shadowing another, a type that is not one plain lower-case name, or a block that does not belong where it is). */
   | 'unreplayable_stored_content'
   /** A strict tool schema violates a provider's required root properties. */
@@ -233,11 +241,18 @@ export class PrismError extends Error {
     return new PrismError('unsupported_provider_action', `${action} is not supported by ${provider}.`);
   }
 
-  static malformedToolCallArguments(toolName: string, cause?: unknown): PrismError {
+  /** Holds no cause: the parser's error quotes the arguments. */
+  static malformedToolCallArguments(toolName: string): PrismError {
     return new PrismError(
       'malformed_tool_call_arguments',
       `Tool call arguments for tool ${toolName} are not valid JSON.`,
-      { cause },
+    );
+  }
+
+  static unsafeInteger(toolName: string): PrismError {
+    return new PrismError(
+      'unsafe_integer',
+      `Tool call arguments for tool ${toolName} hold a whole number JavaScript cannot hold exactly.`,
     );
   }
 
@@ -248,10 +263,39 @@ export class PrismError extends Error {
     );
   }
 
+  static unsupportedClientOption(): PrismError {
+    return new PrismError('unsupported_client_option', 'Client options accept only timeout, read_timeout and signal.');
+  }
+
+  /** Never holds the value: it may be a key. */
+  static invalidRequestHeader(subject: string | null): PrismError {
+    return new PrismError('invalid_request_header', `${subject === null ? 'A request header' : `The ${subject}`} contains a character that can't be sent in a request header. The request was not sent.`);
+  }
+
+  static emptyApiKey(provider: string): PrismError {
+    return new PrismError('invalid_request_header', `The ${provider} API key is empty after white space was cut. The request was not sent.`);
+  }
+
   static duplicateToolCallId(): PrismError {
     return new PrismError(
       'duplicate_tool_call_id',
       'Two tool calls or two tool results in this request would be sent with the same id, so they could not be told apart.',
+    );
+  }
+
+  /** Two received calls of one response under one id. */
+  static sharedToolCallId(): PrismError {
+    return new PrismError(
+      'duplicate_tool_call_id',
+      'A provider step gives two of its calls the same id, so the step was refused.',
+    );
+  }
+
+  /** A received call under an id the request's history already holds. */
+  static reusedToolCallId(): PrismError {
+    return new PrismError(
+      'duplicate_tool_call_id',
+      "A provider step reuses an id of an earlier step's call, so the step was refused.",
     );
   }
 
@@ -269,6 +313,27 @@ export class PrismError extends Error {
     );
   }
 
+  static invalidToolName(): PrismError {
+    return new PrismError(
+      'invalid_tool_name',
+      'A tool in the request names no tool: its name is not a string, is empty, or is made only of invisible characters, so nothing was sent.',
+    );
+  }
+
+  static unnamedToolCall(): PrismError {
+    return new PrismError(
+      'invalid_tool_call_id',
+      'A tool call the provider sent names no tool: its name is absent, empty or made only of invisible characters.',
+    );
+  }
+
+  static toolCallWithoutId(): PrismError {
+    return new PrismError(
+      'invalid_tool_call_id',
+      'A tool call the provider sent has no id, so its result could not be paired with it.',
+    );
+  }
+
   static reservedMessageAttribute(): PrismError {
     return new PrismError(
       'reserved_message_attribute',
@@ -276,10 +341,34 @@ export class PrismError extends Error {
     );
   }
 
+  /** A stored reply that switched models partway holds a call no stored tool_use places after the switch. */
+  static unplacedFallbackCall(): PrismError {
+    return new PrismError(
+      'unreplayable_stored_content',
+      'A stored reply switched models partway, and a tool call stored with it cannot be placed after the switch, so it cannot be told apart from a call of the model that declined the turn. Nothing was sent.',
+    );
+  }
+
   static unreplayableStoredContent(): PrismError {
     return new PrismError(
       'unreplayable_stored_content',
       'Stored provider content in this request could be read as something other than what was checked (a key differing from another only in case or form, a type that is not one plain lower-case name, or a block or item that does not belong where it is), so it was not sent.',
+    );
+  }
+
+  /** The same rule as unreplayableStoredContent(), for a reply when it arrives. */
+  static unsendableReply(): PrismError {
+    return new PrismError(
+      'unreplayable_stored_content',
+      'The reply holds content that could not be sent back in the next request (a key differing from another only in case or form, a type that is not one plain lower-case name, or a block or item that does not belong where it is), so it was refused and your app got no tool call from it.',
+    );
+  }
+
+  /** Names no key: it is the provider's text. */
+  static hiddenField(): PrismError {
+    return new PrismError(
+      'provider_response_error',
+      'The reply holds an item with a key that could be read as another field, or with a value of a kind its format does not have there, so the reply was refused and your app got no tool call from it.',
     );
   }
 
@@ -298,6 +387,14 @@ export class PrismError extends Error {
     return new PrismError(
       'canonical_json_unencodable',
       `Cannot canonically encode ${typeof value} at ${path}: JSON.stringify would drop or rewrite it. Use an explicit null if the key should carry null, or omit the key entirely.`,
+    );
+  }
+
+  /** A value nested deeper than any payload is encoded (same code as canonicalJsonUnencodable()). */
+  static canonicalJsonTooDeep(limit: number): PrismError {
+    return new PrismError(
+      'canonical_json_unencodable',
+      `Cannot canonically encode a value nested more than ${limit} levels deep.`,
     );
   }
 }
