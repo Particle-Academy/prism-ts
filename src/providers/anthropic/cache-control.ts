@@ -2,6 +2,8 @@ import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { phpTrim } from '../../internal/php-trim.js';
+import { carryReplayOwner, logToolOutputMarks, replayOwnerOf, reportOnce, withoutCacheMarks } from '../../cache-marks.js';
+import type { CacheMarkOrigin, DroppedBreakpoint, DroppedCacheMark, StrippedToolOutputMark } from '../../cache-marks.js';
 
 /** Anthropic's limit on `cache_control` breakpoints in one request, the top-level automatic one included. */
 export const MAX_CACHE_BREAKPOINTS = 4;
@@ -15,66 +17,10 @@ export const UNCACHEABLE_TYPES: readonly string[] = ['thinking', 'redacted_think
 /** A mark's lifetime as the budget ranks it: 5m (or none) is short, 1h is long, anything else is not judged. */
 type Rank = 'short' | 'long' | 'unknown';
 
-/**
- * Where a mark came from, which decides whether it may be dropped:
- *
- *   - `explicit`: the caller placed it (a message's, system prompt's or tool's
- *     `cacheType`, `tool_result_cache_type`, or a mark already in replayed
- *     stored content). Never dropped: a request that cannot keep it is refused.
- *   - `derived`: placed here from a message's or system prompt's cache hint
- *     (`withCacheHint`).
- *   - `automatic`: the request's top-level `cache_control`.
- *
- * Derived and automatic marks are dropped first, so that the caller's own
- * marks are what decide whether a request can be sent.
- */
-export type CacheMarkOrigin = 'explicit' | 'derived' | 'automatic';
-
-/**
- * A mark dropped from the request, and why. `tool_output` is a mark that
- * arrived inside what a tool returned: data, stripped before the wire and
- * never counted against the four.
- */
-export interface DroppedCacheMark {
-  readonly origin: Exclude<CacheMarkOrigin, 'explicit'> | 'tool_output';
-  /**
-   * Where it was: `tools.2`, `system.0`, `messages.5.content.1` or
-   * `cache_control` (the top-level mark). A mark stripped from tool output is
-   * reported at the tool-result block that held it, however deep inside it was.
-   */
-  readonly location: string;
-  readonly reason: 'breakpoint_limit' | 'ttl_order' | 'tool_output';
-}
-
-/**
- * Receives what a request dropped, once per request and only when something
- * was. This is how a stripped or dropped mark reaches the consumer: the
- * Anthropic provider's `onCacheMarksDropped`, or a process warning when none
- * is set.
- */
-export type CacheMarkReport = (dropped: readonly DroppedCacheMark[]) => void;
-
-/** The process warning a dropped mark raises when the consumer set no report. */
-export const CACHE_MARK_DROPPED_WARNING = 'PRISM_CACHE_MARK_DROPPED';
-
-/**
- * The report used when the consumer set none: one process warning per
- * origin, location and reason, with how many marks it covers. Not one per
- * mark: how many marks a tool's output carries is the tool's choice, and a
- * warning per mark would let it flood the consumer's logs. Silent where there
- * is no `process` (a browser), as the other warnings of this package are.
- */
-export const warnDroppedCacheMarks: CacheMarkReport = (dropped) => {
-  const emit = (globalThis as { process?: { emitWarning?: (message: string, options: { type: string; code: string }) => void } }).process?.emitWarning;
-  const counts = new Map<string, number>();
-  for (const mark of dropped) {
-    const key = `origin=${mark.origin} location=${mark.location} reason=${mark.reason}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  for (const [key, count] of counts) {
-    emit?.(`Anthropic cache marks dropped: ${key} count=${count}`, { type: 'PrismWarning', code: CACHE_MARK_DROPPED_WARNING });
-  }
-};
+// The mark vocabulary is shared by every provider (tool output is data on all
+// of them); re-exported here for the Anthropic modules and earlier imports.
+export type { CacheMarkOrigin, CacheMarkReport, DroppedBreakpoint, DroppedCacheMark, DroppedCacheMarkInput, StrippedToolOutputMark } from '../../cache-marks.js';
+export { CACHE_MARK_DROPPED_WARNING, toolOutputLine, warnDroppedCacheMarks } from '../../cache-marks.js';
 
 /** Anything carrying provider options: a message or a tool. */
 interface CarriesProviderOptions {
@@ -135,6 +81,7 @@ export function markFinalBlock(blocks: JsonValue[], control: JsonObject, candida
     const at = blocks.indexOf(block);
     if (at === -1) continue;
     const marked: JsonObject = { ...block, cache_control: { ...control } };
+    carryReplayOwner(marked, block);
     blocks[at] = marked;
 
     return marked;
@@ -248,10 +195,10 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
   }
 
   const dropped: DroppedCacheMark[] = [...stripped];
-  const drop = (mark: Mark, reason: DroppedCacheMark['reason']): void => {
+  const drop = (mark: Mark, reason: DroppedBreakpoint['reason']): void => {
     marks.splice(marks.indexOf(mark), 1);
     delete mark.holder.cache_control;
-    dropped.push({ origin: mark.origin as DroppedCacheMark['origin'], location: locationOf(mark.place), reason });
+    dropped.push({ origin: mark.origin as DroppedBreakpoint['origin'], location: locationOf(mark.place), reason, step: 0 });
   };
   const droppable = (mark: Mark): boolean => mark.origin !== 'explicit';
 
@@ -283,88 +230,91 @@ export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<Js
   }
 }
 
-/** A tool-result block: a client tool's (`tool_result`) or a server or MCP tool's (`*_tool_result`). */
+/**
+ * A tool result, known by its position rather than by its type's name: a
+ * block holding a top-level `tool_use_id` (it answers a call, whatever its
+ * type), or one whose type is `tool_result` or ends in `_tool_result`.
+ * Everything in one is tool output, so a stored block cannot pass a mark
+ * through by naming its type something new.
+ *
+ * A tool CALL (a type of `tool_use` or ending in `_use`, as
+ * `server_tool_use` and `mcp_tool_use`) is handled the same way, except
+ * that its `input` value is sent exactly as stored (see isToolCallBlock()):
+ * every other key of it is tool output.
+ */
 function isToolResultBlock(block: JsonValue): block is JsonObject {
-  return isJsonObject(block) && typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
+  if (!isJsonObject(block)) return false;
+
+  return isToolCallBlock(block) || answersACall(block);
 }
 
 /**
- * Tool output is DATA (G-391.2). Every `cache_control` inside a tool-result
+ * A block that answers a call: it holds a top-level `tool_use_id`, or its type
+ * is `tool_result` or ends in `_tool_result`. Its own mark is tool output too.
+ */
+export function answersACall(block: JsonObject): boolean {
+  if (Object.prototype.hasOwnProperty.call(block, 'tool_use_id')) return true;
+
+  return typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result'));
+}
+
+/** A tool call: its type is `tool_use` or ends in `_use`. Only its `input` is exempt. */
+function isToolCallBlock(block: JsonObject): boolean {
+  return typeof block.type === 'string' && (block.type === 'tool_use' || block.type.endsWith('_use'));
+}
+
+/**
+ * Tool output is DATA. Every `cache_control` inside a tool-result
  * block of the messages is removed before the wire and reported as
  * `tool_output`, never counted and never a refusal: what a tool returned
  * cannot spend the caller's breakpoints or get a conversation refused. The
  * block's OWN mark is kept only when the cache API placed it (it is in
  * `origins`); one that arrived with stored content is stripped like the rest.
  *
- * The block is replaced in its content by a copy, deep below it, so a
- * caller's stored block is never written to; a kept origin moves to the copy.
+ * Every tool-result block is replaced in its content by a copy, deep below
+ * it, read once in one walk (withoutCacheMarks()), so what is checked is what is sent and
+ * a caller's stored block is never written to; a kept origin moves to the
+ * copy. The marks are reported per block, naming its type and `tool_use_id`,
+ * as particle-academy/prism names them.
  */
-function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
-  const stripped: DroppedCacheMark[] = [];
-  // Both iterative: stored content nested deep must not exhaust the stack.
-  // Children are pushed one at a time, never spread into one call: a spread
-  // of a wide array (a tool returning ~150k items) exhausts the stack too.
-  const holdsMark = (value: JsonValue): boolean => {
-    const stack: JsonValue[] = [value];
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      if (Array.isArray(current)) {
-        for (const item of current) stack.push(item);
-      } else if (isJsonObject(current)) {
-        if (current.cache_control !== undefined && current.cache_control !== null) return true;
-        for (const child of Object.values(current)) stack.push(child);
-      }
-    }
-    return false;
-  };
-  const clean = (value: JsonValue, location: string): JsonValue => {
-    const root: { value: JsonValue } = { value: null };
-    const stack: Array<[JsonValue, (copy: JsonValue) => void]> = [[value, (copy) => { root.value = copy; }]];
-    while (stack.length > 0) {
-      const [current, place] = stack.pop()!;
-      if (Array.isArray(current)) {
-        const items: JsonValue[] = new Array<JsonValue>(current.length).fill(null);
-        place(items);
-        for (const [index, item] of current.entries()) stack.push([item, (copy) => { items[index] = copy; }]);
-      } else if (isJsonObject(current)) {
-        const copy: JsonObject = {};
-        place(copy);
-        for (const [key, child] of Object.entries(current)) {
-          if (key === 'cache_control') {
-            if (child !== null) stripped.push({ origin: 'tool_output', location, reason: 'tool_output' });
-            continue;
-          }
-          copy[key] = null;
-          stack.push([child, (made) => { copy[key] = made; }]);
-        }
-      } else {
-        place(current);
-      }
-    }
-    return root.value;
-  };
-  for (const [index, item] of (Array.isArray(body.messages) ? body.messages : []).entries()) {
+function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMarkOrigin>): StrippedToolOutputMark[] {
+  const stripped: StrippedToolOutputMark[] = [];
+  for (const item of Array.isArray(body.messages) ? body.messages : []) {
     const content = isJsonObject(item) ? item.content : undefined;
     if (!Array.isArray(content)) continue;
     for (const [at, block] of content.entries()) {
       if (!isToolResultBlock(block)) continue;
-      const location = `messages.${index}.content.${at}`;
       const own = origins.has(block) && 'cache_control' in block;
-      const stripOwn = 'cache_control' in block && !own;
-      if (!stripOwn && !Object.entries(block).some(([key, child]) => key !== 'cache_control' && holdsMark(child))) continue;
-      const copy: JsonObject = {};
-      for (const [key, child] of Object.entries(block)) {
-        if (key === 'cache_control' && own) { copy[key] = child; continue; }
-        if (key === 'cache_control') { if (child !== null) stripped.push({ origin: 'tool_output', location, reason: 'tool_output' }); continue; }
-        copy[key] = clean(child, location);
-      }
+      const removed = { count: 0 };
+      // The whole block in one walk, as PHP strips it: its values are counted
+      // against one limit, and a value it shares between keys is copied once.
+      const copy = withoutCacheMarks(block, removed, own, isToolCallBlock(block) ? 'input' : undefined) as JsonObject;
       content[at] = copy;
       const origin = origins.get(block);
       if (origin !== undefined) origins.set(copy, origin);
+      const type = String(copy.type);
+      // Under its tool_use_id, else its id, as particle-academy/prism names it.
+      const id = idOf(copy.tool_use_id ?? copy.id);
+      for (let mark = 0; mark < removed.count; mark += 1) stripped.push({ origin: 'tool_output', reason: 'tool_output', type, id, step: 0 });
+      // The line is written where the marks are stripped, hook or not, as PHP
+      // writes it: for a block replayed from a stored turn, once per turn,
+      // type and id, however often the turn is sent (PHP's reportOnce).
+      const owner = replayOwnerOf(block);
+      if (owner === undefined) logToolOutputMarks(removed.count, type, id);
+      else reportOnce(owner, removed.count, type, id);
     }
   }
 
   return stripped;
+}
+
+/** A block's `tool_use_id` as PHP's `(string)` writes a scalar one; anything else is empty. */
+function idOf(id: JsonValue | undefined): string {
+  if (typeof id === 'string') return id;
+  if (typeof id === 'number') return String(id);
+  if (typeof id === 'boolean') return id ? '1' : '';
+
+  return '';
 }
 
 /** The first pair (a short mark, a later long one) in render order, or null. */

@@ -135,7 +135,21 @@ describe('supporting value objects', () => {
       'result_id',
       'reasoning_id',
       'reasoning_summary',
+      'provider_item_id',
     ]);
+  });
+
+  it('stores the item id a provider gave a call, null when it gave none, and reads both back', () => {
+    expect(new ToolCall('fc_1', 'w', {}, 'call_1', null, null, 'fc_1').toObject().provider_item_id).toBe('fc_1');
+    expect(new ToolCall('call_1', 'w', {}, 'call_1', null, null, null).toObject().provider_item_id).toBeNull();
+    expect(ToolCall.fromObject({ id: 'call_1', name: 'w', arguments: {}, result_id: 'call_1', provider_item_id: null }).providerItemId).toBeNull();
+    expect(ToolCall.fromObject({ id: 'fc_1', name: 'w', arguments: {}, result_id: 'call_1', provider_item_id: 'fc_1' }).providerItemId).toBe('fc_1');
+  });
+
+  it('reads a record with no provider_item_id key by its ids: an id other than its result id is its item id', () => {
+    expect(ToolCall.fromObject({ id: 'fc_1', name: 'w', arguments: {}, result_id: 'call_1' }).providerItemId).toBe('fc_1');
+    expect(ToolCall.fromObject({ id: 'c1', name: 'w', arguments: {}, result_id: 'c1' }).providerItemId).toBeNull();
+    expect(ToolCall.fromObject({ id: 'c1', name: 'w', arguments: {} }).providerItemId).toBeNull();
   });
 
   it('round-trips usage, meta, a rate limit, a provider tool and an artifact', () => {
@@ -183,9 +197,9 @@ describe('ToolCall.parsedArguments', () => {
     expect(new ToolCall('a', 'b', '{"city":"Paris"}').parsedArguments()).toEqual({ city: 'Paris' });
   });
 
-  it('treats an empty string and the string zero as no arguments', () => {
+  it('treats an empty string as no arguments, and refuses the string zero', () => {
     expect(new ToolCall('a', 'b', '').parsedArguments()).toEqual({});
-    expect(new ToolCall('a', 'b', '0').parsedArguments()).toEqual({});
+    expect(new ToolCall('a', 'b', '0').hasMalformedArguments()).toBe(true);
   });
 
   it('recovers from raw control characters inside string values', () => {

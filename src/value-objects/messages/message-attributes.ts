@@ -62,7 +62,10 @@ export function refuseReservedAttributes(messages: readonly Message[]): void {
 }
 
 /** The keys a replayed block or item is paired and typed by, on any provider. */
-const STRUCTURAL = new Set(['id', 'call_id', 'type', 'input', 'arguments', 'name', 'tool_use_id', 'content', 'output', 'role']);
+const STRUCTURAL = new Set(['id', 'call_id', 'type', 'input', 'arguments', 'name', 'tool_use_id', 'content', 'output', 'role', 'cache_control']);
+
+/** The structural keys, for the shared fixture's check (tests/fixtures/stored-content-keys.json). */
+export const STRUCTURAL_KEYS: ReadonlySet<string> = STRUCTURAL;
 
 /**
  * The block and item types that carry a tool call or result id the pairing
@@ -111,12 +114,31 @@ function unambiguousType(type: unknown): boolean {
 }
 
 /**
+ * `key` with A-Z alone lower-cased; null when it holds a non-ASCII code point.
+ * The stored-content key rule shared by all three languages: no Unicode fold
+ * is guessed at, as there is no list of the folds decoders use (a decoder
+ * ignoring case as Java does reads a dotless-i `\u0131d` as `ID`). A
+ * character scan, no pattern over untrusted text.
+ */
+function asciiKey(key: string): string | null {
+  let form = '';
+  for (let at = 0; at < key.length; at += 1) {
+    const unit = key.charCodeAt(at);
+    if (unit > 0x7f) return null;
+    form += unit >= 0x41 && unit <= 0x5a ? String.fromCharCode(unit + 0x20) : key[at]!;
+  }
+
+  return form;
+}
+
+/**
  * Refuses replayed stored blocks or items (Anthropic content and thinking
  * blocks, OpenAI output items) that a lenient decoder could read differently
  * from what the checks here read:
- *   - two keys of one object that fold alike (NFKC, lower case; `id` and
- *     `ID`, where a case-insensitive decoder takes the last), or a key that
- *     folds to a structural key without being it (`ID`, `CALL_ID`, `Type`);
+ *   - a key holding any non-ASCII code point; two keys of one object equal
+ *     once A-Z alone is lower-cased (`id` and `ID`, where a case-insensitive
+ *     decoder takes the last); an ASCII key whose A-Z-lower-cased form is a
+ *     structural key without being it (`ID`, `CALL_ID`, `Type`);
  *   - a `type` that is not a plain lower-case name, or is a variant of a
  *     structural type (see unambiguousType());
  *   - on an OpenAI message item, a `role` other than `assistant`: stored
@@ -135,11 +157,44 @@ export function refuseAmbiguousStoredContent(objects: readonly JsonObject[]): vo
   for (const object of objects) {
     const seen = new Set<string>();
     for (const key of Object.keys(object)) {
-      const form = folded(key);
-      if (seen.has(form) || (STRUCTURAL.has(form) && key !== form)) throw PrismError.unreplayableStoredContent();
+      const form = asciiKey(key);
+      if (form === null || seen.has(form) || (STRUCTURAL.has(form) && key !== form)) throw PrismError.unreplayableStoredContent();
       seen.add(form);
     }
     if (!unambiguousType(object.type)) throw PrismError.unreplayableStoredContent();
     if (object.type === 'message' && 'role' in object && object.role !== 'assistant') throw PrismError.unreplayableStoredContent();
+  }
+}
+
+/**
+ * Refuses a request whose stored provider content (`key`: Anthropic
+ * `content_blocks`, OpenAI `output_items`) holds, in any assistant message, a
+ * value that is not an object, when the request also answers a call whose
+ * arguments cannot be used. Such a call is sent with no arguments only where
+ * no stored record could vouch for other ones; a stored list that cannot be
+ * read is no proof of that, so the call cannot be sent as it would be.
+ *
+ * @throws PrismError code `unreplayable_stored_content`
+ */
+export function refuseUnreadableStoredContentBesideUnusableCalls(messages: readonly Message[], key: 'content_blocks' | 'output_items'): void {
+  const unreadable = messages.some((message) => {
+    if (message.type !== 'assistant') return false;
+    const stored = message.additionalContent[key];
+    return Array.isArray(stored) && stored.some((entry) => entry === null || typeof entry !== 'object' || Array.isArray(entry));
+  });
+  if (!unreadable) return;
+  const answered = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'tool_result') continue;
+    for (const result of message.toolResults) {
+      answered.add(result.toolCallId);
+      if (result.toolCallResultId !== null) answered.add(result.toolCallResultId);
+    }
+  }
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    for (const call of message.toolCalls) {
+      if (call.hasMalformedArguments() && (answered.has(call.id) || (call.resultId !== null && answered.has(call.resultId)))) throw PrismError.unreplayableStoredContent();
+    }
   }
 }

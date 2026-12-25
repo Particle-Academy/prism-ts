@@ -1,6 +1,7 @@
 import { canonicalJson, isJsonObject } from '../../json.js';
 import type { JsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
+import type { CacheMarkReport } from '../../cache-marks.js';
 import type { EmbeddingsRequest } from '../../embeddings/request.js';
 import type { EmbeddingsResponse } from '../../embeddings/response.js';
 import type { FimRequest } from '../../fim/request.js';
@@ -35,6 +36,12 @@ export interface MistralConfig {
   transport?: HttpTransport;
   streamTransport?: HttpStreamTransport;
   binaryTransport?: HttpBinaryTransport;
+  /**
+   * Hears every cache mark a request dropped, before it is sent: a mark
+   * stripped from tool output among them. Unset, each is reported as a process
+   * warning with code `PRISM_CACHE_MARK_DROPPED`.
+   */
+  onCacheMarksDropped?: CacheMarkReport;
 }
 
 /** @internal Read by the registry's per-call url policy. */
@@ -77,6 +84,8 @@ export class Mistral extends Provider {
 
   constructor(config: MistralConfig = {}) {
     super();
+    // Anything but a function (an untyped config) still reports, as warnings.
+    if (typeof config.onCacheMarksDropped === 'function') this.cacheMarkReport = config.onCacheMarksDropped;
 
     this.url = withoutTrailingSlashes(configuredUrl(config.url, 'MISTRAL_URL', DEFAULT_URL));
     // Environment credentials belong to the environment's endpoint only.

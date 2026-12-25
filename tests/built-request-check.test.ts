@@ -150,11 +150,16 @@ describe('anthropic: stored blocks are stand-ins, whatever the conversation-leve
     ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
   });
 
-  it('a stored tool_use with input {} holding a malformed call that a later tool_result answers is sent', async () => {
+  // Arguments that cannot be used are no arguments: no stored block holds
+  // such a call, so it is appended beside the block, and its one result
+  // cannot tell the two apart.
+  it('a malformed call that a later tool_result answers is held by no stored tool_use, even one with input {}, and is refused', async () => {
     expect(await send('anthropic', [
       new UserMessage('q'),
       new AssistantMessage('t', [new ToolCall('toolu_x', 'f', BAD)], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: {} }] }),
       new ToolResultMessage([new ToolResult('toolu_x', 'f', {}, 'answer')]), new UserMessage('end'),
-    ])).toEqual({ code: null, requests: 1 });
+      // The {} block takes no result (a call shares its id); the call is
+      // appended, and an appended call with unusable arguments is refused.
+    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
   });
 });

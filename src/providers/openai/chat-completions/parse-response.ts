@@ -1,3 +1,4 @@
+import { refuseRepeatedReceivedIds } from '../../../value-objects/messages/tool-call-ids.js';
 import type { JsonObject } from '../../../json.js';
 import { isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
@@ -12,6 +13,7 @@ import type { ProviderRateLimit } from '../../../value-objects/provider-rate-lim
 import { ToolCall } from '../../../value-objects/tool-call.js';
 import { Usage } from '../../../value-objects/usage.js';
 import { mapChatFinishReason } from './maps.js';
+import { resolveToolCallId } from '../../../internal/tool-call-id.js';
 
 export interface ParseChatResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -48,6 +50,10 @@ export function parseChatTextResponse(
   }
 
   const finishReason = mapChatFinishReason(firstChoice(data).finish_reason);
+
+  // Calls the model sent under one id are refused before anything else is
+  // said about them, the tool loop this port does not run included.
+  refuseRepeatedReceivedIds(mapToolCalls(message));
 
   if (finishReason === FinishReason.ToolCalls) {
     throw PrismError.toolLoopNotSupported();
@@ -126,6 +132,7 @@ function mapToolCalls(message: JsonObject): ToolCall[] {
     .map((call) => {
       const fn = readObject(call.function) ?? {};
 
-      return new ToolCall(readString(call.id, ''), readString(fn.name, ''), ToolCall.storableArguments(fn.arguments));
+      // A call the provider sent no id for gets a fresh one.
+      return new ToolCall(resolveToolCallId(readString(call.id, ''), 'openai'), readString(fn.name, ''), ToolCall.storableArguments(fn.arguments));
     });
 }

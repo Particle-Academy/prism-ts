@@ -6,6 +6,7 @@ import { mapMessages } from './maps/message-map.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
 import { promptCacheKey } from '../support/prompt-cache.js';
+import { refuseProviderTools } from '../support/provider-tools.js';
 
 /**
  * Build the Mistral chat-completions request body.
@@ -15,12 +16,16 @@ import { promptCacheKey } from '../support/prompt-cache.js';
  * never set one. Everything else passes a NOT-NULL filter, so `0` and `false`
  * survive and only `null` is dropped: `withTemperature(0)` is a real setting.
  *
+ * Provider tools have no place in Mistral's request, and are refused before
+ * anything is sent rather than dropped.
+ *
  * An empty tool list collapses to null BEFORE the filter, so the key vanishes.
  * An empty array is truthy in JavaScript, so a direct port sends `"tools":[]`,
  * which changes `tool_choice` defaults on some models and is rejected outright
  * by others.
  */
 export function buildRequestBody(request: TextRequest): JsonObject {
+  refuseProviderTools(request, 'Mistral');
   const tools = mapTools(request.tools());
 
   return {
@@ -52,6 +57,7 @@ export function buildRequestBody(request: TextRequest): JsonObject {
  * provider naming a conflict they did not create.
  */
 export function buildStructuredBody(request: StructuredRequest): JsonObject {
+  refuseProviderTools(request, 'Mistral');
   const schema = request.schema();
 
   return {

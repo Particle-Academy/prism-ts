@@ -41,8 +41,9 @@ export { ResponseBuilder } from './text/response-builder.js';
 export { Provider } from './providers/provider.js';
 export { Anthropic } from './providers/anthropic/anthropic.js';
 export type { AnthropicConfig } from './providers/anthropic/anthropic.js';
-export type { CacheMarkReport, CacheMarkOrigin, DroppedCacheMark } from './providers/anthropic/cache-control.js';
-export { CACHE_MARK_DROPPED_WARNING } from './providers/anthropic/cache-control.js';
+export type { CacheMarkReport, CacheMarkOrigin, DroppedBreakpoint, DroppedCacheMark, DroppedCacheMarkInput, StrippedToolOutputMark } from './providers/anthropic/cache-control.js';
+export { CACHE_MARK_DROPPED_WARNING, toolOutputLine } from './providers/anthropic/cache-control.js';
+export { MAX_TOOL_OUTPUT_DEPTH, MAX_TOOL_OUTPUT_VALUES } from './cache-marks.js';
 export { registerProvider, registeredProviders, resolveProvider } from './providers/registry.js';
 export type { ProviderFactory, RegisterProviderOptions } from './providers/registry.js';
 export { configureProviders } from './providers/compatible.js';
@@ -67,7 +68,7 @@ export { mapToolChoice } from './providers/openai/maps/tool-choice-map.js';
 export { lastOutputItem, mapFinishReason, mapFinishReasonFromOutput } from './providers/openai/maps/finish-reason-map.js';
 export { parseRateLimits } from './providers/openai/rate-limits.js';
 
-export { canonicalJson, getByPath, isJsonObject } from './json.js';
+export { canonicalJson, canonicalKey, canonicalKeyOfText, getByPath, isJsonObject } from './json.js';
 export type { JsonObject, JsonPrimitive, JsonValue } from './json.js';
 
 export { fetchTransport } from './http/transport.js';

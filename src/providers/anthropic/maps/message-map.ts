@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../../../json.js';
-import { canonicalJson, isJsonObject } from '../../../json.js';
+import { canonicalJson, canonicalKey, isJsonObject } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import type { AssistantMessage, Message, SystemMessage, ToolResultMessage } from '../../../value-objects/messages/index.js';
 import type { ToolResultValue } from '../../../value-objects/tool-result.js';
@@ -7,11 +7,15 @@ import { mapDocument, mapImage } from './media-map.js';
 import { replayContentBlocks } from '../replay.js';
 import { replayableMessages } from '../../../value-objects/messages/replayable-messages.js';
 import { isWellFormedId, refuseInvalidToolCallIds } from '../../../value-objects/messages/tool-call-ids.js';
-import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes } from '../../../value-objects/messages/message-attributes.js';
-import { ToolCall } from '../../../value-objects/tool-call.js';
+import { refuseAmbiguousStoredContent, refuseNonSystemPrompts, refuseReservedAttributes, refuseUnreadableStoredContentBesideUnusableCalls } from '../../../value-objects/messages/message-attributes.js';
+import { ToolCall, changesANumber, requestArguments } from '../../../value-objects/tool-call.js';
+import { withResultsInCallOrder } from '../../../value-objects/messages/result-order.js';
+import { withWireIds } from '../../../value-objects/messages/wire-ids.js';
+import type { StoredWireIds, UnheldContent } from '../../../value-objects/messages/wire-ids.js';
+import { replayedFrom } from '../../../cache-marks.js';
 import { CacheStability } from '../../../enums.js';
 import type { CacheMarkOrigin } from '../cache-control.js';
-import { UNCACHEABLE_TYPES, cacheControlOf, hintCacheControl, markFinalBlock } from '../cache-control.js';
+import { UNCACHEABLE_TYPES, answersACall, cacheControlOf, hintCacheControl, markFinalBlock } from '../cache-control.js';
 
 /** How a request's messages are mapped beyond the messages themselves. */
 export interface MessageMapOptions {
@@ -65,10 +69,20 @@ export function mapMessages(messages: readonly Message[], options: MessageMapOpt
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `reserved_message_attribute`
  * @throws PrismError code `unreplayable_stored_content`
+ * @throws PrismError code `duplicate_tool_call_id`
  */
-export function mapMessagesWithMarks(messages: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
-  refuseReservedAttributes(messages);
-  refuseInvalidToolCallIds(messages);
+export function mapMessagesWithMarks(given: readonly Message[], options: MessageMapOptions = {}): MappedMessages {
+  refuseReservedAttributes(given);
+  refuseInvalidToolCallIds(given);
+  refuseUnreadableStoredContentBesideUnusableCalls(given, 'content_blocks');
+  // Each step's results in call order where the tool name says which call
+  // each answers (see withResultsInCallOrder()), then every call and result
+  // under its wire ids; the duplicate check below is
+  // the backstop, and a request with no repeats is the same messages.
+  const unanswered = { found: false };
+  // The ids stored tool_use blocks anywhere in the request claim, as given.
+  const claimed = claimedIds(given);
+  const messages = withWireIds(withResultsInCallOrder(given), { stored: storedWireIds, unanswered });
   const items: JsonObject[] = [];
   const replayable = replayableMessages(messages);
   // The blocks each message put in the request, by its position.
@@ -106,7 +120,7 @@ export function mapMessagesWithMarks(messages: readonly Message[], options: Mess
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns);
+        mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns, given[index]?.type === 'assistant' ? given[index].toolCalls : [], claimed);
         break;
       case 'tool_result':
         contributed.set(index, mapToolResultMessage(message, items));
@@ -120,6 +134,9 @@ export function mapMessagesWithMarks(messages: readonly Message[], options: Mess
 
   refuseDuplicateIds(items);
   refuseUnansweredStandIns(items, standIns);
+  // A stored tool_use no call holds and no result answers: a call the host
+  // never saw and never answered.
+  if (unanswered.found) throw PrismError.unreplayableStoredContent();
   refuseMisplacedSystemMessages(items, systemItems);
 
   return { items, origins: placeMarks(messages, items, contributed, options) };
@@ -323,21 +340,38 @@ export function refuseUnansweredStandIns(items: readonly JsonObject[], standIns:
 }
 
 /**
- * Two tool_use blocks sharing an id, or two tool_result blocks sharing a
- * tool_use_id, leave calls and results ambiguous. Refused across the whole
- * request before it is built, naming neither the ids nor the input.
+ * Two tool uses sharing an id (a `tool_use`, or a server tool use, a type
+ * ending in `_tool_use`), or two tool results sharing a tool_use_id (a
+ * `tool_result`, or a type ending in `_tool_result`), leave calls and results
+ * ambiguous, as does a result naming a use of the other kind (a tool_result
+ * answers only a tool_use, a server result only a server tool use). Checked on every id-bearing block of the request BUILT, after
+ * every id was given its wire id (see withWireIds()), so a request reaches it
+ * only when something outside that rule repeats an id. Refused before
+ * anything is sent, naming neither the ids nor the input.
  *
  * @throws PrismError code `duplicate_tool_call_id`
  */
 function refuseDuplicateIds(items: readonly JsonObject[]): void {
   const blocks = items.flatMap((item) => (Array.isArray(item.content) ? item.content.filter(isJsonObject) : []));
-  for (const [type, key] of [['tool_use', 'id'], ['tool_result', 'tool_use_id']] as const) {
-    const seen = new Set<JsonValue | undefined>();
-    for (const block of blocks) {
-      if (block.type !== type) continue;
-      if (seen.has(block[key])) throw PrismError.duplicateToolCallId();
-      seen.add(block[key]);
+  // Per id, whether its use is a server one.
+  const uses = new Map<JsonValue | undefined, boolean>();
+  const results: JsonObject[] = [];
+  const seen = new Set<JsonValue | undefined>();
+  for (const block of blocks) {
+    if (block.type === 'tool_use' || (isServerToolUse(block) && typeof block.id === 'string')) {
+      if (uses.has(block.id)) throw PrismError.duplicateToolCallId();
+      uses.set(block.id, block.type !== 'tool_use');
+    } else if (block.type === 'tool_result' || (isServerToolResult(block) && typeof block.tool_use_id === 'string')) {
+      if (seen.has(block.tool_use_id)) throw PrismError.duplicateToolCallId();
+      seen.add(block.tool_use_id);
+      results.push(block);
     }
+  }
+  // A tool_result answers only a tool_use, and a server result only a
+  // server tool use: one whose id names a use of the other kind is refused.
+  for (const block of results) {
+    const server = uses.get(block.tool_use_id);
+    if (server !== undefined && server !== (block.type !== 'tool_result')) throw PrismError.duplicateToolCallId();
   }
 }
 
@@ -345,23 +379,221 @@ function refuseDuplicateIds(items: readonly JsonObject[]): void {
  * A replayed stored tool_use as it can be sent. Its input, when it could not be
  * sent back as written, is replayed as {}, and the block is then a stand-in:
  * sent only if the request built answers it (refuseUnansweredStandIns()), as
- * an answered call with unusable arguments is.
+ * an answered call with unusable arguments is. A stored tool_result is sent
+ * as it is, and needs a `tool_use_id` as a tool_use needs an `id`; a server
+ * tool use (a type ending in `_tool_use`) needs an `id` too, and every use a
+ * string `name`.
  *
  * @throws PrismError code `invalid_tool_call_id`
+ * @throws PrismError code `unreplayable_stored_content`
  */
 function replayableToolUse(block: JsonObject): JsonObject {
+  // A result block, a server one included, is sent under the id of the use it answers.
+  if ((block.type === 'tool_result' || isServerToolResult(block)) && (!isWellFormedId(block.tool_use_id) || block.tool_use_id === '')) throw PrismError.invalidToolCallId();
+  // A server tool use is sent under its id, and a server result follows it by that id.
+  if (isServerToolUse(block) && (!isWellFormedId(block.id) || block.id === '')) throw PrismError.invalidToolCallId();
+  // A server tool use names the tool it ran: one with no name, an empty name or a name
+  // that is not a string, records no call that can be read back.
+  if (isServerToolUse(block) && (typeof block.name !== 'string' || block.name === '')) throw PrismError.unreplayableStoredContent();
   if (block.type !== 'tool_use') return block;
   // A replayed tool_use is answered under its id, so one whose id is not a
   // non-empty, well-formed string could be neither sent nor paired as stored.
   if (!isWellFormedId(block.id) || block.id === '') throw PrismError.invalidToolCallId();
+  // Nor is one with no name, an empty name or a name that is not a string, a call.
+  if (typeof block.name !== 'string' || block.name === '') throw PrismError.unreplayableStoredContent();
   const stored = new ToolCall('', '', ToolCall.storableArguments(block.input));
   return stored.hasMalformedArguments() ? { ...block, input: {} } : block;
 }
 
-/** Whether a stored tool_use input is this call's input, canonically. Input that cannot be encoded never matches. */
-function sameInput(stored: JsonValue | undefined, input: JsonObject): boolean {
+/**
+ * The ids a message's replayed content blocks send (see withWireIds()). A
+ * tool_use holding a call (the same id, name and input, as
+ * mapAssistantMessage() decides it) is sent under that call's wire id. Every
+ * other tool_use, and every server tool use (a type ending in `_tool_use`),
+ * is content holding no call: its id is renamed by the same rule, and a
+ * server tool result (a type ending in `_tool_result`) is sent under the
+ * wire id of the nearest server tool use before it in the turn with its
+ * `tool_use_id`.
+ *
+ * @throws PrismError code `invalid_tool_call_id`
+ */
+function storedWireIds(message: AssistantMessage): StoredWireIds | null {
+  const replay = message.additionalContent.content_blocks;
+  if (!Array.isArray(replay)) return null;
+  const stored = replayContentBlocks(replay);
+  // Content a lenient decoder could read differently is refused before any
+  // id it holds is read.
+  refuseAmbiguousStoredContent(stored);
+  refuseRoleKeys(stored);
+  const unclaimed = stored.flatMap((block, at) => {
+    const sent = replayableToolUse(block);
+    return block.type === 'tool_use' ? [{ at, sent, usable: sent === block }] : [];
+  });
+  const held = new Map<number, number>();
+  for (const [at, toolCall] of message.toolCalls.entries()) {
+    // A call with unusable arguments is held only by the identical record
+    // of it (see isIdenticalRecord()); any other call by a usable block with
+    // its id and input.
+    const malformed = toolCall.hasMalformedArguments();
+    const input = malformed ? null : sentInput(toolCall);
+    if (!malformed && input === null) continue;
+    const found = unclaimed.findIndex(({ at: place, sent, usable }) => (malformed
+      ? !usable && isIdenticalRecord(stored[place]!, toolCall)
+      : usable && sent.id === toolCall.id && sent.name === toolCall.name && sameInput(sent.input, toolCall)));
+    if (found !== -1) held.set(at, unclaimed.splice(found, 1)[0]!.at);
+  }
+  const heldBlocks = new Set(held.values());
+
+  // Content holding no call, in stored order, by the block it is.
+  const unheld: { at: number; content: UnheldContent }[] = [];
+  for (const [at, block] of stored.entries()) {
+    if (heldBlocks.has(at)) continue;
+    if (block.type === 'tool_use') {
+      // The call the block states, as stored: a result found for it must not contradict it.
+      const states = new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input));
+      unheld.push({ at, content: { ids: [String(block.id)], key: String(block.id), at, states } });
+    } else if (isServerToolUse(block) && typeof block.id === 'string' && block.id !== '') {
+      unheld.push({ at, content: { ids: [block.id], key: null, at } });
+    }
+  }
+
+  return {
+    conflict: conflictOf(stored.flatMap((block, at) => (block.type === 'tool_use' && !heldBlocks.has(at) ? [block] : [])), message.toolCalls),
+    // A held block's id is its call's id: nothing else to send for it.
+    held: new Map([...held.keys()].map((at): [number, readonly string[]] => [at, []])),
+    heldAt: held,
+    unheld: unheld.map(({ content }) => content),
+    rewrite: (wires, renamed) => {
+      const blocks: JsonValue[] = [...stored];
+      const withKey = (block: JsonObject, key: string, value: JsonValue): JsonObject => {
+        const copy: JsonObject = {};
+        for (const [name, inner] of Object.entries(block)) {
+          // Defined, not assigned: a key named `__proto__` stays a key.
+          Object.defineProperty(copy, name, { value: name === key ? value : inner, enumerable: true, writable: true, configurable: true });
+        }
+        return copy;
+      };
+      for (const [at, index] of held) blocks[index] = withKey(stored[index]!, 'id', wires[at]!.id);
+      // A server tool result follows the nearest server tool use before it with its id.
+      const servers = new Map<string, string>();
+      const byBlock = new Map(unheld.map(({ at }, position) => [at, renamed[position]!]));
+      for (const [index, block] of stored.entries()) {
+        const ids = byBlock.get(index);
+        if (ids !== undefined) {
+          const sent = ids.get(String(block.id)) ?? String(block.id);
+          if (isServerToolUse(block)) servers.set(String(block.id), sent);
+          if (sent !== block.id) blocks[index] = withKey(block, 'id', sent);
+        } else if (isServerToolResult(block) && typeof block.tool_use_id === 'string') {
+          const sent = servers.get(block.tool_use_id);
+          if (sent !== undefined && sent !== block.tool_use_id) blocks[index] = withKey(block, 'tool_use_id', sent);
+        }
+      }
+
+      return { ...message.additionalContent, content_blocks: blocks };
+    },
+  };
+}
+
+/** A server tool use: a type ending in `_tool_use` other than the client `tool_use`. */
+function isServerToolUse(block: JsonObject): boolean {
+  return typeof block.type === 'string' && block.type !== 'tool_use' && block.type.endsWith('_tool_use');
+}
+
+/** A server tool result: a type ending in `_tool_result` other than the client `tool_result`. */
+function isServerToolResult(block: JsonObject): boolean {
+  return typeof block.type === 'string' && block.type !== 'tool_result' && block.type.endsWith('_tool_result');
+}
+
+/**
+ * A call's input as its tool_use is sent: none for arguments that cannot be
+ * sent (they go as {} once answered, and are refused otherwise, later), and
+ * null when they are refused outright.
+ */
+function sentInput(toolCall: ToolCall): JsonObject | null {
   try {
-    return stored !== undefined && canonicalJson(stored) === canonicalJson(input);
+    return toolCall.hasMalformedArguments() ? {} : toolCall[requestArguments]();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a stored tool_use block whose input could not be used is the
+ * provider's own record of `toolCall`, a call whose arguments could not be
+ * used: its id, its tool name and its raw input are the call's own, the
+ * same string or the same JSON text. Nothing else ties such a call to a
+ * stored block, a {} placeholder included.
+ */
+function isIdenticalRecord(block: JsonObject, toolCall: ToolCall): boolean {
+  return block.id === toolCall.id && block.name === toolCall.name && sameRawText(block.input, toolCall.arguments);
+}
+
+/**
+ * Whether stored tool_use blocks holding no call restate a call of their
+ * message under its id without being it (see StoredWireIds.conflict): `name`
+ * when no call with the block's id has its name, else `arguments` when none
+ * of those with its name has its input. Where the block's input or such a
+ * call's arguments cannot be used, the arguments are not compared and the
+ * block is left to the malformed-argument checks.
+ */
+function conflictOf(blocks: readonly JsonObject[], toolCalls: readonly ToolCall[]): 'name' | 'arguments' | null {
+  let found: 'arguments' | null = null;
+  for (const block of blocks) {
+    const sharing = toolCalls.filter((call) => call.id === block.id);
+    if (sharing.length === 0) continue;
+    if (sharing.some((call) => call.hasMalformedArguments()) || new ToolCall('', '', ToolCall.storableArguments(block.input)).hasMalformedArguments()) continue;
+    const named = sharing.filter((call) => call.name === block.name);
+    if (named.length === 0) return 'name';
+    if (!named.some((call) => sameInput(block.input, call))) found = 'arguments';
+  }
+  return found;
+}
+
+/** The ids the stored tool_use blocks of every assistant message claim, as given. */
+function claimedIds(messages: readonly Message[]): Set<string> {
+  const claimed = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'assistant') continue;
+    const blocks = message.additionalContent.content_blocks;
+    if (!Array.isArray(blocks)) continue;
+    for (const block of blocks) if (isJsonObject(block) && block.type === 'tool_use' && typeof block.id === 'string') claimed.add(block.id);
+  }
+  return claimed;
+}
+
+/** Whether two raw argument values are the same text: the same string, or objects whose JSON text is the same. */
+function sameRawText(stored: unknown, given: unknown): boolean {
+  if (typeof stored === 'string' || typeof given === 'string') return stored === given;
+  try {
+    const text = JSON.stringify(stored);
+    return text !== undefined && text === JSON.stringify(given);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A call's arguments as the object Anthropic takes. Arguments whose text
+ * holds an integer a decoded value cannot carry exactly would go out as
+ * another number, so the call is refused instead.
+ *
+ * @throws PrismError code `unsafe_integer`
+ */
+function anthropicInput(toolCall: ToolCall): JsonObject {
+  if (toolCall[changesANumber]()) throw PrismError.unsafeInteger(toolCall.name);
+
+  return toolCall[requestArguments]();
+}
+
+/**
+ * Whether a stored tool_use input is this call's arguments, by their
+ * canonical key (see canonicalKey()). Input that cannot be encoded, and
+ * arguments that cannot be used, never match.
+ */
+function sameInput(stored: JsonValue | undefined, call: ToolCall): boolean {
+  const own = call.hasMalformedArguments() ? canonicalKey({}) : call.argumentsKey();
+  try {
+    return stored !== undefined && own !== null && canonicalKey(stored) === own;
   } catch {
     return false;
   }
@@ -426,6 +658,8 @@ function mapAssistantMessage(
   items: JsonObject[],
   sources: readonly ToolCall[],
   standIns: Map<JsonObject, ToolCall>,
+  originals: readonly ToolCall[],
+  claimed: ReadonlySet<string>,
 ): void {
   // The call each of the message's calls stands for, as given (before an
   // answered call's unusable arguments were replaced by none).
@@ -442,27 +676,59 @@ function mapAssistantMessage(
     const stored = replayContentBlocks(replay);
     refuseAmbiguousStoredContent(stored);
     refuseRoleKeys(stored);
-    const content: JsonValue[] = stored.map((block) => {
+    // Stored tool_use blocks whose input could not be used, each with the
+    // block as stored: such a block holds only the call it is the identical
+    // record of.
+    const unusable = new Map<JsonValue, JsonObject>();
+    const content: JsonValue[] = stored.map(withoutOwnMark).map((block) => {
       const sent = replayableToolUse(block);
-      if (sent !== block && isJsonObject(sent) && isJsonObject(block)) standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
+      if (sent !== block && isJsonObject(sent) && isJsonObject(block)) {
+        standIns.set(sent, new ToolCall('', typeof block.name === 'string' ? block.name : '', ToolCall.storableArguments(block.input)));
+        unusable.set(sent, block);
+      }
+      // Made from the stored turn: its tool output's line is written once per
+      // turn, however often the turn is sent.
+      if (isJsonObject(sent)) replayedFrom(sent, message);
       return sent;
     });
     // The blocks are replayed as stored, but they need not hold the turn's
     // tool calls: parse-response stores them without tool_use, and blocks
     // ahead of a fallback block are not replayed. Every call not already a
     // replayed tool_use is appended after the stored blocks, so the next
-    // tool_result has its tool_use (G-416).
+    // tool_result has its tool_use.
     // A replayed tool_use holds a call only when it IS that call: the same id,
-    // the same name and the same canonical input, so a stored block never
-    // stands in for a different call. Each block holds one call at most. A
-    // block that shares an id with a call but is not that call holds nothing:
-    // the call is appended, and the duplicate check then decides whether the
-    // request can be sent.
+    // the same name and the same canonical input, so a stored block
+    // never stands in for a different call. Each block holds one call at
+    // most. A block that shares an id with a call but is not that call holds
+    // nothing: the call is appended, under a wire id of its own (see
+    // withWireIds()). Arguments that cannot be used are no arguments: a call
+    // whose arguments could not be used is held only by the provider's
+    // identical record of it (its id, its tool name and the very same raw
+    // input; see isIdenticalRecord()), and a block whose input could not be
+    // used holds no other call. An appended call whose arguments cannot be
+    // used is refused when a stored block anywhere in the request claims its
+    // id (no record of it vouches for it; nor can a stored list holding a
+    // value that is not an object, see
+    // refuseUnreadableStoredContentBesideUnusableCalls()); otherwise it is
+    // sent with {}, as
+    // with no stored content, and only once answered (see
+    // refuseUnansweredStandIns()).
     const unclaimed = content.filter(isJsonObject).filter((entry) => entry.type === 'tool_use');
     for (const [at, toolCall] of message.toolCalls.entries()) {
-      const input = toolCall.parsedArguments();
-      const found = unclaimed.findIndex((block) => block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, input));
+      const input = toolCall[requestArguments]();
+      const source = sources[at];
+      const malformed = source?.hasMalformedArguments() === true;
+      const found = unclaimed.findIndex((block) => {
+        const record = unusable.get(block);
+        if (malformed || record !== undefined) return malformed && record !== undefined && isIdenticalRecord(record, source!);
+        return block.id === toolCall.id && block.name === toolCall.name && sameInput(block.input, toolCall);
+      });
       if (found !== -1) { standIn(unclaimed.splice(found, 1)[0]!, at); continue; }
+      if (source !== undefined && source.hasMalformedArguments() && claimed.has(originals[at]?.id ?? source.id)) {
+        // Reading the arguments throws the precise refusal.
+        source.parsedArguments();
+        throw PrismError.malformedToolCallArguments(source.name);
+      }
       const block: JsonObject = { type: 'tool_use', id: toolCall.id, name: toolCall.name, input };
       standIn(block, at);
       content.push(block);
@@ -485,7 +751,7 @@ function mapAssistantMessage(
     refuseAmbiguousStoredContent(thinking.filter(isJsonObject));
     refuseRoleKeys(thinking.filter(isJsonObject));
     // One at a time: spreading stored blocks (any number) into one call throws past ~150k.
-    for (const block of thinking) content.push(block);
+    for (const block of thinking) content.push(withoutOwnMark(block));
   } else if (typeof thinking === 'string' && typeof signature === 'string') {
     content.push({ type: 'thinking', thinking, signature });
   }
@@ -506,7 +772,7 @@ function mapAssistantMessage(
       name: toolCall.name,
       // An OBJECT, not a JSON string. The Responses API takes a document nested
       // inside a document; Anthropic takes the arguments themselves.
-      input: toolCall.parsedArguments(),
+      input: anthropicInput(toolCall),
     };
     standIn(block, at);
     content.push(block);
@@ -568,4 +834,26 @@ function stringifyToolOutput(result: ToolResultValue): string {
 
 function describeMessage(message: unknown): string {
   return isJsonObject(message) && typeof message.type === 'string' ? message.type : typeof message;
+}
+
+/**
+ * A replayed block without the `cache_control` it was stored with. A replayed
+ * reply is the provider's content: its own marks never carry the host's
+ * caching intent, so they go before the caller's `cacheType` is placed. ONLY
+ * that key goes; every other field, a thinking block's signature among them,
+ * stays as stored, key order included, as Anthropic refuses altered thinking.
+ *
+ * A block that answers a call (see answersACall()) keeps
+ * it here: its own mark is tool output, stripped and reported with the rest.
+ */
+function withoutOwnMark<T extends JsonValue>(block: T): T {
+  if (!isJsonObject(block) || !Object.prototype.hasOwnProperty.call(block, 'cache_control')) return block;
+  if (answersACall(block)) return block;
+  const copy: JsonObject = {};
+  for (const [key, value] of Object.entries(block)) {
+    // Defined, not assigned: a key named `__proto__` stays a key.
+    if (key !== 'cache_control') Object.defineProperty(copy, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+
+  return copy as T;
 }

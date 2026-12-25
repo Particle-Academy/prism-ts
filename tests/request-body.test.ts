@@ -7,6 +7,8 @@ import {
   Tool,
   ToolCall,
   ToolChoice,
+  ToolResult,
+  ToolResultMessage,
   UserMessage,
   buildRequestBody,
   canonicalJson,
@@ -141,6 +143,7 @@ describe('buildRequestBody', () => {
     const messages = [
       new UserMessage('Weather in Paris?'),
       new AssistantMessage('', [new ToolCall('fc_1', 'weather', { city: 'Paris' }, 'call_1')]),
+      new ToolResultMessage([new ToolResult('fc_1', 'weather', { city: 'Paris' }, 'Sunny', 'call_1')]),
     ];
 
     expect(body((p) => p.withMessages(messages))).toContain(

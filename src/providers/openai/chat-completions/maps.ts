@@ -1,5 +1,4 @@
 import type { JsonObject, JsonValue } from '../../../json.js';
-import { canonicalJson } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import { FinishReason, ToolChoice } from '../../../enums.js';
 import { isTruthyByReferenceRules } from '../../../internal/filters.js';
@@ -8,6 +7,7 @@ import type { Image } from '../../../value-objects/media/image.js';
 import type { AssistantMessage, Message, SystemMessage, UserMessage } from '../../../value-objects/messages/index.js';
 import { buildIdKeyedMessages } from '../../../value-objects/messages/id-keyed-request.js';
 import { dataUri } from '../../support/media.js';
+import { requestArgumentsText } from '../../../value-objects/tool-call.js';
 
 /**
  * The OpenAI chat-completions mapping, ported from the reference's
@@ -103,7 +103,7 @@ function mapAssistantMessage(message: AssistantMessage): JsonObject {
     body.tool_calls = message.toolCalls.map((call) => ({
       id: call.id,
       type: 'function',
-      function: { name: call.name, arguments: canonicalJson(call.parsedArguments()) },
+      function: { name: call.name, arguments: call[requestArgumentsText]() },
     }));
   }
 

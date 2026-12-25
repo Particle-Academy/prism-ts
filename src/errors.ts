@@ -10,6 +10,12 @@
 
 import type { StreamFailureUsage } from './value-objects/stream-failure-usage.js';
 
+/**
+ * The code for a provider tool option naming a key the tool itself sets, as
+ * particle-academy/prism names it; one constant, so it follows the reference.
+ */
+export const RESERVED_PROVIDER_TOOL_OPTION = 'reserved_provider_tool_option';
+
 export type UrlRefusalCode =
   | 'scheme_not_allowed'
   | 'private_address_refused'
@@ -35,10 +41,16 @@ export type PrismErrorCode =
   | 'malformed_tool_call_arguments'
   /** Two tool calls or two tool results in one request would be sent with the same id. */
   | 'duplicate_tool_call_id'
+  /** The request declares provider tools, and the provider's request has no place for them. */
+  | 'provider_tools_unsupported'
+  /** A provider tool's options set a key the tool itself sets (`type`, and `name` on Anthropic). */
+  | typeof RESERVED_PROVIDER_TOOL_OPTION
   /** A tool result does not name exactly one tool call of the request. */
   | 'unresolved_tool_result'
   /** A tool call's or tool result's id, or result id, is not a string (a result id may also be null), or is empty where an id is required. */
   | 'invalid_tool_call_id'
+  /** A tool's output refers to itself, nests deeper than 480 levels, or would expand through shared values past what can be sent. */
+  | 'invalid_tool_output'
   /** A message's additional attributes set a field the request's structure rests on (role, content, tool-call fields). */
   | 'reserved_message_attribute'
   /** Replayed stored provider content could be read as something other than what was checked (a key shadowing another, a type that is not one plain lower-case name, or a block that does not belong where it is). */
@@ -59,6 +71,8 @@ export type PrismErrorCode =
   | 'cache_breakpoint_conflict'
   /** The response finished on tool calls; the tool-execution loop is not ported. */
   | 'tool_loop_not_supported'
+  /** A tool call's arguments hold an integer this language cannot carry exactly; the call is never handed on with a changed number. */
+  | 'unsafe_integer'
   /** A value handed to the canonical encoder cannot survive a JSON round trip. */
   | 'canonical_json_unencodable'
   /** A structured request reached `toRequest()` with no schema set. */
@@ -100,6 +114,9 @@ export class PrismError extends Error {
   readonly httpStatus: number | null;
 
   readonly responseBody: string | null;
+
+  /** The tool a tool call failure is about, for logs; never in the message. */
+  toolName: string | null = null;
 
   constructor(code: PrismErrorCode, message: string, options: PrismErrorOptions = {}) {
     super(message, 'cause' in options ? { cause: options.cause } : undefined);
@@ -243,12 +260,16 @@ export class PrismError extends Error {
     return new PrismError('unsupported_provider_action', `${action} is not supported by ${provider}.`);
   }
 
+  /**
+   * Unusable tool call arguments. The text is fixed and names no tool, byte for
+   * byte the same in every language: a tool name is chosen by the model, and
+   * this text can reach it. The name is kept on `toolName` for logs.
+   */
   static malformedToolCallArguments(toolName: string, cause?: unknown): PrismError {
-    return new PrismError(
-      'malformed_tool_call_arguments',
-      `Tool call arguments for tool ${toolName} are not valid JSON.`,
-      { cause },
-    );
+    const error = new PrismError('malformed_tool_call_arguments', 'The arguments of this tool call are not valid JSON.', { cause });
+    error.toolName = toolName;
+
+    return error;
   }
 
   static toolCallArgumentsNotAnObject(toolName: string): PrismError {
@@ -256,6 +277,23 @@ export class PrismError extends Error {
       'malformed_tool_call_arguments',
       `Tool call arguments for tool ${toolName} are not a JSON object.`,
     );
+  }
+
+  /**
+   * The request declares provider tools, and `provider` (or its API format)
+   * has no mapping for them. Refused before anything is sent, rather than
+   * sent without them. The text is particle-academy/prism's.
+   */
+  static providerToolsUnsupported(provider: string): PrismError {
+    return new PrismError('provider_tools_unsupported', `${provider} has no mapping for provider tools, so the request was not sent.`);
+  }
+
+  /**
+   * A provider tool option names `key`, which the tool itself sets: spread
+   * after it, the option would replace it. The text is particle-academy/prism's.
+   */
+  static reservedProviderToolOption(key: string): PrismError {
+    return new PrismError(RESERVED_PROVIDER_TOOL_OPTION, `A provider tool option may not set \`${key}\`; set it on the provider tool itself.`);
   }
 
   static duplicateToolCallId(): PrismError {
@@ -277,6 +315,26 @@ export class PrismError extends Error {
       'invalid_tool_call_id',
       'A tool call or tool result in this request has an id that is not a string, or is empty where an id is required, so it could not be paired.',
     );
+  }
+
+  static invalidToolOutput(maxDepth: number): PrismError {
+    // PHP's message, for the cases it refuses (ToolOutputMarks::strip()).
+    return new PrismError('invalid_tool_output', `Prism: tool output nests deeper than ${maxDepth} levels, or refers to itself, so it cannot be sent.`);
+  }
+
+  static toolOutputTooLarge(maxValues: number): PrismError {
+    // PHP's message (ToolOutputMarks::counted()).
+    return new PrismError('invalid_tool_output', `Prism: tool output would be more than ${maxValues} JSON values, so it cannot be sent.`);
+  }
+
+  static toolOutputLengthInvalid(): PrismError {
+    // No PHP counterpart: only a JavaScript proxy can claim such a length.
+    return new PrismError('invalid_tool_output', 'Prism: tool output holds a list whose length is not a whole number from 0 to 4294967295, so it cannot be sent.');
+  }
+
+  static toolOutputNotFinite(): PrismError {
+    // PHP's message (ToolOutputMarks::jsonNode()).
+    return new PrismError('invalid_tool_output', 'Prism: tool output holds INF or NAN, which JSON cannot send.');
   }
 
   static reservedMessageAttribute(): PrismError {
@@ -321,6 +379,13 @@ export class PrismError extends Error {
     return new PrismError(
       'tool_loop_not_supported',
       'The response finished on tool calls. This port maps requests and parses text responses; it does not run the tool-execution loop.',
+    );
+  }
+
+  static unsafeInteger(toolName: string): PrismError {
+    return new PrismError(
+      'unsafe_integer',
+      `The arguments of the tool call "${toolName}" hold an integer that cannot be carried exactly here; the call is refused rather than handed on with a changed number.`,
     );
   }
 

@@ -121,10 +121,12 @@ describe('Mistral and Chat Completions check the pairing on the messages built',
   const conversation: Message[] = [
     new UserMessage('q'),
     new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
-    new UserMessage('between'),
+    // Between the call and its answer: a message that ends no turn (a user
+    // message would make the answer late).
+    new AssistantMessage('between', []),
     new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer')]),
   ];
-  const between = (message: Message): boolean => message.type === 'user' && message.text() === 'between';
+  const between = (message: Message): boolean => message.type === 'assistant' && message.content === 'between';
   const refused = (build: () => unknown): string | null => {
     try {
       build();
@@ -167,7 +169,7 @@ describe('Mistral and Chat Completions check the pairing on the messages built',
 
   it('compares ids as the request serialises them: equal objects are one id, so the call is answered', () => {
     const built = buildIdKeyedMessages(conversation, [], map((message) => {
-      if (message.type === 'assistant') return [{ role: 'assistant', tool_calls: [{ id: { k: 1 }, type: 'function', function: { name: 'f', arguments: '{}' } }] }];
+      if (message.type === 'assistant' && !between(message)) return [{ role: 'assistant', tool_calls: [{ id: { k: 1 }, type: 'function', function: { name: 'f', arguments: '{}' } }] }];
       if (message.type === 'tool_result') return [{ role: 'tool', tool_call_id: { k: 1 }, content: 'answer' }];
       return null;
     }));
@@ -177,7 +179,7 @@ describe('Mistral and Chat Completions check the pairing on the messages built',
 
   it('compares ids as the request serialises them: null and NaN are one id, so two calls carrying them are ambiguous', () => {
     expect(refused(() => buildIdKeyedMessages(conversation, [], map((message) => {
-      if (message.type === 'assistant') {
+      if (message.type === 'assistant' && !between(message)) {
         return [{ role: 'assistant', tool_calls: [
           { id: null, type: 'function', function: { name: 'f', arguments: '{}' } },
           { id: Number.NaN, type: 'function', function: { name: 'g', arguments: '{"q":1}' } },
@@ -189,7 +191,7 @@ describe('Mistral and Chat Completions check the pairing on the messages built',
   });
 
   it('refuses when the built assistant message holds the id twice', () => {
-    expect(refused(() => buildIdKeyedMessages(conversation, [], map((message) => (message.type === 'assistant'
+    expect(refused(() => buildIdKeyedMessages(conversation, [], map((message) => (message.type === 'assistant' && !between(message)
       ? [{ role: 'assistant', tool_calls: [...message.toolCalls, message.toolCalls[0]!].map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: '{}' } })) }]
       : null))))).toBe('malformed_tool_call_arguments');
   });

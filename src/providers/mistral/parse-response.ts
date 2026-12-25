@@ -1,3 +1,4 @@
+import { refuseRepeatedReceivedIds } from '../../value-objects/messages/tool-call-ids.js';
 import type { JsonObject } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
@@ -12,6 +13,7 @@ import type { ProviderRateLimit } from '../../value-objects/provider-rate-limit.
 import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { mapFinishReason } from './maps/finish-reason-map.js';
+import { resolveMistralToolCallId } from '../../internal/tool-call-id.js';
 
 export interface ParseTextResponseOptions {
   rateLimits?: readonly ProviderRateLimit[];
@@ -37,6 +39,10 @@ export function parseTextResponse(
 ): TextResponse {
   const data = validateResponse(rawBody);
   const finishReason = mapFinishReason(data);
+
+  // Calls the model sent under one id are refused before anything else is
+  // said about them, the tool loop this port does not run included.
+  refuseRepeatedReceivedIds(mapToolCalls(firstChoiceMessage(data)));
 
   if (finishReason === FinishReason.ToolCalls) {
     throw PrismError.toolLoopNotSupported();
@@ -171,12 +177,14 @@ function mapToolCalls(message: JsonObject): ToolCall[] {
       const fn = readObject(call.function) ?? {};
 
       return new ToolCall(
-        readString(call.id, ''),
+        // A call the provider sent no id for gets a fresh one, in Mistral's form.
+        resolveMistralToolCallId(readString(call.id, '')),
         readString(fn.name, ''),
         // A JSON STRING on the wire, like OpenAI's chat completions and unlike
         // Anthropic's decoded object. Kept as the string; `parsedArguments()`
-        // is the one place it is decoded.
-        fn.arguments === undefined ? '{}' : ToolCall.storableArguments(fn.arguments),
+        // is the one place it is decoded. A call with no arguments field has
+        // no usable arguments.
+        ToolCall.storableArguments(fn.arguments),
         null,
       );
     });
