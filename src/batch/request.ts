@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from '../json.js';
 import type { TextRequest } from '../text/request.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 interface BaseOptions {
   providerKey: string;
@@ -16,7 +17,7 @@ abstract class BatchRequestBase {
 
   constructor(options: BaseOptions) {
     this.#providerKey = options.providerKey;
-    this.#clientOptions = options.clientOptions ?? {};
+    this.#clientOptions = checkedClientOptions(options.clientOptions ?? {});
     this.#providerOptions = { ...(options.providerOptions ?? {}) };
   }
 

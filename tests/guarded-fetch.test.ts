@@ -159,8 +159,8 @@ describe('the opt-in guarded media fetch', () => {
 
   it('redacts URL secrets when an admitted fetch fails', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 403 })));
-    await expect(Image.fromUrl('https://alice:password@public.test/x?token=SECRET').fetchPublic({ resolver: publicResolver }))
-      .rejects.toThrow('https://public.test/x?[redacted] responded 403');
+    const error = await Image.fromUrl('https://alice:password@public.test/x?token=SECRET').fetchPublic({ resolver: publicResolver }).catch((thrown: unknown) => thrown);
+    expect((error as Error).message).toBe('Could not fetch the media payload: the server responded 403.');
   });
 
   it('retains the existing no-URL error and PrismError catch compatibility', async () => {

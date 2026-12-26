@@ -55,9 +55,8 @@ describe('media', () => {
     try {
       const media = Image.fromUrl('https://alice:hunter2@files.example.test/a/cat.png?token=SECRET123');
 
-      await expect(media.fetch()).rejects.toThrowError(
-        /https:\/\/files\.example\.test\/a\/cat\.png\?\[redacted\] responded 403/,
-      );
+      const error = await media.fetch().catch((thrown: unknown) => thrown);
+      expect((error as Error).message).toBe('Could not fetch the media payload: the server responded 403.');
 
       await expect(media.fetch()).rejects.not.toThrowError(/hunter2|SECRET123|alice/);
     } finally {

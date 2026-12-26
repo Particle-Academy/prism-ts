@@ -1,6 +1,6 @@
 import type { JsonObject } from '../../../json.js';
+import { sentToolName } from '../../../internal/tool-name.js';
 import type { Tool } from '../../../tool.js';
-import { cacheControlOf } from '../cache-control.js';
 
 /**
  * Map tools onto Anthropic's `tools` array.
@@ -13,16 +13,10 @@ import { cacheControlOf } from '../cache-control.js';
  * which tool it picks.
  */
 export function mapTools(tools: readonly Tool[]): JsonObject[] {
-  return tools.map((tool) => {
-    const control = cacheControlOf(tool);
-
-    return {
-      name: tool.name(),
-      description: tool.description(),
-      input_schema: tool.parametersAsSchema(),
-      // A tool's `cacheType` (and `cacheTtl`), where the reference puts it.
-      ...(control === null ? {} : { cache_control: control }),
-      ...(tool.providerOptions('strict') ? { strict: true } : {}),
-    };
-  });
+  return tools.map((tool) => ({
+    name: sentToolName(tool.name()),
+    description: tool.description(),
+    input_schema: tool.parametersAsSchema(),
+    ...(tool.providerOptions('strict') ? { strict: true } : {}),
+  }));
 }

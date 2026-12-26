@@ -1,0 +1,110 @@
+{
+ "note": "Tool call arguments as a model writes them, and what the tool is given. refused: no tool receives anything. value: the number n as an exact decimal, whatever spelling a language writes it in.",
+ "rows": [
+  {
+   "name": "2^53 + 1",
+   "arguments": "{\"n\":9007199254740993}",
+   "refused": true
+  },
+  {
+   "name": "-(2^53 + 1)",
+   "arguments": "{\"n\":-9007199254740993}",
+   "refused": true
+  },
+  {
+   "name": "2^53 + 1 written with a point",
+   "arguments": "{\"n\":9007199254740993.0}",
+   "refused": true
+  },
+  {
+   "name": "2^53 + 1 inside a list and an object",
+   "arguments": "{\"a\":[1,{\"n\":9007199254740993}]}",
+   "refused": true
+  },
+  {
+   "name": "2^63",
+   "arguments": "{\"n\":9223372036854775808}",
+   "refused": true
+  },
+  {
+   "name": "-(2^63)",
+   "arguments": "{\"n\":-9223372036854775808}",
+   "refused": true
+  },
+  {
+   "name": "1e23",
+   "arguments": "{\"n\":1e23}",
+   "refused": true
+  },
+  {
+   "name": "-1e23",
+   "arguments": "{\"n\":-1e23}",
+   "refused": true
+  },
+  {
+   "name": "1e300",
+   "arguments": "{\"n\":1e300}",
+   "refused": true
+  },
+  {
+   "name": "1.5e300",
+   "arguments": "{\"n\":1.5e300}",
+   "refused": true
+  },
+  {
+   "name": "2^53 - 1",
+   "arguments": "{\"n\":9007199254740991}",
+   "value": "9007199254740991"
+  },
+  {
+   "name": "-(2^53 - 1)",
+   "arguments": "{\"n\":-9007199254740991}",
+   "value": "-9007199254740991"
+  },
+  {
+   "name": "2^53",
+   "arguments": "{\"n\":9007199254740992}",
+   "value": "9007199254740992"
+  },
+  {
+   "name": "-(2^53)",
+   "arguments": "{\"n\":-9007199254740992}",
+   "value": "-9007199254740992"
+  },
+  {
+   "name": "1e20",
+   "arguments": "{\"n\":1e20}",
+   "value": "100000000000000000000"
+  },
+  {
+   "name": "-1e20",
+   "arguments": "{\"n\":-1e20}",
+   "value": "-100000000000000000000"
+  },
+  {
+   "name": "1e20 in digits",
+   "arguments": "{\"n\":100000000000000000000}",
+   "value": "100000000000000000000"
+  },
+  {
+   "name": "1e21",
+   "arguments": "{\"n\":1e21}",
+   "value": "1000000000000000000000"
+  },
+  {
+   "name": "-0",
+   "arguments": "{\"n\":-0}",
+   "value": "0"
+  },
+  {
+   "name": "a decimal number",
+   "arguments": "{\"n\":0.1}",
+   "value": "0.1"
+  },
+  {
+   "name": "the digits of 2^53 + 1 in a string",
+   "arguments": "{\"n\":\"9007199254740993\"}",
+   "value": "\"9007199254740993\""
+  }
+ ]
+}

@@ -88,6 +88,14 @@ required (and nullable if needed), or turn strict off. Anthropic retains declare
 optional fields. Nested schemas remain exactly as declared: callers must make
 those schemas valid for their provider. Mistral's mapping is unchanged.
 
+A tool's name must name a tool: a string with at least one character outside
+the invisible set (whitespace, the zero-width characters and U+FEFF). A name
+that is not a string, is empty, or is made only of invisible characters raises
+`PrismError` with code `invalid_tool_name`: from `Tool.as()` and `withTools()`,
+and again when the request body is built, so a request built directly with its
+tools is refused the same way, before HTTP. A name with a visible character is
+kept and sent exactly as given; it is not trimmed.
+
 Structured responses retain `structured`, `steps`, `raw`, and the tool carrier
 arrays when serialized with `toObject()`. Each exported `StructuredStep` also
 retains its completed `messages` and per-step parsed value. Preserve that
@@ -95,6 +103,15 @@ conversation state when continuing a conversation. Anthropic uses native schema
 output by default: `text` is empty while the original JSON remains in the
 assistant message. Explicit structured tool mode is currently refused with
 `unsupported_provider_action` before HTTP; it does not run tools.
+
+Prism never runs a tool because of an approval answer. `toolApprovalResponses`
+is stored with the message but never sent to the provider, and gives no error.
+Answer the call with a tool result instead: the tool's output after a yes, or a
+text that says it was declined. One case is read: a call with a stored yes
+(`approved: true` for the `approval_id` of the request that names the call in
+`tool_call_id`), no result, and a later user or assistant message. It is usually sent
+with the result "Tool call has no stored result, it may have run". Store the
+real result, and that is sent instead.
 
 ## Install
 
@@ -232,87 +249,6 @@ letters, digits, hyphens and dots, or an IPv6 address in brackets: a percent
 escape, a backslash, an underscore, an IPv6 zone id, an invisible character or a
 non-ASCII character is still refused.
 
-### Prompt caching
-
-Caching is declared on the request; what reaches the wire is each provider's
-business.
-
-```ts
-import { CacheStability, Prism, SystemMessage, UserMessage } from '@particle-academy/prism';
-
-// Anthropic: explicit marks, in the reference's option names.
-const manual = new SystemMessage(handbook).withProviderOptions({ cacheType: 'ephemeral', cacheTtl: '1h' });
-const tool = myTool.withProviderOptions({ cacheType: 'ephemeral' });
-const newest = latest.copyWithProviderOptions({ cacheType: 'ephemeral' }); // a copy: `latest` stays unmarked
-
-await Prism.text()
-  .using('anthropic', 'claude-opus-5-5')
-  .withSystemPrompts([manual, new SystemMessage(volatileContext)])
-  .withMessages([...history, newest])
-  .withProviderOptions({ cache_control: { type: 'ephemeral' } }) // the top-level automatic mark
-  .asText();
-
-// Portable: say what is stable, and Anthropic places one breakpoint itself.
-history[0].withCacheHint(CacheStability.Stable, '1h');
-```
-
-On Anthropic:
-
-- System prompts go as one text block each once any of them carries a mark
-  (`cacheType`, or a derived one from `withCacheHint`); otherwise they go as
-  the joined string they always did.
-- A message's mark goes on its final block that can carry one (never a
-  thinking block); a tool result message's on its last result. A tool's goes
-  on the tool. `tool_result_cache_type` marks the last tool result.
-- `withCacheHint()` derives ONE mark: on the last stable message (and,
-  separately, the last stable system prompt) before the first volatile one,
-  unless that block already carries a mark. A hint TTL over five minutes is
-  sent as `1h`; five minutes or less as the default.
-- Every mark in the request built is counted, stored content included.
-  Anthropic allows four, and longer TTLs must come first (tools, system,
-  messages, then the automatic mark). The automatic mark, then derived marks,
-  are dropped to fit; the caller's own marks never are. A request whose own
-  marks cannot all be sent is refused with `cache_breakpoint_conflict` before
-  anything is sent.
-- Tool output is data. A `cache_control` inside a tool-result block
-  (`tool_result`, or a server or MCP tool's `*_tool_result` in replayed stored
-  content) is stripped before the wire, never counted against the four and
-  never a refusal; the caller's stored content is not modified. A mark on the
-  tool-result block itself is kept only when you placed it (`cacheType` on a
-  tool result message, or `tool_result_cache_type`). A local tool's output is
-  sent as text, so a mark in it is never one.
-- Every mark dropped or stripped is reported before the request is sent: to
-  the provider's `onCacheMarksDropped` hook when set (one entry per mark),
-  else as process warnings with code `PRISM_CACHE_MARK_DROPPED`, one per
-  origin, location and reason with a `count`. Each names the origin
-  (`automatic`, `derived` or `tool_output`), the location
-  (`messages.1.content.1`; a stripped tool-output mark is named at its
-  tool-result block) and the reason.
-
-```ts
-Prism.text().using('anthropic', 'claude-sonnet-5-5', {
-  onCacheMarksDropped: (dropped) => metrics.count('cache_marks_dropped', dropped.length),
-});
-```
-- A mark Anthropic would refuse (anything but `{type: 'ephemeral'}` with an
-  optional `ttl` of `5m` or `1h`) is refused with `invalid_cache_control`.
-
-A system message may also go in the message list, where the provider takes
-one. Ask first: `provider.acceptsSystemMessagesInConversation(model)` (true on
-OpenAI and Mistral; on Anthropic, only on models that take a mid-conversation
-system message; false for any other provider). On Anthropic it must follow a
-user message and be last or be followed by an assistant message, so per-turn
-context goes AFTER the newest user message; anything else is refused with
-`misplaced_system_message`. It carries no cache mark, and `clearAt:
-'next_user_message'` sends it for one turn (its beta header is added for you).
-
-OpenAI takes `prompt_cache_key` (1 to 64 characters) and
-`prompt_cache_retention` (`in_memory` or `24h`) as provider options, Mistral
-takes `prompt_cache_key`; anything else is refused with
-`invalid_provider_option` before anything is sent. A cache key is a routing
-hint shared by every request that uses it, so never put a secret or a user
-identifier in one.
-
 ### OpenAI-compatible providers
 
 `configureProviders()` registers named OpenAI-compatible servers (vLLM, LM
@@ -358,6 +294,17 @@ Refusals are thrown as `Error` / `TypeError` with messages containing
 driver`, `not a valid provider url` or `not a valid api format`. No message
 contains the url, a key or a header value.
 
+Some servers number the tool calls of each reply from the start again, so a
+later reply carries a call id that an earlier one already used. Such a reply is
+accepted, on Chat Completions and Mistral, when every earlier call with that id
+has a result of its own. While one waits, or it is not clear which call a result
+belongs to, it is refused with `duplicate_tool_call_id` and your app gets no
+call. A stored conversation is sent with its ids as they are. A request can then hold
+one id twice, and your server has to accept that. Known case: SGLang v0.5.2
+with the Kimi parser, in streams
+([source](https://github.com/sgl-project/sglang/blob/v0.5.2/python/sglang/srt/entrypoints/openai/serving_chat.py));
+v0.5.3 counts on from the history.
+
 The chat-completions format follows the reference's request bodies exactly. A
 reply that finishes on tool calls is refused with `tool_loop_not_supported`
 (the tool never runs), a model refusal is a `provider_response_error`, and a
@@ -380,7 +327,8 @@ total deadline**, including its body. A stream has a **30-second connection and
 header deadline**, followed by Prism's **60-second idle limit per pending body
 read**. It has no overall stream lifetime deadline. Request client options
 `timeout` and `read_timeout` override those respective limits; zero disables
-that limit. `signal` accepts caller cancellation through headers and body.
+that limit. `signal` accepts caller cancellation through headers and body. Any
+other client option is refused with `unsupported_client_option`.
 Injected transports own their timeout and cancellation behavior.
 
 `fetchPublic({ timeout, signal })` applies its total budget across address
@@ -434,15 +382,16 @@ claim than three suites that each went green alone.
 ```sh
 git clone https://github.com/Particle-Academy/prism-parity .parity
 npm install ./.parity/loaders/ts
-npm run conformance                       # every suite
+npm run conformance                       # every suite this runner covers
 node conformance/runner.mjs --suite openai-text-request
 node conformance/runner.mjs --probe omit-null-keys
 ```
 
-Two rows diverge from the reference on purpose, and the corpus says which and
-why: `trq-0021` and `trq-0022`, where the reference drops a prompt of `""` or
-`"0"` and this port sends it. Read the corpus for the rest — restating its rules
-here would only give them somewhere to drift.
+The corpus this release pins skips three rows for PHP because of falsy prompts:
+`trq-0021` (`""`), `trq-0022` and `err-0003` (both `"0"`). PHP still drops a
+prompt of `""`, and this port sends it. PHP has treated `"0"` as this port does
+since 0.115.0. Read the corpus for the rest — restating its rules here would
+only give them somewhere to drift.
 
 ### Probes
 

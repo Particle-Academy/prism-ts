@@ -1,6 +1,7 @@
 import type { JsonObject, JsonValue } from '../json.js';
-import { canonicalJson, isJsonObject } from '../json.js';
+import { canonicalJson, hasRepeatedKey, isJsonObject } from '../json.js';
 import { PrismError } from '../errors.js';
+import { textChangesANumber, valueChangedANumber } from '../internal/exact-numbers.js';
 
 /**
  * A tool call's arguments arrive either already decoded, or as the raw JSON
@@ -42,9 +43,11 @@ export class ToolCall {
   }
 
   /**
-   * The arguments as an object.
+   * The arguments as an object of the caller's own: a new copy on every call,
+   * so changing it changes neither the call nor what a request sends. What is
+   * checked is that copy.
    *
-   * An empty string and the string `'0'` both decode to `{}` — the reference
+   * An empty string and the string `'0'` both decode to `{}`: the reference
    * short-circuits on falsiness before it ever calls its JSON decoder, and both
    * of those are falsy there. A JSON `null` and an empty list also mean none
    * were given. Anything else that is not a map of named values is refused
@@ -52,8 +55,29 @@ export class ToolCall {
    * the model did not send.
    *
    * @throws PrismError code `malformed_tool_call_arguments`
+   * @throws PrismError code `unsafe_integer` when the text holds a whole
+   *   number JavaScript cannot hold and write back exactly
    */
   parsedArguments(): JsonObject {
+    const parsed = this.decodedArguments();
+    if (this.#textChangesANumber()) throw PrismError.unsafeInteger(this.name);
+
+    return parsed;
+  }
+
+  /** Whether these arguments, as received, hold a whole number that is not as it was written. @internal */
+  changedANumber(): boolean {
+    if (this.hasMalformedArguments()) return false;
+
+    return typeof this.arguments === 'string' ? this.#textChangesANumber() : valueChangedANumber(this.arguments);
+  }
+
+  #textChangesANumber(): boolean {
+    return typeof this.arguments === 'string' && textChangesANumber(this.arguments);
+  }
+
+  /** The arguments as parsedArguments() reads them, whatever numbers they hold: for a check, never for a tool. @internal */
+  decodedArguments(): JsonObject {
     if (this.arguments === '' || this.arguments === '0') {
       return {};
     }
@@ -75,7 +99,32 @@ export class ToolCall {
       throw PrismError.malformedToolCallArguments(this.name);
     }
 
-    return decoded;
+    // Decoded text is already new. A value held as an object is copied.
+    return typeof this.arguments === 'string' ? decoded : this.#copyOf(decoded);
+  }
+
+  /** A plain copy of arguments held as an object, converted once as a request encodes them, and checked as it is returned. */
+  #copyOf(held: JsonObject): JsonObject {
+    let copy: unknown;
+    try {
+      copy = JSON.parse(canonicalJson(held));
+    } catch {
+      throw PrismError.malformedToolCallArguments(this.name);
+    }
+    if (!isJsonObject(copy) || Object.keys(copy).some(isIntegerKey)) throw PrismError.toolCallArgumentsNotAnObject(this.name);
+    if (!canBeSentBack(copy)) throw PrismError.malformedToolCallArguments(this.name);
+
+    return copy;
+  }
+
+  /**
+   * The arguments as text, for a request that encodes them again into a field
+   * that carries text: text whose numbers that would change is sent as it is.
+   *
+   * @throws PrismError as parsedArguments() does
+   */
+  encodedArgumentsText(): string {
+    return this.#textChangesANumber() && !hasRepeatedKey(this.arguments as string) ? this.replayableArgumentsText() : canonicalJson(this.parsedArguments());
   }
 
   /**
@@ -89,7 +138,12 @@ export class ToolCall {
     if (value === null || value === undefined) return '';
     if (Array.isArray(value) && value.length === 0) return '[]';
 
-    return JSON.stringify([value]);
+    try {
+      return JSON.stringify([value]);
+    } catch {
+      // Nested too deep to encode.
+      return UNUSABLE_ARGUMENTS;
+    }
   }
 
   /**
@@ -107,9 +161,12 @@ export class ToolCall {
    * The arguments as text for a provider field that carries them as written:
    * the original text when it is valid JSON naming values, otherwise the same
    * value encoded, and `{}` for no arguments or unusable ones.
+   *
+   * @throws PrismError code `unsafe_integer` when encoding the value would
+   *   change a whole number the text spells
    */
   replayableArgumentsText(): string {
-    if (typeof this.arguments === 'string' && !this.hasMalformedArguments() && Object.keys(this.parsedArguments()).length > 0) {
+    if (typeof this.arguments === 'string' && !this.hasMalformedArguments() && Object.keys(this.decodedArguments()).length > 0) {
       try {
         JSON.parse(this.arguments);
 
@@ -125,7 +182,7 @@ export class ToolCall {
   /** Whether `parsedArguments()` would refuse these arguments. */
   hasMalformedArguments(): boolean {
     try {
-      this.parsedArguments();
+      this.decodedArguments();
 
       return false;
     } catch (error) {
@@ -151,15 +208,15 @@ export class ToolCall {
 
     try {
       decoded = JSON.parse(text);
-    } catch (error) {
+    } catch {
       // Some providers emit raw control characters inside string values, which
       // RFC 8259 requires to be escaped. Escape them in place — rather than
       // stripping them, which would corrupt intentional newlines and tabs — and
       // decode again.
       try {
         decoded = JSON.parse(escapeControlCharactersInStrings(text));
-      } catch (retryError) {
-        throw PrismError.malformedToolCallArguments(this.name, retryError ?? error);
+      } catch {
+        throw PrismError.malformedToolCallArguments(this.name);
       }
     }
 
@@ -177,7 +234,7 @@ export class ToolCall {
     return {
       id: this.id,
       name: this.name,
-      arguments: malformed ? UNUSABLE_ARGUMENTS_RECORD : this.arguments,
+      arguments: malformed ? UNUSABLE_ARGUMENTS : this.arguments,
       ...(malformed ? { arguments_malformed: true } : {}),
       result_id: this.resultId,
       reasoning_id: this.reasoningId,
@@ -187,7 +244,7 @@ export class ToolCall {
 
   static fromObject(object: JsonObject): ToolCall {
     // A record marked unusable stays unusable, whatever arguments it carries.
-    const args = object.arguments_malformed === true ? UNUSABLE_ARGUMENTS_RECORD : object.arguments;
+    const args = object.arguments_malformed === true ? UNUSABLE_ARGUMENTS : object.arguments;
 
     return new ToolCall(
       typeof object.id === 'string' ? object.id : '',
@@ -211,7 +268,7 @@ const MAX_ARGUMENT_DEPTH = 500;
  * What a record holds in place of unusable arguments: text that is refused if
  * the record is ever read back into a call.
  */
-const UNUSABLE_ARGUMENTS_RECORD = ']';
+export const UNUSABLE_ARGUMENTS = ']';
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /**
@@ -285,7 +342,7 @@ function isIntegerKey(key: string): boolean {
  * control character outside a string, or straight after a backslash, has no
  * value it can be repaired to.
  */
-function escapeControlCharactersInStrings(json: string): string {
+export function escapeControlCharactersInStrings(json: string): string {
   let result = '';
   let inString = false;
   let escaped = false;

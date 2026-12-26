@@ -2,6 +2,7 @@ import type { JsonObject } from '../json.js';
 import type { FinishReason } from '../enums.js';
 import type { Meta } from '../value-objects/meta.js';
 import type { Usage } from '../value-objects/usage.js';
+import { usageMissingMember } from '../value-objects/usage.js';
 
 /**
  * What the model wrote into the gap.
@@ -19,11 +20,17 @@ export class FimResponse {
     readonly raw: JsonObject | null = null,
   ) {}
 
+  /** True when the provider sent no usage, or left out a count it always sends: the counts are then not real. */
+  get usageMissing(): boolean {
+    return this.usage.usageMissing;
+  }
+
   toObject(): JsonObject {
     return {
       text: this.text,
       finish_reason: this.finishReason,
       usage: this.usage.toObject(),
+      ...usageMissingMember(this.usageMissing),
       meta: this.meta.toObject(),
     };
   }

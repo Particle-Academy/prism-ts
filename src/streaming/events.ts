@@ -191,13 +191,24 @@ export class ErrorEvent extends StreamEvent {
 }
 
 export class StreamEndEvent extends StreamEvent {
+  /**
+   * True when the provider should have reported usage and did not: usage is
+   * then unknown, not zero. Serialised as `usage_missing: true`, and only when
+   * true.
+   */
+  readonly usageMissing: boolean;
+
   constructor(
     readonly finishReason: FinishReason,
     readonly usage: Usage | null = null,
     id?: string,
     timestamp?: number,
+    usageMissing = false,
+    /** What the provider sent beside the text: `refusal`, the words of a refusal. Serialised as fields of the event. */
+    readonly additionalContent: JsonObject = {},
   ) {
     super(id, timestamp);
+    this.usageMissing = usageMissing === true;
   }
 
   type(): StreamEventType {
@@ -206,9 +217,11 @@ export class StreamEndEvent extends StreamEvent {
 
   toObject(): JsonObject {
     return {
+      ...this.additionalContent,
       ...this.base(),
       finish_reason: this.finishReason,
       usage: this.usage === null ? null : this.usage.toObject(),
+      ...(this.usageMissing ? { usage_missing: true } : {}),
     };
   }
 }

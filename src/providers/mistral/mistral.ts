@@ -1,3 +1,4 @@
+import { withWayOut } from '../../internal/open-call-hint.js';
 import { canonicalJson, isJsonObject } from '../../json.js';
 import type { JsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
@@ -13,8 +14,9 @@ import { structuredFromTextResponse } from '../../structured/from-text.js';
 import type { HttpBinaryTransport, HttpStreamTransport, HttpTransport } from '../../http/transport.js';
 import { fetchBinaryTransport, fetchStreamTransport, fetchTransport } from '../../http/transport.js';
 import type { StreamEvent } from '../../streaming/events.js';
-import { sseData } from '../../streaming/sse.js';
-import { ErrorEvent } from '../../streaming/events.js';
+import type { Message } from '../../value-objects/messages/index.js';
+import { sseDataWithDone } from '../../streaming/sse.js';
+import { chatFormatStream } from '../../streaming/chat-format.js';
 import { failureAwareSse } from '../../streaming/failure-usage.js';
 import type { TextRequest } from '../../text/request.js';
 import type { TextResponse } from '../../text/response.js';
@@ -23,9 +25,11 @@ import { buildRequestBody, buildStructuredBody } from './build-request-body.js';
 import { buildEmbeddingsBody, parseEmbeddingsResponse } from './embeddings.js';
 import { buildFimBody, parseFimResponse } from './fim.js';
 import { parseTextResponse } from './parse-response.js';
+import { readJson, replyBody } from '../../internal/exact-numbers.js';
 import { parseRateLimits } from './rate-limits.js';
 import { MistralStreamMapper } from './stream-events.js';
 import { buildTranscriptionForm, parseTranscriptionResponse } from '../openai/audio.js';
+import { headerKey } from '../../http/header-values.js';
 import { withoutTrailingSlashes } from '../../internal/url.js';
 import { configuredUrl, inheritsEnvironmentCredentials, scopedString } from '../../internal/provider-config.js';
 
@@ -60,11 +64,6 @@ export const DEFAULT_URL = 'https://api.mistral.ai/v1';
 export class Mistral extends Provider {
   override readonly providerName = 'Mistral';
 
-  /** A system message in the list is sent in place, on every model. */
-  override acceptsSystemMessagesInConversation(_model: string): boolean {
-    return true;
-  }
-
   readonly apiKey: string;
 
   readonly url: string;
@@ -88,7 +87,7 @@ export class Mistral extends Provider {
   }
 
   override async text(request: TextRequest): Promise<TextResponse> {
-    const response = await this.#post('chat/completions', canonicalJson(buildRequestBody(request)), request.clientOptions());
+    const response = await this.#post('chat/completions', canonicalJson(buildRequestBody(request)), request.clientOptions(), request.messages());
 
     return parseTextResponse(request, response.body, { rateLimits: parseRateLimits(response.headers) });
   }
@@ -99,6 +98,7 @@ export class Mistral extends Provider {
       'chat/completions',
       canonicalJson(buildStructuredBody(request)),
       request.clientOptions(),
+      request.messages(),
     );
 
     return structuredFromTextResponse(
@@ -186,27 +186,14 @@ export class Mistral extends Provider {
       }
 
       throw PrismError.providerResponseError(
-        describeHttpFailure(this.providerName, response.status, parsePayload(raw)),
+        withWayOut(describeHttpFailure(this.providerName, response.status, parsePayload(raw)), response.status, request.messages()),
         { httpStatus: response.status },
       );
     }
 
-    const mapper = new MistralStreamMapper();
+    const mapper = new MistralStreamMapper(request.messages());
 
-    for await (const payload of failureAwareSse(sseData(response.chunks), () => mapper.failureUsage())) {
-      if (payload instanceof ErrorEvent) { yield payload; continue; }
-      // Mistral closes with a literal `[DONE]`, which is not JSON. Parsing it
-      // yields null and the mapper would read an empty payload as a chunk.
-      if (payload === '[DONE]') {
-        return;
-      }
-
-      const parsed = parsePayload(payload);
-      if (parsed === null) { yield mapper.decodeFailure(); break; }
-      for (const event of mapper.map(parsed)) {
-        yield event;
-      }
-    }
+    yield* chatFormatStream(failureAwareSse(sseDataWithDone(response.chunks), () => mapper.failureUsage()), mapper);
   }
 
   /** A bearer token, like OpenAI and unlike Anthropic's `x-api-key`. */
@@ -216,9 +203,8 @@ export class Mistral extends Provider {
       Accept: 'application/json',
     };
 
-    if (this.apiKey !== '') {
-      headers.Authorization = `Bearer ${this.apiKey}`;
-    }
+    const apiKey = headerKey(this.apiKey, 'Mistral');
+    if (apiKey !== '') headers.Authorization = `Bearer ${apiKey}`;
 
     return headers;
   }
@@ -227,6 +213,7 @@ export class Mistral extends Provider {
     path: string,
     body: string,
     clientOptions: Readonly<Record<string, unknown>>,
+    messages: readonly Message[] = [],
   ): Promise<{ body: unknown; headers: Readonly<Record<string, string>> }> {
     const response = await this.#transport({
       url: `${this.url}/${path}`,
@@ -237,13 +224,13 @@ export class Mistral extends Provider {
     });
 
     if (response.status >= 400) {
-      throw PrismError.providerResponseError(describeHttpFailure(this.providerName, response.status, response.body), {
+      throw PrismError.providerResponseError(withWayOut(describeHttpFailure(this.providerName, response.status, response.body), response.status, messages), {
         httpStatus: response.status,
         responseBody: response.rawBody,
       });
     }
 
-    return { body: response.body, headers: response.headers };
+    return { body: replyBody(response), headers: response.headers };
   }
 }
 
@@ -270,7 +257,7 @@ function describeHttpFailure(provider: string, status: number, body: unknown): s
 
 function parsePayload(payload: string): JsonObject | null {
   try {
-    const parsed: unknown = JSON.parse(payload);
+    const parsed = readJson(payload);
 
     return isJsonObject(parsed) ? parsed : {};
   } catch {

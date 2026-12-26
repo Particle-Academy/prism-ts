@@ -28,12 +28,12 @@ jobs:
     steps:
       # This job only reads files, so it keeps no token in .git/config for the
       # fetched checker to find.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Fetch the third-party allowlist
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
           ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
@@ -109,8 +109,10 @@ jobs:
     needs: third-party
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -123,7 +125,9 @@ jobs:
     needs: third-party
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # The typecheck covers tests/ as well as src/, and the probe test imports
       # the loader — so the corpus has to be here. Excluding tests/ from the
@@ -139,14 +143,14 @@ jobs:
         run: node .github/scripts/parity-pin.mjs
 
       - name: Checkout prism-parity
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/prism-parity
           ref: ${{ steps.parity.outputs.sha }}
           path: .parity
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - run: npm ci
@@ -163,8 +167,10 @@ jobs:
     needs: third-party
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -175,21 +181,14 @@ jobs:
       # list cannot drift from the symbols actually used. The npm equivalent of
       # that failure is a tarball missing its build output, or carrying the test
       # suite and the conformance runner into a consumer's node_modules.
-      - name: The tarball carries dist and nothing it should not
+      #
+      # The list is written from the sources: a file that is on it and not packed
+      # fails, and so does any file that is packed and not on it. publish.yml asks
+      # the same again about what it is going to upload.
+      - name: The tarball carries the listed files and nothing else
         run: |
-          npm pack --dry-run --json > pack.json
-          node -e "
-            const files = JSON.parse(require('fs').readFileSync('pack.json','utf8'))[0].files.map(f => f.path);
-            const has = (p) => files.some(f => f.startsWith(p));
-            const problems = [];
-            if (!has('dist/')) problems.push('dist/ is missing — the package would ship no build output');
-            if (!files.includes('LICENSE')) problems.push('LICENSE is missing');
-            for (const unwanted of ['tests/', 'conformance/', '.parity/', 'src/']) {
-              if (has(unwanted)) problems.push(unwanted + ' should not ship to consumers');
-            }
-            if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
-            console.error('Tarball contents look right (' + files.length + ' files).');
-          "
+          npm pack --dry-run --ignore-scripts --json > "${RUNNER_TEMP}/pack.json"
+          node .github/scripts/package-files.mjs "${RUNNER_TEMP}/pack.json"
 
       # A dependency this package does not declare must not be reachable at
       # runtime. The slice has ZERO runtime dependencies on purpose.

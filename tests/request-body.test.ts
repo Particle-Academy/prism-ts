@@ -193,17 +193,18 @@ describe('toRequest', () => {
   });
 
   it('carries the remaining builder settings through untouched', () => {
+    const signal = new AbortController().signal;
     const request = Prism.text()
       .using('openai', 'gpt-4o')
       .withPrompt('hi')
       .usingTopK(40)
       .withMaxSteps(3)
-      .withClientOptions({ signal: null })
+      .withClientOptions({ timeout: 5, signal })
       .toRequest();
 
     expect(request.topK()).toBe(40);
     expect(request.maxSteps()).toBe(3);
-    expect(request.clientOptions()).toEqual({ signal: null });
+    expect(request.clientOptions()).toEqual({ timeout: 5, signal });
     expect(request.provider()).toBe('openai');
     expect(request.model()).toBe('gpt-4o');
   });

@@ -369,9 +369,13 @@ describe('the default transports', () => {
       expectRefused(await outcome(() => send(post(`${origin.base}/v1/messages`))), otherHost);
     });
 
-    it('keeps the policy when client options ask fetch to follow redirects', async () => {
+    it('refuses client options that ask fetch to follow redirects, sending nothing', async () => {
       redirectEverythingTo(307, otherHost);
-      expectRefused(await outcome(() => send(post(`${origin.base}/v1/messages`, { redirect: 'follow' }))), otherHost);
+      const error = await outcome(() => send(post(`${origin.base}/v1/messages`, { redirect: 'follow' })));
+
+      expect(otherHost.received).toEqual([]);
+      expect(origin.received).toEqual([]);
+      expect(error).toMatchObject({ code: 'unsupported_client_option' });
     });
 
     it('stops a same-origin redirect loop', async () => {

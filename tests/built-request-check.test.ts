@@ -11,6 +11,9 @@ import {
 import type { HttpRequest, HttpTransport, JsonObject, Message } from '../src/index.js';
 import { refuseUnansweredStandIns } from '../src/providers/anthropic/maps/message-map.js';
 
+/** An answer to a call whose arguments cannot be read: one of the texts Prism packages write for it. */
+const RECORDED = (name: string): string => `Tool call arguments for tool ${name} are not valid JSON`;
+
 // The checks on the BUILT request are a second line: they must refuse a
 // request whose pairing is wrong on the wire even when the conversation-level
 // rule (replayableMessages) is wrong. Here that rule is replaced by one that
@@ -57,7 +60,9 @@ describe('the pairing is checked on the request built, whatever the conversation
       expect(await send(route, [
         new UserMessage('q'), new ToolResultMessage([new ToolResult('a', 'f', {}, 'early')]),
         new AssistantMessage('', [new ToolCall('a', 'f', BAD)]), new UserMessage('end'),
-      ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+      // On Anthropic and OpenAI Responses the result is resolved first: it answers no call sent before it (on
+      // Anthropic, no call of its own step).
+      ])).toEqual({ code: route === 'openai' || route === 'anthropic' ? 'unresolved_tool_result' : 'malformed_tool_call_arguments', requests: 0 });
     });
 
     it(`${route}: a malformed call no result answers at all is refused, sending nothing`, async () => {
@@ -69,10 +74,17 @@ describe('the pairing is checked on the request built, whatever the conversation
     it(`${route}: a malformed call answered after it is still sent`, async () => {
       expect(await send(route, [
         new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
-        new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer')]), new UserMessage('end'),
+        new ToolResultMessage([new ToolResult('a', 'f', {}, RECORDED('f'))]), new UserMessage('end'),
       ])).toEqual({ code: null, requests: 1 });
     });
   }
+
+  it('anthropic: a result answering no call is refused as unresolved, before the malformed call beside it', async () => {
+    expect(await send('anthropic', [
+      new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
+      new ToolResultMessage([new ToolResult('a', 'f', {}, 'an ordinary answer'), new ToolResult('ghost', 'f', {}, 'r')]), new UserMessage('end'),
+    ])).toEqual({ code: 'unresolved_tool_result', requests: 0 });
+  });
 
   it('anthropic: a tool_result inside a later ASSISTANT message (stored blocks) does not answer the call', async () => {
     expect(await send('anthropic', [
@@ -80,7 +92,7 @@ describe('the pairing is checked on the request built, whatever the conversation
       new UserMessage('next'),
       new AssistantMessage('t', [], { content_blocks: [{ type: 'text', text: 't' }, { type: 'tool_result', tool_use_id: 'a', content: 'x' }] }),
       new UserMessage('end'),
-    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+    ])).toEqual({ code: 'unreplayable_stored_content', requests: 0 });
   });
 
   it('anthropic: a stored tool_use with malformed input and no tool_result after it is refused', async () => {
@@ -88,13 +100,13 @@ describe('the pairing is checked on the request built, whatever the conversation
       new UserMessage('q'), new ToolResultMessage([new ToolResult('toolu_x', 'f', {}, 'early')]),
       new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
       new UserMessage('end'),
-    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+    ])).toEqual({ code: 'unreplayable_stored_content', requests: 0 });
   });
 });
 
 describe('anthropic: the built-request check itself (refuseUnansweredStandIns)', () => {
   const use = (id: string): JsonObject => ({ type: 'tool_use', id, name: 'f', input: {} });
-  const answer = (id: string): JsonObject => ({ type: 'tool_result', tool_use_id: id, content: 'x' });
+  const answer = (id: string): JsonObject => ({ type: 'tool_result', tool_use_id: id, content: RECORDED('f') });
   const code = (items: JsonObject[], block: JsonObject): string | null => {
     try {
       refuseUnansweredStandIns(items, new Map([[block, new ToolCall('a', 'f', BAD)]]));
@@ -139,7 +151,7 @@ describe('anthropic: stored blocks are stand-ins, whatever the conversation-leve
       new UserMessage('q'),
       new AssistantMessage('t', [], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: BAD }] }),
       new UserMessage('end'),
-    ])).toEqual({ code: 'malformed_tool_call_arguments', requests: 0 });
+    ])).toEqual({ code: 'unreplayable_stored_content', requests: 0 });
   });
 
   it('A09: a stored tool_use with input {} holding a malformed call nothing answers is refused', async () => {
@@ -154,7 +166,7 @@ describe('anthropic: stored blocks are stand-ins, whatever the conversation-leve
     expect(await send('anthropic', [
       new UserMessage('q'),
       new AssistantMessage('t', [new ToolCall('toolu_x', 'f', BAD)], { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_x', name: 'f', input: {} }] }),
-      new ToolResultMessage([new ToolResult('toolu_x', 'f', {}, 'answer')]), new UserMessage('end'),
+      new ToolResultMessage([new ToolResult('toolu_x', 'f', {}, RECORDED('f'))]), new UserMessage('end'),
     ])).toEqual({ code: null, requests: 1 });
   });
 });

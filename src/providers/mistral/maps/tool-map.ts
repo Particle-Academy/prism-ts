@@ -1,4 +1,5 @@
 import type { JsonObject } from '../../../json.js';
+import { sentToolName } from '../../../internal/tool-name.js';
 import type { Tool } from '../../../tool.js';
 
 /**
@@ -16,7 +17,7 @@ export function mapTools(tools: readonly Tool[]): JsonObject[] {
   return tools.map((tool) => ({
     type: 'function',
     function: {
-      name: tool.name(),
+      name: sentToolName(tool.name()),
       description: tool.description(),
       parameters: {
         type: 'object',

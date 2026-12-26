@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue } from '../json.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 export interface ModerationRequestOptions {
   model: string;
@@ -23,7 +24,7 @@ export class ModerationRequest {
     this.#model = options.model;
     this.#providerKey = options.providerKey;
     this.#inputs = options.inputs;
-    this.#clientOptions = options.clientOptions ?? {};
+    this.#clientOptions = checkedClientOptions(options.clientOptions ?? {});
     this.#providerOptions = { ...(options.providerOptions ?? {}) };
   }
 

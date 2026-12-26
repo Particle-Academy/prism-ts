@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue } from '../json.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 interface BaseOptions {
   providerKey: string;
@@ -22,7 +23,7 @@ abstract class FileRequestBase {
 
   constructor(options: BaseOptions) {
     this.#providerKey = options.providerKey;
-    this.#clientOptions = options.clientOptions ?? {};
+    this.#clientOptions = checkedClientOptions(options.clientOptions ?? {});
     this.#providerOptions = { ...(options.providerOptions ?? {}) };
   }
 

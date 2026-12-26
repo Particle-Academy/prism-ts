@@ -4,6 +4,7 @@ import type { Provider } from '../providers/provider.js';
 import { resolveProvider } from '../providers/registry.js';
 import { ImagesRequest } from './request.js';
 import type { ImagesResponse } from './response.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 /**
  * The fluent builder for image generation.
@@ -47,7 +48,7 @@ export class ImagesPendingRequest {
   }
 
   withClientOptions(options: Record<string, unknown>): this {
-    this.#clientOptions = { ...options };
+    this.#clientOptions = { ...checkedClientOptions(options) };
 
     return this;
   }

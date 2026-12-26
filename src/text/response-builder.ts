@@ -76,6 +76,8 @@ export class ResponseBuilder {
       sumIfAnyReported((step) => step.usage.cost),
       cacheWrites((usage) => usage.cacheWrite5mInputTokens),
       cacheWrites((usage) => usage.cacheWrite1hInputTokens),
+      // A total is missing when any step's usage is: its counts are not real.
+      this.#steps.some((step) => step.usage.usageMissing),
     );
   }
 }

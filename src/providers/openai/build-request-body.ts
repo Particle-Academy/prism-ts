@@ -1,10 +1,10 @@
 import type { JsonObject, JsonValue } from '../../json.js';
+import { isEmptyId, isWellFormedId } from '../../value-objects/messages/tool-call-ids.js';
 import { isTruthyByReferenceRules, whereNotNull } from '../../internal/filters.js';
 import type { TextRequest } from '../../text/request.js';
 import { mapMessages } from './maps/message-map.js';
 import { mapToolChoice } from './maps/tool-choice-map.js';
 import { mapTools } from './maps/tool-map.js';
-import { promptCacheKey, promptCacheRetention } from '../support/prompt-cache.js';
 
 /**
  * Build the OpenAI Responses API request body.
@@ -25,11 +25,22 @@ import { promptCacheKey, promptCacheRetention } from '../support/prompt-cache.js
  * truthy in JavaScript, so a direct port sends `"tools":[]` — which some models
  * reject outright and which silently changes `tool_choice` defaults on others.
  */
+/**
+ * Whether the request continues a stored response: its `previous_response_id`
+ * is an id (a well-formed string that is not blank). Any other value continues
+ * nothing, so no result may answer a call the request does not carry. The
+ * value itself is sent as given.
+ */
+export function continuesStoredResponse(request: TextRequest): boolean {
+  const value: unknown = request.providerOptions('previous_response_id');
+
+  return isWellFormedId(value) && !isEmptyId(value);
+}
+
 export function buildRequestBody(request: TextRequest): JsonObject {
-  const promptCache = { prompt_cache_key: promptCacheKey(request), prompt_cache_retention: promptCacheRetention(request) };
   const body: JsonObject = {
     model: request.model(),
-    input: mapMessages(request.messages(), request.systemPrompts()),
+    input: mapMessages(request.messages(), request.systemPrompts(), continuesStoredResponse(request)),
     max_output_tokens: request.maxTokens(),
   };
 
@@ -45,9 +56,6 @@ export function buildRequestBody(request: TextRequest): JsonObject {
     parallel_tool_calls: request.providerOptions('parallel_tool_calls'),
     previous_response_id: request.providerOptions('previous_response_id'),
     service_tier: request.providerOptions('service_tier'),
-    // Checked before anything is sent; see support/prompt-cache.ts. Placed
-    // where the reference places them.
-    ...promptCache,
     store: request.providerOptions('store'),
     // Gated on truthiness rather than on null, unlike its neighbours: an empty
     // verbosity is not a verbosity.
