@@ -5,6 +5,7 @@ import type { Meta } from '../value-objects/meta.js';
 import type { ToolCall } from '../value-objects/tool-call.js';
 import type { ToolResult } from '../value-objects/tool-result.js';
 import type { Usage } from '../value-objects/usage.js';
+import { usageMissingMember } from '../value-objects/usage.js';
 import type { TextStep } from './step.js';
 
 export interface TextResponseOptions {
@@ -55,6 +56,11 @@ export class TextResponse {
     this.raw = options.raw ?? null;
   }
 
+  /** True when the provider sent no usage, or left out a count it always sends: the counts are then not real. */
+  get usageMissing(): boolean {
+    return this.usage.usageMissing;
+  }
+
   toObject(): JsonObject {
     return {
       steps: this.steps.map((step) => step.toObject()),
@@ -63,6 +69,7 @@ export class TextResponse {
       tool_calls: this.toolCalls.map((toolCall) => toolCall.toObject()),
       tool_results: this.toolResults.map((toolResult) => toolResult.toObject()),
       usage: this.usage.toObject(),
+      ...usageMissingMember(this.usageMissing),
       meta: this.meta.toObject(),
       messages: this.messages.map((message) => message.toObject()),
       additional_content: { ...this.additionalContent },

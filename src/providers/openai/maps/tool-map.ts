@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from '../../../json.js';
 import { dropFalsy } from '../../../internal/filters.js';
+import { sentToolName } from '../../../internal/tool-name.js';
 import type { Tool } from '../../../tool.js';
 
 /**
@@ -18,7 +19,7 @@ export function mapTools(tools: readonly Tool[]): JsonObject[] {
   return tools.map((tool) => {
     const mapped: Record<string, JsonValue | undefined> = {
       type: 'function',
-      name: tool.name(),
+      name: sentToolName(tool.name()),
       description: tool.description(),
     };
 

@@ -46,6 +46,16 @@ export function refuseNonSystemPrompts(systemPrompts: readonly SystemMessage[]):
 const folded = (key: string): string => key.normalize('NFKC').toLowerCase();
 
 /**
+ * Stored item keys and types must be printable ASCII (U+0020..U+007E); others
+ * are refused. They are then folded by ASCII lower case alone, so every
+ * language reads them the same way, with no Unicode table.
+ */
+export const isPrintableAscii = (text: string): boolean => /^[\x20-\x7e]*$/.test(text);
+
+/** A-Z to a-z; every other character unchanged. */
+export const asciiLowerCase = (text: string): string => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
+/**
  * Refuses a message whose additional attributes set a reserved field, before
  * anything is mapped or sent, matching keys after case folding (`Role`,
  * `ROLE` and `TOOL_CALLſ` are reserved too: a decoder matching keys without
@@ -114,7 +124,8 @@ function unambiguousType(type: unknown): boolean {
  * Refuses replayed stored blocks or items (Anthropic content and thinking
  * blocks, OpenAI output items) that a lenient decoder could read differently
  * from what the checks here read:
- *   - two keys of one object that fold alike (NFKC, lower case; `id` and
+ *   - a key that is not printable ASCII;
+ *   - two keys of one object that fold alike (ASCII lower case; `id` and
  *     `ID`, where a case-insensitive decoder takes the last), or a key that
  *     folds to a structural key without being it (`ID`, `CALL_ID`, `Type`);
  *   - a `type` that is not a plain lower-case name, or is a variant of a
@@ -135,7 +146,8 @@ export function refuseAmbiguousStoredContent(objects: readonly JsonObject[]): vo
   for (const object of objects) {
     const seen = new Set<string>();
     for (const key of Object.keys(object)) {
-      const form = folded(key);
+      if (!isPrintableAscii(key)) throw PrismError.unreplayableStoredContent();
+      const form = asciiLowerCase(key);
       if (seen.has(form) || (STRUCTURAL.has(form) && key !== form)) throw PrismError.unreplayableStoredContent();
       seen.add(form);
     }

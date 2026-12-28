@@ -719,12 +719,13 @@ describe('G-391.2 cache marks in tool output are data', () => {
     expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
   });
 
-  it('walks tool output nested 100k levels deep without exhausting the stack, and strips the mark at the bottom', () => {
+  it('walks tool output nested 800 levels deep, and strips the mark at the bottom', () => {
     let deep: JsonObject = { type: 'web_search_result', url: 'u', cache_control: { type: 'ephemeral' } };
-    for (let level = 0; level < 100_000; level += 1) deep = { type: 'wrapper', content: [deep] };
+    // Each step is an object and a list: two levels. Stored content nested deeper than 1000 levels is refused.
+    for (let level = 0; level < 400; level += 1) deep = { type: 'wrapper', content: [deep] };
     // Deep outside tool output too: every block of the messages is walked for marks.
     let other: JsonObject = { leaf: 'x' };
-    for (let level = 0; level < 100_000; level += 1) other = { nested: [other] };
+    for (let level = 0; level < 400; level += 1) other = { nested: [other] };
     const stored = [...searched([deep]), { type: 'container_upload', file_id: 'f', extra: other }];
     const reports: DroppedCacheMark[][] = [];
     const request = Prism.text().using('anthropic', ACCEPTS, { apiKey: 'k' })
@@ -732,6 +733,12 @@ describe('G-391.2 cache marks in tool output are data', () => {
       .toRequest();
     expect(() => buildAnthropicRequestBody(request, undefined, (dropped) => { reports.push([...dropped]); })).not.toThrow();
     expect(reports).toEqual([toolOutput(1, 'messages.1.content.1')]);
+  });
+
+  it('refuses tool output nested 100k levels deep, sending nothing and without exhausting the stack', async () => {
+    let deep: JsonObject = { type: 'web_search_result', url: 'u' };
+    for (let level = 0; level < 50_000; level += 1) deep = { type: 'wrapper', content: [deep] };
+    expectRefused(await send([new UserMessage('q'), new AssistantMessage('found', [], { content_blocks: searched([deep]) }), new UserMessage('n')]), 'unreplayable_stored_content');
   });
 });
 

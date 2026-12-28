@@ -1,8 +1,8 @@
 import type { JsonObject, JsonValue } from '../../../json.js';
-import { canonicalJson } from '../../../json.js';
 import { PrismError } from '../../../errors.js';
 import { FinishReason, ToolChoice } from '../../../enums.js';
 import { isTruthyByReferenceRules } from '../../../internal/filters.js';
+import { sentToolName } from '../../../internal/tool-name.js';
 import type { Tool } from '../../../tool.js';
 import type { Image } from '../../../value-objects/media/image.js';
 import type { AssistantMessage, Message, SystemMessage, UserMessage } from '../../../value-objects/messages/index.js';
@@ -89,7 +89,7 @@ function mapImage(image: Image): JsonObject {
  * `content` and an empty `tool_calls` are dropped, a literal `"0"` is kept.
  *
  * Arguments go out as a JSON STRING of the decoded object. `parsedArguments()`
- * refuses unusable arguments on a call nobody answered (G-341); an answered
+ * refuses unusable arguments on a call nobody answered; an answered
  * one was already replaced by empty arguments in `replayableMessages()`.
  */
 function mapAssistantMessage(message: AssistantMessage): JsonObject {
@@ -103,7 +103,7 @@ function mapAssistantMessage(message: AssistantMessage): JsonObject {
     body.tool_calls = message.toolCalls.map((call) => ({
       id: call.id,
       type: 'function',
-      function: { name: call.name, arguments: canonicalJson(call.parsedArguments()) },
+      function: { name: call.name, arguments: call.encodedArgumentsText() },
     }));
   }
 
@@ -119,7 +119,7 @@ export function mapChatTools(tools: readonly Tool[]): JsonObject[] | null {
   return tools.map((tool) => ({
     type: 'function',
     function: {
-      name: tool.name(),
+      name: sentToolName(tool.name()),
       description: tool.description(),
       // PHP's `(bool)`: an empty list or map is not "strict".
       ...(isTruthyByReferenceRules(tool.providerOptions('strict')) ? { strict: true } : {}),

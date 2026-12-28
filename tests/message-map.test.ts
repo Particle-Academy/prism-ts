@@ -83,7 +83,7 @@ describe('mapMessages', () => {
   it('keys a tool result by the RESULT id, not the tool call id', () => {
     const items = mapMessages([
       new ToolResultMessage([new ToolResult('fc_1', 'weather', { city: 'Paris' }, 'sunny', 'call_1')]),
-    ]);
+    ], [], true);
 
     expect(items).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: 'sunny' }]);
   });
@@ -96,7 +96,7 @@ describe('mapMessages', () => {
         new ToolResult('fc_3', 'c', {}, null, 'call_3'),
         new ToolResult('fc_4', 'd', {}, 42, 'call_4'),
       ]),
-    ]);
+    ], [], true);
 
     expect(items.map((item) => (item as { output: string }).output)).toEqual(['plain', '{"temp":21}', '', '42']);
   });

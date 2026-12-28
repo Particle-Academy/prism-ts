@@ -6,3 +6,11 @@
 *.js   text eol=lf
 *.mjs  text eol=lf
 *.yml  text eol=lf
+
+# Fixtures are copies of shared contracts and recordings, compared byte for
+# byte. They are not text to git, so no checkout rewrites them.
+tests/fixtures/*.json -text -eol
+
+# Scripts copied from another repository and compared with it byte for byte.
+tools/check-release-notes.sh -text
+tools/check-release-notes.test.sh -text

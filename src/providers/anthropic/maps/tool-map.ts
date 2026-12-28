@@ -1,4 +1,5 @@
 import type { JsonObject } from '../../../json.js';
+import { sentToolName } from '../../../internal/tool-name.js';
 import type { Tool } from '../../../tool.js';
 import { cacheControlOf } from '../cache-control.js';
 
@@ -17,7 +18,7 @@ export function mapTools(tools: readonly Tool[]): JsonObject[] {
     const control = cacheControlOf(tool);
 
     return {
-      name: tool.name(),
+      name: sentToolName(tool.name()),
       description: tool.description(),
       input_schema: tool.parametersAsSchema(),
       // A tool's `cacheType` (and `cacheTtl`), where the reference puts it.

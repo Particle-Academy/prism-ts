@@ -229,11 +229,15 @@ export const MUTATIONS = {
       // The constructor appends a text part built from its own content
       // argument, so handing the STORED parts straight back appends a second
       // copy and the message text doubles on every save-and-load cycle.
+      //
+      // Each part is rebuilt as the kind it was stored as, the way the library
+      // does, so a message carrying media fails on its doubled text rather
+      // than on the mutant being unable to read an image.
       const parts = Array.isArray(object.additional_content) ? object.additional_content : [];
 
       return new lib.UserMessage(
         object.content,
-        parts.map((part) => lib.Text.fromObject(part)),
+        parts.map((part) => lib.partFromObject(part)),
         isObject(object.additional_attributes) ? object.additional_attributes : {},
       );
     },

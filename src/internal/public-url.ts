@@ -18,8 +18,8 @@ export const dnsHostResolver: HostResolver = {
 };
 
 // Every range a guarded fetch refuses, spelled identically in all three
-// languages rather than delegated to a language's IP helpers (G-89): PHP's
-// filter_var flags missed CGNAT, where Alibaba Cloud's metadata endpoint lives.
+// languages rather than delegated to a language's IP helpers, so every listed
+// range, CGNAT included, is refused the same way in each of them.
 // All IPv4-compatible IPv6 spellings are refused consistently, SIIT
 // IPv4-translated (::ffff:0:0:0/96) included.
 // Keep lists separate: Node maps IPv4 into IPv6 for BlockList comparisons, so

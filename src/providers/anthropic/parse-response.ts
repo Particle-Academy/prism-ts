@@ -1,9 +1,16 @@
+import { historyCallIds, receivedCallIds } from '../../internal/mint-call-id.js';
+import { refuseRepeatedReceivedIds } from '../../internal/received-call-ids.js';
+import { blockHidesAField, respells } from '../../internal/hidden-fields.js';
+import { refuseChangedNumbers } from '../../internal/received-numbers.js';
+import { refuseUnsendableReply } from '../../internal/reply-can-go-back.js';
+import { receivedToolName } from '../../internal/tool-name.js';
 import type { JsonObject, JsonValue } from '../../json.js';
 import { isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { FinishReason } from '../../enums.js';
 import {
   isTruthyByReferenceRules,
+  listAt,
   readArray,
   readNullableNumber,
   readNumber,
@@ -19,7 +26,9 @@ import { Meta } from '../../value-objects/meta.js';
 import type { ProviderRateLimit } from '../../value-objects/provider-rate-limit.js';
 import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
-import { mapFinishReason } from './maps/finish-reason-map.js';
+import { isCompleteStop, mapFinishReason } from './maps/finish-reason-map.js';
+import { argumentsReceived } from '../../internal/cut-off-arguments.js';
+import { mapMessages } from './maps/message-map.js';
 import { responseContentBlocks, thinkingBlocks } from './replay.js';
 
 export interface ParseTextResponseOptions {
@@ -96,6 +105,8 @@ function validateResponse(rawBody: unknown): JsonObject {
     );
   }
 
+  if (respells(rawBody, ['content']) || listAt(rawBody.content) === null) throw PrismError.hiddenField();
+
   return rawBody;
 }
 
@@ -105,14 +116,19 @@ function buildStep(
   finishReason: FinishReason,
   rateLimits: readonly ProviderRateLimit[],
 ): TextStep {
-  const content = readArray(data.content);
+  const history = historyCallIds(request.messages());
+  if (readArray(data.content).filter(isJsonObject).some(blockHidesAField)) throw PrismError.hiddenField();
+  const content = withCallIds(readArray(data.content), history);
   const replay = responseContentBlocks(content, data.stop_reason === 'pause_turn');
   const usage = readObject(data.usage) ?? {};
+  const toolCalls = mapToolCalls(content, history, isCompleteStop(data.stop_reason));
+  const stored = { ...thinking(replay), ...(Array.isArray(data.content) ? { content_blocks: replay } : {}) };
+  refuseUnsendableReply(mapMessages, outputText(content), toolCalls, stored);
 
   return new TextStep({
     text: outputText(content),
     finishReason,
-    toolCalls: mapToolCalls(content),
+    toolCalls,
     usage: new Usage(
       // Anthropic reports cache tokens SEPARATELY from input_tokens rather than
       // inside them, so unlike the OpenAI mapping nothing is subtracted here.
@@ -130,6 +146,8 @@ function buildStep(
       null,
       readNullableNumber(readObject(usage.cache_creation)?.ephemeral_5m_input_tokens),
       readNullableNumber(readObject(usage.cache_creation)?.ephemeral_1h_input_tokens),
+      // Marked missing when the provider left out a count it always sends.
+      typeof usage.input_tokens !== 'number' || typeof usage.output_tokens !== 'number',
     ),
     meta: new Meta(readString(data.id, ''), readString(data.model, ''), rateLimits, null),
     messages: request.messages(),
@@ -159,27 +177,50 @@ function outputText(content: readonly JsonValue[]): string {
     .join('');
 }
 
-function mapToolCalls(content: readonly JsonValue[]): ToolCall[] {
-  return content
-    .filter(isJsonObject)
-    .filter((block) => block.type === 'tool_use')
+/** The blocks, where a tool_use that came with no usable id has one of its own (receivedCallIds()): the call and its stored block share it. */
+function withCallIds(content: readonly JsonValue[], history: readonly string[]): JsonValue[] {
+  const isCall = (block: JsonValue): block is JsonObject => isJsonObject(block) && block.type === 'tool_use';
+  const ids = receivedCallIds(content.filter(isCall).map((block) => readString(block.id, '')), 'call_hex', history);
+
+  let next = 0;
+
+  return content.map((block) => (isCall(block) ? { ...block, id: ids[next++]! } : block));
+}
+
+/**
+ * The turn's tool calls: the client tool_use blocks of the model that served
+ * it, after the last `fallback` block. A call made before it belongs to a
+ * model that declined the turn, and is never reported or sent back. One whose
+ * id repeats another of these or of the history is refused.
+ */
+function mapToolCalls(content: readonly JsonValue[], historyIds: readonly string[], complete: boolean): ToolCall[] {
+  const blocks = content.filter(isJsonObject);
+  const lastCall = blocks.filter((block) => block.type === 'tool_use').at(-1);
+  let lastFallback = -1;
+  blocks.forEach((block, index) => { if (block.type === 'fallback') lastFallback = index; });
+  const serving = blocks.filter((block, index) => index > lastFallback && block.type === 'tool_use');
+  refuseRepeatedReceivedIds(serving.map((block) => readString(block.id, '')), historyIds);
+  const calls = serving
     .map(
       (block) =>
         new ToolCall(
           readString(block.id, ''),
-          readString(block.name, ''),
+          receivedToolName(block.name),
           // An object on the wire, unlike the Responses API's JSON string.
-          block.input === undefined ? {} : ToolCall.storableArguments(block.input),
+          argumentsReceived(block.input === undefined ? {} : ToolCall.storableArguments(block.input), block === lastCall, complete),
           null,
         ),
     );
+  refuseChangedNumbers(calls);
+
+  return calls;
 }
 
 /**
  * The first thinking block's text and signature, as the reference keeps them.
  *
- * The signature is what lets the block be sent back on a later tool-use turn
- * (G-57). It covers one block's text exactly, so the text kept beside it is that
+ * The signature is what lets the block be sent back on a later tool-use turn.
+ * It covers one block's text exactly, so the text kept beside it is that
  * block's, not every block joined: joined text under one signature is a block
  * Anthropic would refuse. The convenience pair describes the first thinking
  * block; thinking_blocks retains every signed or redacted block for replay.

@@ -88,6 +88,14 @@ required (and nullable if needed), or turn strict off. Anthropic retains declare
 optional fields. Nested schemas remain exactly as declared: callers must make
 those schemas valid for their provider. Mistral's mapping is unchanged.
 
+A tool's name must name a tool: a string with at least one character outside
+the invisible set (whitespace, the zero-width characters and U+FEFF). A name
+that is not a string, is empty, or is made only of invisible characters raises
+`PrismError` with code `invalid_tool_name`: from `Tool.as()` and `withTools()`,
+and again when the request body is built, so a request built directly with its
+tools is refused the same way, before HTTP. A name with a visible character is
+kept and sent exactly as given; it is not trimmed.
+
 Structured responses retain `structured`, `steps`, `raw`, and the tool carrier
 arrays when serialized with `toObject()`. Each exported `StructuredStep` also
 retains its completed `messages` and per-step parsed value. Preserve that
@@ -95,6 +103,15 @@ conversation state when continuing a conversation. Anthropic uses native schema
 output by default: `text` is empty while the original JSON remains in the
 assistant message. Explicit structured tool mode is currently refused with
 `unsupported_provider_action` before HTTP; it does not run tools.
+
+Prism never runs a tool because of an approval answer. `toolApprovalResponses`
+is stored with the message but never sent to the provider, and gives no error.
+Answer the call with a tool result instead: the tool's output after a yes, or a
+text that says it was declined. One case is read: a call with a stored yes
+(`approved: true` for the `approval_id` of the request that names the call in
+`tool_call_id`), no result, and a later user or assistant message. It is usually sent
+with the result "Tool call has no stored result, it may have run". Store the
+real result, and that is sent instead.
 
 ## Install
 
@@ -358,6 +375,17 @@ Refusals are thrown as `Error` / `TypeError` with messages containing
 driver`, `not a valid provider url` or `not a valid api format`. No message
 contains the url, a key or a header value.
 
+Some servers number the tool calls of each reply from the start again, so a
+later reply carries a call id that an earlier one already used. Such a reply is
+accepted, on Chat Completions and Mistral, when every earlier call with that id
+has a result of its own. While one waits, or it is not clear which call a result
+belongs to, it is refused with `duplicate_tool_call_id` and your app gets no
+call. A stored conversation is sent with its ids as they are. A request can then hold
+one id twice, and your server has to accept that. Known case: SGLang v0.5.2
+with the Kimi parser, in streams
+([source](https://github.com/sgl-project/sglang/blob/v0.5.2/python/sglang/srt/entrypoints/openai/serving_chat.py));
+v0.5.3 counts on from the history.
+
 The chat-completions format follows the reference's request bodies exactly. A
 reply that finishes on tool calls is refused with `tool_loop_not_supported`
 (the tool never runs), a model refusal is a `provider_response_error`, and a
@@ -380,7 +408,8 @@ total deadline**, including its body. A stream has a **30-second connection and
 header deadline**, followed by Prism's **60-second idle limit per pending body
 read**. It has no overall stream lifetime deadline. Request client options
 `timeout` and `read_timeout` override those respective limits; zero disables
-that limit. `signal` accepts caller cancellation through headers and body.
+that limit. `signal` accepts caller cancellation through headers and body. Any
+other client option is refused with `unsupported_client_option`.
 Injected transports own their timeout and cancellation behavior.
 
 `fetchPublic({ timeout, signal })` applies its total budget across address
@@ -434,15 +463,16 @@ claim than three suites that each went green alone.
 ```sh
 git clone https://github.com/Particle-Academy/prism-parity .parity
 npm install ./.parity/loaders/ts
-npm run conformance                       # every suite
+npm run conformance                       # every suite this runner covers
 node conformance/runner.mjs --suite openai-text-request
 node conformance/runner.mjs --probe omit-null-keys
 ```
 
-Two rows diverge from the reference on purpose, and the corpus says which and
-why: `trq-0021` and `trq-0022`, where the reference drops a prompt of `""` or
-`"0"` and this port sends it. Read the corpus for the rest — restating its rules
-here would only give them somewhere to drift.
+The corpus this release pins skips three rows for PHP because of falsy prompts:
+`trq-0021` (`""`), `trq-0022` and `err-0003` (both `"0"`). PHP still drops a
+prompt of `""`, and this port sends it. PHP has treated `"0"` as this port does
+since 0.115.0. Read the corpus for the rest — restating its rules here would
+only give them somewhere to drift.
 
 ### Probes
 

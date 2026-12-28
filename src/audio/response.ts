@@ -1,6 +1,7 @@
 import type { JsonObject } from '../json.js';
 import type { GeneratedAudio } from '../value-objects/generated-audio.js';
 import type { Usage } from '../value-objects/usage.js';
+import { usageMissingMember } from '../value-objects/usage.js';
 
 /** What `asAudio()` returns: speech, and whatever else the provider said. */
 export class AudioResponse {
@@ -27,10 +28,16 @@ export class AudioTextResponse {
     readonly additionalContent: Readonly<JsonObject> = {},
   ) {}
 
+  /** True when the provider sent no usage, or left out a count it always sends: the counts are then not real. */
+  get usageMissing(): boolean {
+    return this.usage === null || this.usage.usageMissing;
+  }
+
   toObject(): JsonObject {
     return {
       text: this.text,
       usage: this.usage === null ? null : this.usage.toObject(),
+      ...usageMissingMember(this.usageMissing),
       additional_content: { ...this.additionalContent },
     };
   }

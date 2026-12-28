@@ -1,6 +1,7 @@
 import type { JsonObject } from '../../../json.js';
 import { FinishReason } from '../../../enums.js';
 import { isJsonObject } from '../../../json.js';
+import { givesNoReason } from '../../../internal/cut-off-arguments.js';
 import { readArray, readString } from '../../../internal/filters.js';
 
 /**
@@ -31,4 +32,14 @@ export function mapFinishReason(data: JsonObject): FinishReason {
     default:
       return FinishReason.Unknown;
   }
+}
+
+/**
+ * Whether a chat-format finish reason says the reply is complete, so that a
+ * last call with empty arguments takes none. One that gives no reason counts as
+ * complete (givesNoReason()). Every other reason, one not known
+ * here included, says the reply may have been cut off.
+ */
+export function isCompleteFinish(reason: unknown): boolean {
+  return givesNoReason(reason) || reason === 'stop' || reason === 'tool_calls';
 }

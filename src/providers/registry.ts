@@ -191,6 +191,6 @@ function assertPerCallUrlAllowed(policy: PerCallUrlPolicy | undefined, url: unkn
   if (configured !== null && sameEndpoint(url, configured)) return;
 
   // The opt-out allows a private ADDRESS only. The scheme and host rules still
-  // apply: a factory or transport gets the url as given (G-382).
+  // apply: a factory or transport gets the url as given.
   assertPerCallUrl(url, { allowPrivate: policy?.allowPrivatePerCallUrl() === true });
 }

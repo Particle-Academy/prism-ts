@@ -68,7 +68,6 @@ export function buildRequestBody(request: TextRequest, defaultThinkingBudget = D
     // first mark dropped when the request has too many.
     cache_control: request.providerOptions('cache_control'),
     // `effort` is Prism's name for it; Anthropic reads it from output_config.
-    // This port used to drop it while the reference sent it (G-57).
     output_config: isPresent(effort) ? { effort } : null,
   };
 

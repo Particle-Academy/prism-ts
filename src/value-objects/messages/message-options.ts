@@ -85,3 +85,13 @@ export abstract class MessageOptions {
   /** The same message, without options or hint. */
   protected abstract copy(): this;
 }
+
+/**
+ * `to`, a rebuilt copy of `from`, with the options and hint `from` carries. A
+ * message given as a plain object carries none.
+ *
+ * @internal
+ */
+export function withOptionsOf<T extends MessageOptions>(from: unknown, to: T): T {
+  return from instanceof MessageOptions ? from.carryOptionsTo(to) : to;
+}

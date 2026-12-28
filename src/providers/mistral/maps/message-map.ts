@@ -83,7 +83,7 @@ function mapAssistantMessage(message: AssistantMessage): JsonObject {
   if (message.toolCalls.length > 0) {
     body.tool_calls = message.toolCalls.map((call) => {
       // Refuses unusable arguments here, as the other providers' maps do.
-      call.parsedArguments();
+      call.decodedArguments();
 
       return {
         id: call.id,

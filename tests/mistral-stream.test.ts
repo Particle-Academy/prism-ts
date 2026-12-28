@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { FinishReason, MistralStreamMapper, Prism, StreamEventType } from '../src/index.js';
-import type { HttpStreamResponse, HttpStreamTransport, JsonObject ,
-  StreamEndEvent} from '../src/index.js';
+import type { HttpStreamResponse, HttpStreamTransport, JsonObject, StreamEvent } from '../src/index.js';
 import {
+  ErrorEvent,
+  StreamEndEvent,
   TextCompleteEvent,
   ToolCallEvent,
 } from '../src/index.js';
@@ -65,11 +66,9 @@ describe('the mistral stream', () => {
   it('emits SEVERAL events from one chunk', async () => {
     // The first chunk both opens the stream and carries the first token.
     // Returning only the first event would drop tokens silently.
-    const events = await collect(streamOf([chunk({ content: 'Hi' })]));
+    const events = await collect(streamOf([chunk({ content: 'Hi' }), chunk({}, 'stop')]));
 
-    expect(events).toHaveLength(3);
-    expect(events[0]?.type()).toBe(StreamEventType.StreamStart);
-    expect(events[2]?.type()).toBe(StreamEventType.TextDelta);
+    expect(events.map((event) => event.type())).toEqual([StreamEventType.StreamStart, StreamEventType.TextStart, StreamEventType.TextDelta, StreamEventType.TextComplete, StreamEventType.StreamEnd]);
   });
 
   it('accumulates the full text for the completion event', async () => {
@@ -116,7 +115,8 @@ describe('tool calls in a stream', () => {
     mapper.map(chunk({ tool_calls: [{ index: 0, id: 'call_1', function: { name: 'weather', arguments: '{"ci' } }] }));
     mapper.map(chunk({ tool_calls: [{ index: 0, function: { arguments: 'ty":"Paris"}' } }] }));
 
-    const events = mapper.map(chunk({}, 'tool_calls'));
+    // The calls are held until the stream closes cleanly (finish()).
+    const events = [...mapper.map(chunk({}, 'tool_calls')), ...mapper.finish()];
     const call = events.find((event) => event instanceof ToolCallEvent) as ToolCallEvent;
 
     expect(call.toolCall.id).toBe('call_1');
@@ -131,9 +131,35 @@ describe('tool calls in a stream', () => {
 
     mapper.map(chunk({ tool_calls: [{ index: 0, id: 'call_1', function: { name: 'ping' } }] }));
 
-    const events = mapper.map(chunk({}, 'tool_calls'));
+    // The calls are held until the stream closes cleanly (finish()).
+    const events = [...mapper.map(chunk({}, 'tool_calls')), ...mapper.finish()];
     const call = events.find((event) => event instanceof ToolCallEvent) as ToolCallEvent;
 
     expect(call.toolCall.arguments).toBe('{}');
+  });
+});
+
+// An app may drive the mapper itself: the calls come from map(), at the finish reason, and the end only from finish().
+describe('the mapper driven directly: usage and the end', () => {
+  const call = chunk({ tool_calls: [{ index: 0, id: 'call_1', function: { name: 'weather', arguments: '{"city":"Paris"}' } }] });
+  const usage = (prompt: number, completion: number): JsonObject => ({ usage: { prompt_tokens: prompt, completion_tokens: completion } });
+  const late = (prompt: number, completion: number): JsonObject => ({ id: 'cmpl-1', model: 'mistral-large-latest', choices: [], ...usage(prompt, completion) });
+  const shown = (events: StreamEvent[]): unknown[] => events.flatMap((event): unknown[] => {
+    if (event instanceof ToolCallEvent) return [`call ${event.toolCall.id}`];
+    if (event instanceof ErrorEvent) return [`error ${event.code}`];
+    return event instanceof StreamEndEvent ? [['end', event.finishReason, event.usage === null ? null : [event.usage.promptTokens, event.usage.completionTokens], event.usageMissing]] : [];
+  });
+
+  it.each<[string, JsonObject[], unknown[], unknown[]]>([
+    ['usage with the finish reason', [call, chunk({}, 'tool_calls', usage(3, 4))], ['call call_1'], [['end', 'tool-calls', [3, 4], false]]],
+    ['usage after the finish reason', [call, chunk({}, 'tool_calls'), late(3, 4)], ['call call_1'], [['end', 'tool-calls', [3, 4], false]]],
+    ['a second usage after it: the last one counts', [call, chunk({}, 'tool_calls'), late(3, 4), late(5, 6)], ['call call_1'], [['end', 'tool-calls', [5, 6], false]]],
+    ['no usage, or broken off after the finish reason', [call, chunk({}, 'tool_calls')], ['call call_1'], [['end', 'tool-calls', null, true]]],
+    ['broken off before the finish reason', [call], [], ['error incomplete_stream']],
+  ])('%s: no end from map(), and finish() gives one event, once', (_label, chunks, mapped, ended) => {
+    const mapper = new MistralStreamMapper();
+    expect(shown(chunks.flatMap((one) => mapper.map(one)))).toEqual(mapped);
+    expect(shown(mapper.finish())).toEqual(ended);
+    expect(mapper.finish()).toEqual([]);
   });
 });
