@@ -59,7 +59,7 @@ export const MAX_JSON_DEPTH = 1000;
  *
  * @throws PrismError code `canonical_json_unencodable`
  */
-function assertEncodable(value: unknown): void {
+export function assertEncodable(value: unknown): void {
   interface Frame { container: object; keys: readonly string[] | null; length: number; next: number; depth: number; parent: Frame | null; key: string | number }
   const unencodable = (item: unknown): boolean => item === undefined || typeof item === 'function' || typeof item === 'symbol';
   const step = (key: string | number): string => (typeof key === 'number' ? `[${key}]` : `.${key}`);

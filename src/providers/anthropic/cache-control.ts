@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../../json.js';
-import { isJsonObject } from '../../json.js';
+import { assertEncodable, isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { phpTrim } from '../../internal/php-trim.js';
 
@@ -201,10 +201,15 @@ function locationOf(place: Place): string {
  * `origins` names the derived marks; any other mark in the tools, system or
  * messages is explicit, and the top-level one is automatic.
  *
+ * @throws PrismError code `canonical_json_unencodable`
  * @throws PrismError code `invalid_cache_control`
  * @throws PrismError code `cache_breakpoint_conflict`
  */
 export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
+  // The encoder's own refusals come first, as they do for a request without
+  // marks: a value that holds itself, or nests past the limit, is refused
+  // here, before any walk below follows it.
+  assertEncodable(body);
   const origins = new Map(placed);
   const stripped = stripToolOutputMarks(body, origins);
   const marks: Mark[] = [];
