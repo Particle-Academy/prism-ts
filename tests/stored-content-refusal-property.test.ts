@@ -31,7 +31,7 @@ import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from 
 //
 // Replay: PRISM_PROPERTY_BASE_SEED=<seed> PRISM_PROPERTY_EXAMPLES=1.
 
-const DEFAULT_EXAMPLES = 500;
+const DEFAULT_EXAMPLES = 2000;
 // The shares of conversations that must be refused for content that is not the
 // turn's, and sent with stored content and calls: half of the least seen in ten seeds.
 // Least in ten seeds of 500: anthropic 285 refused, 113 sent; openai 273 and 137.
