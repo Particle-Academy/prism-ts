@@ -8,6 +8,10 @@ jobs:
   replay:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -20,6 +24,7 @@ jobs:
         env:
           RUN_ID: ${{ github.run_id }}
           NO_COLOR: "1"
+          PART: ${{ matrix.part }}
         run: |
           bad=0
           tests="tests/tool-pairing-property.test.ts tests/stored-content-refusal-property.test.ts tests/tool-pairing-wire-property.test.ts tests/streamed-calls-property.test.ts"
@@ -27,9 +32,9 @@ jobs:
             if PRISM_PROPERTY_BASE_SEED="$1" PRISM_WIRE_PROPERTY_SEED="$1" PRISM_STREAM_SEED="$1" timeout 180 npx vitest run --maxWorkers=2 $tests > out.txt 2>&1
             then echo "seed $1: pass"; else bad=$(( bad + 1 )); echo "seed $1: RED"; head -c 20000 out.txt; fi
           }
-          for seed in 1583896062 1583926062 1584306062 1584496062; do one "$seed"; done
+          if [ "$PART" = 0 ]; then for seed in 1610221111 1610341111; do one "$seed"; done; npx vitest run --maxWorkers=2 $tests > out.txt 2>&1 && echo "default seeds: pass" || { bad=$(( bad + 1 )); echo "default seeds: RED"; head -c 20000 out.txt; }; fi
           echo "--- new seeds"
-          base=$(( RUN_ID % 200000000 * 10 + 1 )); round=0; SECONDS=0
-          while [ "$SECONDS" -lt 600 ]; do one $(( base + round * 10000 )); round=$(( round + 1 )); done
+          base=$(( RUN_ID % 20000000 * 100 + PART * 10000000 + 1 )); round=0; SECONDS=0
+          while [ "$SECONDS" -lt 420 ]; do one $(( base + round * 10000 )); round=$(( round + 1 )); done
           echo "new rounds: $round, red in all: $bad"
           test "$bad" -eq 0
