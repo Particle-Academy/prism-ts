@@ -1,0 +1,77 @@
+name: Generated cases
+
+# The tests that make their own cases, with new seeds, for about twenty minutes.
+# For a branch of its own. It checks the commit named below, whatever else the
+# branch holds.
+on:
+  push:
+    branches: ["checks/survey-0.13.2"]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE: "d4458f8bfc0b1f5a3947969b338add150b53bfe1"
+
+jobs:
+  generated-cases:
+    name: Generated cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE }}
+          persist-credentials: false
+
+      - name: The tree is the commit to be released
+        run: |
+          echo "commit: $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$RELEASE"
+          test -z "$(git status --porcelain --ignored)"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      # The end of the output of a round that does not pass is shown. The seed is
+      # enough to see the same case again. A test counts up from its seed, so
+      # each round starts 10,000 further on.
+      - name: Generated cases
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          base=$(( (RUN_ID * 10 + RUN_ATTEMPT) % 2000000000 + 1 ))
+          round=0
+          SECONDS=0
+          while [ "$SECONDS" -lt 600 ]; do
+            seed=$(( base + round * 10000 ))
+            rm -f "$RUNNER_TEMP/round.json"
+            code=0
+            PRISM_PROPERTY_BASE_SEED="$seed" PRISM_WIRE_PROPERTY_SEED="$seed" PRISM_STREAM_SEED="$seed" \
+              timeout 180 npx vitest run --maxWorkers=2 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/round.json" \
+              tests/tool-pairing-property.test.ts tests/stored-content-refusal-property.test.ts \
+              tests/tool-pairing-wire-property.test.ts tests/streamed-calls-property.test.ts \
+              > "$RUNNER_TEMP/round.txt" 2>&1 || code=$?
+            # Four files, and every test in them passed; none left out.
+            node -e "const r = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')); process.exit(r.testResults.length === 4 && r.numTotalTests > 0 && r.numPassedTests === r.numTotalTests ? 0 : 1)" \
+              "$RUNNER_TEMP/round.json" > "$RUNNER_TEMP/count.txt" 2>&1 || code=1
+            if [ "$code" -ne 0 ]; then
+              grep -aE "seed|broken|smallest|Error:|Violation" "$RUNNER_TEMP/round.txt" | cut -c1-1500 | sort -u | head -n 40
+              echo "::error::FAIL: the round with the seed ${seed} did not pass, after ${round} rounds that did."
+              bad=$(( ${bad:-0} + 1 ))
+            fi
+            round=$(( round + 1 ))
+            echo "seed ${seed}: pass"
+          done
+          echo "rounds: $round, with a finding: ${bad:-0}"; test "${bad:-0}" -eq 0
+          echo "PASS: ${round} rounds, seeds ${base} to ${seed} in steps of 10000, each with the number of cases the tests have by themselves."
+
+      - name: The tree is unchanged
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE"
+          test -z "$(git status --porcelain)"
