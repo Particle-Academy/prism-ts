@@ -48,7 +48,8 @@ import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from 
 // Normal CI runs a fixed seed set. PRISM_PROPERTY_EXAMPLES sets how many
 // conversations, PRISM_PROPERTY_BASE_SEED where they start.
 
-const DEFAULT_EXAMPLES = 1000;
+// Enough that every kind counted below occurs with any seed: the rarest comes about 5 times in 1000.
+const DEFAULT_EXAMPLES = 5000;
 const FIXED_BASE_SEED = 0x416;
 // The share of conversations that must be sent with a tool result, and so reach
 // the comparison: half of the least seen in ten seeds.
@@ -528,7 +529,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         key = null;
         if (answer.call === null) shape.ghostPassThrough = true;
       } else {
-        const sound = underIt.length > 0 && [...candidates].every((entry) => entry.call !== null && entry.call.id === answer.toolCallId);
+        // An empty call_id pairs nothing, whichever call is sent under one.
+        const sound = !empty(answer.resultId) && underIt.length > 0 && [...candidates].every((entry) => entry.call !== null && entry.call.id === answer.toolCallId);
         key = sound ? answer.resultId : null;
       }
     } else {
@@ -771,6 +773,12 @@ it('seed 1568853070: a call whose id is its result id is sent without an item id
   const { body, refused } = await attempt('openai', messages);
   expect(refused).toBeNull();
   expect(mismatches('openai', body!, expected, openaiResults)).toEqual([]);
+});
+
+it('seed 1610341205: a result with an empty result id answers no call, not even one sent under an empty call_id', async () => {
+  const { messages, openaiWant } = generate(1610341205);
+  expect([...openaiWant]).toEqual(['unresolved_tool_result']);
+  expect(await attempt('openai', messages)).toEqual({ body: null, refused: 'unresolved_tool_result', requests: 0 });
 });
 
 // Fixed conversations, written by hand and independently of the pairing rule
