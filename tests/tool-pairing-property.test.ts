@@ -48,7 +48,8 @@ import type { HttpRequest, HttpTransport, JsonObject, JsonValue, Message } from 
 // Normal CI runs a fixed seed set. PRISM_PROPERTY_EXAMPLES sets how many
 // conversations, PRISM_PROPERTY_BASE_SEED where they start.
 
-const DEFAULT_EXAMPLES = 1000;
+// Enough that every kind counted below occurs with any seed: the rarest comes about 5 times in 1000.
+const DEFAULT_EXAMPLES = 5000;
 const FIXED_BASE_SEED = 0x416;
 // The share of conversations that must be sent with a tool result, and so reach
 // the comparison: half of the least seen in ten seeds.
@@ -363,8 +364,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     }
     for (const call of calls) {
       if (openaiHeld.has(call)) continue;
-      // Appended: only a call with a result id (and a non-empty id) carries an item id.
-      emitted.push({ call, wire: call.resultId ?? call.id, itemId: call.resultId !== null && !empty(call.id) ? call.id : undefined });
+      // Appended: only a call with a result id, and a non-empty id that is not that result id, carries an item id.
+      emitted.push({ call, wire: call.resultId ?? call.id, itemId: call.resultId !== null && call.id !== call.resultId && !empty(call.id) ? call.id : undefined });
       turn.openai.push({ key: call.resultId ?? call.id, name: call.name, args: canonical(argsOf(call)) });
     }
 
@@ -517,7 +518,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
     // A result answers only a function_call sent before it.
     const later = (entries: readonly Emitted[]): boolean => entries.some((entry) => emitted.indexOf(entry) >= answer.after!);
     let key: string | null;
-    if (later(named) || (answer.resultId !== null && later(emitted.filter((entry) => entry.wire === answer.resultId)))) {
+    // An empty id says nothing about which call is meant, so with a result id only the call_id decides the order.
+    if ((later(named) && (answer.resultId === null || !empty(answer.toolCallId))) || (answer.resultId !== null && later(emitted.filter((entry) => entry.wire === answer.resultId)))) {
       key = null;
     } else if (answer.resultId !== null) {
       const underIt = emitted.filter((entry) => entry.wire === answer.resultId);
@@ -527,7 +529,8 @@ function generate(seed: number): { messages: Message[]; shape: Shape; expected: 
         key = null;
         if (answer.call === null) shape.ghostPassThrough = true;
       } else {
-        const sound = underIt.length > 0 && [...candidates].every((entry) => entry.call !== null && entry.call.id === answer.toolCallId);
+        // An empty call_id pairs nothing, whichever call is sent under one.
+        const sound = !empty(answer.resultId) && underIt.length > 0 && [...candidates].every((entry) => entry.call !== null && entry.call.id === answer.toolCallId);
         key = sound ? answer.resultId : null;
       }
     } else {
@@ -756,6 +759,26 @@ describe('property: every tool call is sent once as itself, and every result und
       expect(asStored.results, 'Mistral conversations with a result outside its step, sent').toBeGreaterThan(0);
     }
   }, 120_000);
+});
+
+it('seed 1568826462: two results under the call_id of one call, a later step holding another call without an id, are refused as one id', async () => {
+  const { messages, openaiWant } = generate(1568826462);
+  expect([...openaiWant]).toEqual(['duplicate_tool_call_id']);
+  expect(await attempt('openai', messages)).toEqual({ body: null, refused: 'duplicate_tool_call_id', requests: 0 });
+});
+
+it('seed 1568853070: a call whose id is its result id is sent without an item id, so a stored item id equal to it is no second one', async () => {
+  const { messages, expected, openaiWant, openaiResults } = generate(1568853070);
+  expect([...openaiWant]).toEqual([]);
+  const { body, refused } = await attempt('openai', messages);
+  expect(refused).toBeNull();
+  expect(mismatches('openai', body!, expected, openaiResults)).toEqual([]);
+});
+
+it('seed 1610341205: a result with an empty result id answers no call, not even one sent under an empty call_id', async () => {
+  const { messages, openaiWant } = generate(1610341205);
+  expect([...openaiWant]).toEqual(['unresolved_tool_result']);
+  expect(await attempt('openai', messages)).toEqual({ body: null, refused: 'unresolved_tool_result', requests: 0 });
 });
 
 // Fixed conversations, written by hand and independently of the pairing rule

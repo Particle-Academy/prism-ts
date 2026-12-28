@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE: "d4458f8bfc0b1f5a3947969b338add150b53bfe1"
+  RELEASE: "9b6d7662cbe5dc0e396c7acdea2b9d1a1ff9f24d"
 
 jobs:
   generated-cases:
