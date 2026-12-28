@@ -30,6 +30,6 @@ jobs:
           for seed in 1583896062 1583926062 1584306062 1584496062; do one "$seed"; done
           echo "--- new seeds"
           base=$(( RUN_ID % 200000000 * 10 + 1 )); round=0; SECONDS=0
-          while [ "$SECONDS" -lt 0 ]; do one $(( base + round * 10000 )); round=$(( round + 1 )); done
+          while [ "$SECONDS" -lt 600 ]; do one $(( base + round * 10000 )); round=$(( round + 1 )); done
           echo "new rounds: $round, red in all: $bad"
           test "$bad" -eq 0
