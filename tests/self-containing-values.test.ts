@@ -21,7 +21,7 @@ const REFUSED = { code: 'canonical_json_unencodable', message: TOO_DEEP, request
 const SENT = { code: 'sent', message: '', requests: 1 };
 
 const script = (route: string, way: string): string => `
-  const { AssistantMessage, ObjectSchema, Prism, PrismError, StringSchema, UserMessage } = await import(${JSON.stringify(DIST)});
+  const { AssistantMessage, ObjectSchema, Prism, PrismError, StringSchema, ToolCall, ToolResult, ToolResultMessage, UserMessage } = await import(${JSON.stringify(DIST)});
   const route = ${JSON.stringify(route)};
   const way = ${JSON.stringify(way)};
 
@@ -40,17 +40,21 @@ const script = (route: string, way: string): string => `
   selfBelow.list[0].back = selfBelow;
   const shared = { a: [1, 2] };
 
-  const withAttribute = (value) => [new UserMessage('q', [], { note: value })];
+  // Chat Completions sends no attribute of a user message, so the value goes
+  // into a tool result there, which is sent as given and at the same level.
+  const withValue = (value) => (route === 'chat_completions'
+    ? [new UserMessage('q'), new AssistantMessage('', [new ToolCall('c1', 'f', {})]), new ToolResultMessage([new ToolResult('c1', 'f', {}, value)])]
+    : [new UserMessage('q', [], { note: value })]);
   const cases = {
-    selfObject: withAttribute(selfObject),
-    selfList: withAttribute(selfList),
-    selfBelow: withAttribute(selfBelow),
-    hundredThousandObjects: withAttribute(nested(100000, inObject)),
-    hundredThousandLists: withAttribute(nested(100000, inList)),
-    shared: withAttribute([shared, shared, { again: shared }]),
+    selfObject: withValue(selfObject),
+    selfList: withValue(selfList),
+    selfBelow: withValue(selfBelow),
+    hundredThousandObjects: withValue(nested(100000, inObject)),
+    hundredThousandLists: withValue(nested(100000, inList)),
+    shared: withValue([shared, shared, { again: shared }]),
     // The request, its list of messages and the message are three levels.
-    atTheLimit: withAttribute(nested(997, inObject)),
-    oneAbove: withAttribute(nested(998, inObject)),
+    atTheLimit: withValue(nested(997, inObject)),
+    oneAbove: withValue(nested(998, inObject)),
     storedToolOutput: [
       new UserMessage('q'),
       new AssistantMessage('found', [], { content_blocks: [
