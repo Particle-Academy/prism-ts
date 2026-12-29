@@ -14,6 +14,13 @@
  * guessing at a protocol rather than reading it.
  */
 export async function* sseData(chunks: AsyncIterable<string>): AsyncGenerator<string> {
+  // `[DONE]` is OpenAI's sentinel, not JSON. Filtered here rather than left for
+  // the caller to parse and fail on.
+  for await (const payload of sseDataWithDone(chunks)) if (payload !== '[DONE]') yield payload;
+}
+
+/** The same payloads with the closing `[DONE]` kept, for a stream that ends there. */
+export async function* sseDataWithDone(chunks: AsyncIterable<string>): AsyncGenerator<string> {
   let buffer = '';
 
   for await (const chunk of chunks) {
@@ -54,7 +61,5 @@ function dataPayload(line: string): string | null {
   // One optional space after the colon is part of the format, not content.
   const payload = line.slice(5).replace(/^ /, '');
 
-  // `[DONE]` is OpenAI's sentinel, not JSON. Filtered here rather than left for
-  // the caller to parse and fail on.
-  return payload === '' || payload === '[DONE]' ? null : payload;
+  return payload === '' ? null : payload;
 }

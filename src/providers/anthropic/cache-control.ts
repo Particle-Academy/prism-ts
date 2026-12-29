@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../../json.js';
-import { isJsonObject } from '../../json.js';
+import { assertEncodable, isJsonObject } from '../../json.js';
 import { PrismError } from '../../errors.js';
 import { phpTrim } from '../../internal/php-trim.js';
 
@@ -201,45 +201,61 @@ function locationOf(place: Place): string {
  * `origins` names the derived marks; any other mark in the tools, system or
  * messages is explicit, and the top-level one is automatic.
  *
+ * @throws PrismError code `canonical_json_unencodable`
  * @throws PrismError code `invalid_cache_control`
  * @throws PrismError code `cache_breakpoint_conflict`
  */
 export function enforceCacheBreakpoints(body: JsonObject, placed: ReadonlyMap<JsonObject, CacheMarkOrigin>): DroppedCacheMark[] {
+  // The encoder's own refusals come first, as they do for a request without
+  // marks: a value that holds itself, or nests past the limit, is refused
+  // here, before any walk below follows it.
+  assertEncodable(body);
   const origins = new Map(placed);
   const stripped = stripToolOutputMarks(body, origins);
   const marks: Mark[] = [];
   const positions = blockPositions(body);
   // Iterative, in document order: replayed content is shaped by whoever
   // produced it (a server or MCP tool's output among it), and a recursive
-  // walk let content nested deep enough exhaust the stack. A mark is an
-  // entry on the stack of its own, so it is met exactly where the recursive
-  // walk met it: after the subtrees of the keys before it.
-  type Visit = { mark: false; value: JsonValue | undefined; place: Place } | { mark: true; holder: JsonObject; control: JsonValue; place: Place };
+  // walk let content nested deep enough exhaust the stack. The stack holds
+  // one entry per LEVEL, with how far that level has been read, and never one
+  // per value: a stored list of a million numbers costs nothing beside the
+  // list. A mark is met after the subtrees of the keys before it.
+  type Level = { readonly value: JsonValue[]; readonly keys: null; at: number; readonly place: Place } | { readonly value: JsonObject; readonly keys: readonly string[]; at: number; readonly place: Place };
+  const levelOf = (value: JsonValue | undefined, place: Place): Level | null => {
+    if (Array.isArray(value)) return { value, keys: null, at: 0, place };
+    return isJsonObject(value) ? { value, keys: Object.keys(value), at: 0, place } : null;
+  };
   for (const section of ['tools', 'system', 'messages'] as const) {
-    const stack: Visit[] = [{ mark: false, value: body[section], place: { parent: null, key: section } }];
+    const top = levelOf(body[section], { parent: null, key: section });
+    const stack: Level[] = top === null ? [] : [top];
     while (stack.length > 0) {
-      const visit = stack.pop()!;
-      if (visit.mark) {
-        const { holder, control, place } = visit;
-        // A null mark is no mark. At a block position it is removed so that it
-        // never reaches the wire as null; deeper, it is left as stored.
-        if (control === null) { if (positions.has(holder)) positions.get(holder)!(); continue; }
-        if (positions.has(holder)) checkShape(control);
-        marks.push({ holder, origin: origins.get(holder) ?? 'explicit', rank: rankOf(control), place });
-        continue;
-      }
-      const { value, place } = visit;
-      if (Array.isArray(value)) {
-        for (let index = value.length - 1; index >= 0; index -= 1) stack.push({ mark: false, value: value[index], place: { parent: place, key: String(index) } });
-        continue;
-      }
-      if (!isJsonObject(value)) continue;
-      const children: Visit[] = [];
-      for (const [key, child] of Object.entries(value)) {
+      const level = stack[stack.length - 1]!;
+      const { place } = level;
+      const at = level.at;
+      if (at >= (level.keys ?? level.value).length) { stack.pop(); continue; }
+      level.at += 1;
+      let key: string | number = at;
+      let child: JsonValue | undefined;
+      if (level.keys === null) {
+        child = level.value[at];
+      } else {
+        const holder = level.value;
+        key = level.keys[at]!;
         if (key === 'input' || key === 'input_schema') continue;
-        children.push(key === 'cache_control' ? { mark: true, holder: value, control: child, place } : { mark: false, value: child, place: { parent: place, key } });
+        child = holder[key];
+        if (key === 'cache_control') {
+          // A null mark is no mark. At a block position it is removed so that it
+          // never reaches the wire as null; deeper, it is left as stored.
+          if (child === null) { if (positions.has(holder)) positions.get(holder)!(); continue; }
+          if (positions.has(holder)) checkShape(child);
+          marks.push({ holder, origin: origins.get(holder) ?? 'explicit', rank: rankOf(child), place });
+          continue;
+        }
       }
-      for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]!);
+      // Only a list or an object can hold a mark; any other value needs no entry.
+      if (typeof child !== 'object' || child === null) continue;
+      const next = levelOf(child, { parent: place, key: String(key) });
+      if (next !== null) stack.push(next);
     }
   }
   if ('cache_control' in body) {
@@ -304,15 +320,16 @@ function stripToolOutputMarks(body: JsonObject, origins: Map<JsonObject, CacheMa
   // Both iterative: stored content nested deep must not exhaust the stack.
   // Children are pushed one at a time, never spread into one call: a spread
   // of a wide array (a tool returning ~150k items) exhausts the stack too.
+  // Only a list or an object can hold a mark, so nothing else is pushed.
   const holdsMark = (value: JsonValue): boolean => {
     const stack: JsonValue[] = [value];
     while (stack.length > 0) {
       const current = stack.pop()!;
       if (Array.isArray(current)) {
-        for (const item of current) stack.push(item);
+        for (const item of current) if (typeof item === 'object' && item !== null) stack.push(item);
       } else if (isJsonObject(current)) {
         if (current.cache_control !== undefined && current.cache_control !== null) return true;
-        for (const child of Object.values(current)) stack.push(child);
+        for (const child of Object.values(current)) if (typeof child === 'object' && child !== null) stack.push(child);
       }
     }
     return false;

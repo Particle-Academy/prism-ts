@@ -1,8 +1,10 @@
 import type { JsonObject } from '../json.js';
 import { PrismError } from '../errors.js';
 import type { ToolChoice } from '../enums.js';
+import { sentToolName } from '../internal/tool-name.js';
 import { Tool } from '../tool.js';
 import type { Provider } from '../providers/provider.js';
+import type { ToolResultPairing } from '../value-objects/messages/tool-call-ids.js';
 import { resolveProvider } from '../providers/registry.js';
 import { SystemMessage } from '../value-objects/messages/index.js';
 import type { Message } from '../value-objects/messages/index.js';
@@ -12,6 +14,7 @@ import type { ProviderTool } from '../value-objects/provider-tool.js';
 import { TextRequest, type TextRequestOptions } from './request.js';
 import type { TextResponse } from './response.js';
 import type { StreamEvent } from '../streaming/events.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 export type TextResponseCallback = (
   pending: TextPendingRequest,
@@ -128,6 +131,7 @@ export class TextPendingRequest {
   }
 
   withTools(tools: readonly Tool[]): this {
+    for (const tool of tools) sentToolName(tool.name());
     this.#tools = tools;
 
     return this;
@@ -158,7 +162,7 @@ export class TextPendingRequest {
   }
 
   withClientOptions(options: Record<string, unknown>): this {
-    this.#clientOptions = { ...options };
+    this.#clientOptions = { ...checkedClientOptions(options) };
 
     return this;
   }
@@ -183,6 +187,18 @@ export class TextPendingRequest {
     }
 
     return this.#provider;
+  }
+
+  /**
+   * The key the provider this request is sent to pairs a tool result with
+   * its call by: `name` (the tool name), `id` (the tool call id) or `call_id`
+   * (the OpenAI Responses call_id), resolved as the send resolves it.
+   *
+   * @throws PrismError code `unsupported_provider_action` when no provider is
+   *   set, or the provider's configuration could not send the request
+   */
+  toolResultPairing(): ToolResultPairing {
+    return this.provider().toolResultPairing();
   }
 
   /**
@@ -237,7 +253,20 @@ export class TextPendingRequest {
       providerOptions: this.#providerOptions,
       providerTools: this.#providerTools,
       reasoningEnabled: this.#reasoningEnabled,
+      ...this.#pairing(),
     };
+  }
+
+  /** The provider's pairing key for the built request, when it has one to give. */
+  #pairing(): { toolResultPairing?: ToolResultPairing } {
+    if (this.#provider === null) return {};
+    try {
+      return { toolResultPairing: this.#provider.toolResultPairing() };
+    } catch (error) {
+      // A configuration that cannot send is refused when the request is sent.
+      if (error instanceof PrismError) return {};
+      throw error;
+    }
   }
 
   /**

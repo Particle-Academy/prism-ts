@@ -1,4 +1,4 @@
-import type { JsonObject } from '../json.js';
+import type { JsonObject, JsonValue } from '../json.js';
 import { readNullableNumber, readNumber } from '../internal/filters.js';
 
 export class Usage {
@@ -13,6 +13,13 @@ export class Usage {
     readonly cacheWrite5mInputTokens: number | null = null,
     /** Cache writes with a 1-hour TTL; Anthropic bills 2x base input price. */
     readonly cacheWrite1hInputTokens: number | null = null,
+    /**
+     * True when the provider sent no usage, or left out a count it always
+     * sends (input or output tokens): the counts are then not real, and must
+     * not be read as zero cost. A response carrying this usage serialises
+     * `usage_missing: true` beside it.
+     */
+    readonly usageMissing: boolean = false,
   ) {}
 
   toObject(): JsonObject {
@@ -28,6 +35,21 @@ export class Usage {
     };
   }
 
+  /** Usage read from a provider's two token counts: marked missing when either is not a number. */
+  static fromCounts(input: JsonValue | undefined, output: JsonValue | undefined, rest: Partial<Pick<Usage, 'cacheWriteInputTokens' | 'cacheReadInputTokens' | 'thoughtTokens' | 'cacheWrite5mInputTokens' | 'cacheWrite1hInputTokens'>> = {}): Usage {
+    return new Usage(
+      readNumber(input, 0),
+      readNumber(output, 0),
+      rest.cacheWriteInputTokens ?? null,
+      rest.cacheReadInputTokens ?? null,
+      rest.thoughtTokens ?? null,
+      null,
+      rest.cacheWrite5mInputTokens ?? null,
+      rest.cacheWrite1hInputTokens ?? null,
+      typeof input !== 'number' || typeof output !== 'number',
+    );
+  }
+
   static fromObject(object: JsonObject): Usage {
     return new Usage(
       readNumber(object.prompt_tokens, 0),
@@ -40,4 +62,9 @@ export class Usage {
       readNullableNumber(object.cache_write_1h_input_tokens),
     );
   }
+}
+
+/** The `usage_missing: true` member a response serialises beside missing usage, else nothing. */
+export function usageMissingMember(missing: boolean): JsonObject {
+  return missing ? { usage_missing: true } : {};
 }

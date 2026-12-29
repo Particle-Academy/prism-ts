@@ -1,9 +1,10 @@
+import { readString } from '../../internal/filters.js';
 import { isJsonObject, type JsonObject, type JsonValue } from '../../json.js';
 
 /** Replay state is opaque; keep item order and all provider fields. */
 export function replayableItems(output: readonly JsonValue[]): JsonObject[] {
   return output.filter(isJsonObject)
-    .filter((item) => ['message', 'reasoning', 'function_call'].includes(String(item.type)))
+    .filter((item) => ['message', 'reasoning', 'function_call'].includes(readString(item.type, '')))
     .map((item) => item.type === 'reasoning' && !Array.isArray(item.summary) && !isJsonObject(item.summary)
       ? { ...item, summary: [] } : item);
 }

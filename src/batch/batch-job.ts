@@ -1,5 +1,6 @@
 import type { JsonObject } from '../json.js';
 import type { Usage } from '../value-objects/usage.js';
+import { usageMissingMember } from '../value-objects/usage.js';
 
 /** Where a batch is in its lifecycle, as the provider names it. */
 export enum BatchStatus {
@@ -128,12 +129,18 @@ export class BatchResultItem {
     readonly errorMessage: string | null = null,
   ) {}
 
+  /** True when the provider sent no usage, or left out a count it always sends: the counts are then not real. */
+  get usageMissing(): boolean {
+    return this.usage !== null && this.usage.usageMissing;
+  }
+
   toObject(): JsonObject {
     return {
       custom_id: this.customId,
       status: this.status,
       text: this.text,
       usage: this.usage === null ? null : this.usage.toObject(),
+      ...usageMissingMember(this.usageMissing),
       message_id: this.messageId,
       model: this.model,
       error_type: this.errorType,

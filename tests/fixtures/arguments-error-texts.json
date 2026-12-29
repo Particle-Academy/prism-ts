@@ -1,0 +1,66 @@
+{
+  "description": "Tool-result texts that prism writers store as the answer to a tool call whose arguments are not a JSON object. A held call whose arguments are not a JSON object may be replayed with {} only when its answer's content equals one of these templates byte for byte, with {name} replaced by the answered call's own tool name. Nothing else in a template varies.",
+  "placeholder": "{name}",
+  "entries": [
+    {
+      "writer": "prism (PHP core)",
+      "template": "Tool call arguments for tool {name} are not valid JSON",
+      "first_version": "v0.109.1",
+      "source": "tag v0.109.1 (dccfa9abe85cae6be5243f562cd58de4894f0a5d): src/Exceptions/PrismException.php:49; stored by src/Concerns/CallsTools.php:501"
+    },
+    {
+      "writer": "prism (PHP core)",
+      "template": "Tool call arguments for tool {name} are not a JSON object",
+      "first_version": "v0.152.0",
+      "source": "tag v0.152.0 (ed554ed4c224d010158d34564ef769c5e7fe5789): src/Exceptions/PrismException.php:89; stored by src/Concerns/CallsTools.php:839"
+    },
+    {
+      "writer": "@particle-academy/prism-harness (TypeScript harness)",
+      "template": "Not run: the arguments for {name} are not a JSON object.",
+      "first_version": "0.11.1",
+      "source": "npm @particle-academy/prism-harness@0.11.1 (tarball sha256 38eedd9e3e4a5dad3fb1bb1b6e5510b0db26c08ab2cdc01ceed4d965b8a6ad1a): dist/runtime.js:444 and :524"
+    },
+    {
+      "writer": "prism-ai-harness (Python harness)",
+      "template": "Not run: the arguments for {name} are not a JSON object.",
+      "first_version": "0.5.2",
+      "source": "PyPI prism-ai-harness 0.5.2 (prism_ai_harness-0.5.2-py3-none-any.whl sha256 8e9b250c2311f108d80dd7a6fe27ab0713ab75c224c3038cdd459eda30f38438): prism_harness/runtime.py:624 and :721"
+    },
+    {
+      "writer": "@particle-academy/prism (TypeScript core)",
+      "template": "Tool call arguments for tool {name} are not valid JSON.",
+      "first_version": "0.0.0",
+      "source": "npm @particle-academy/prism@0.0.0 (tarball sha256 87fea8b177538c0ecc1d854aef73519c6ab08ab4376aa6c6f7848e97c26cc79f): dist/errors.js:103; the message of the error the package raises, stored by an application that answers with it"
+    },
+    {
+      "writer": "prism-ai-core (Python core)",
+      "template": "Tool call arguments for tool {name} are not valid JSON.",
+      "first_version": "0.1.0",
+      "source": "tag v0.1.0: src/prism/errors.py:103; the message of the error the package raises, stored by an application that answers with it"
+    },
+    {
+      "writer": "@particle-academy/prism (TypeScript core)",
+      "template": "Tool call arguments for tool {name} are not a JSON object.",
+      "first_version": "0.11.0",
+      "source": "npm @particle-academy/prism@0.11.0 (tarball sha256 6eb29941cecca5d79ef364b6441ecec1a5f0bcb223c970ee42cfbd0df875cb33): dist/errors.js:120; the message of the error the package raises, stored by an application that answers with it"
+    },
+    {
+      "writer": "prism-ai-core (Python core)",
+      "template": "Tool call arguments for tool {name} are not a JSON object.",
+      "first_version": "0.11.0",
+      "source": "tag v0.11.0: src/prism/errors.py:142; the message of the error the package raises, stored by an application that answers with it"
+    },
+    {
+      "writer": "@particle-academy/prism-harness (TypeScript harness)",
+      "template": "The tool failed: Tool call arguments for tool {name} are not valid JSON.",
+      "first_version": "0.0.0",
+      "source": "npm @particle-academy/prism-harness@0.0.0 (tarball sha256 c8b701dcc13e47483b3471a573559a7ca96907cdef0b5486c50ca49077f8479e): dist/runtime.js:197, when a tool's own handler reads its arguments and raises the core's error"
+    },
+    {
+      "writer": "@particle-academy/prism-harness (TypeScript harness)",
+      "template": "The tool failed: Tool call arguments for tool {name} are not a JSON object.",
+      "first_version": "0.0.0",
+      "source": "npm @particle-academy/prism-harness@0.0.0 (tarball sha256 c8b701dcc13e47483b3471a573559a7ca96907cdef0b5486c50ca49077f8479e): dist/runtime.js:197, when a tool's own handler reads its arguments and raises the core's error; the core has that error from 0.11.0"
+    }
+  ]
+}

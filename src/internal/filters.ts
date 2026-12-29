@@ -95,6 +95,24 @@ export function readObject(value: JsonValue | undefined): JsonObject | null {
   return isJsonObject(value) ? value : null;
 }
 
+/**
+ * The list at a place where one belongs. Nothing there, null, an empty object
+ * and an empty text are an empty list: some servers write one so. Null for
+ * anything else that is no list: what it holds would be lost.
+ */
+export function listAt(value: JsonValue | undefined): readonly JsonValue[] | null {
+  if (Array.isArray(value)) return value;
+
+  return value === undefined || value === null || value === '' || (isJsonObject(value) && Object.keys(value).length === 0) ? [] : null;
+}
+
+/** A stream event as an object. Null, an empty list and an empty text hold nothing. Null for anything else that is no object: what it holds would be lost. */
+export function eventOf(value: unknown): JsonObject | null {
+  if (isJsonObject(value)) return value;
+
+  return listAt(value as JsonValue)?.length === 0 ? {} : null;
+}
+
 /** Narrow a raw payload value to an array, or `[]` when it is anything else. */
 export function readArray(value: JsonValue | undefined): readonly JsonValue[] {
   return Array.isArray(value) ? value : [];

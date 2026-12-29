@@ -30,6 +30,8 @@ const BODIES: Record<Route, JsonObject> = {
   chat_completions: { id: 'c1', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } },
 };
 const BAD = '{bad';
+/** An answer to a call whose arguments cannot be read: one of the texts Prism packages write for it. */
+const RECORDED = (name: string): string => `Tool call arguments for tool ${name} are not valid JSON`;
 
 async function send(route: Route, messages: Message[]): Promise<{ code: string | null; requests: number; body: JsonObject }> {
   const sent: HttpRequest[] = [];
@@ -52,7 +54,7 @@ const injected = (attributes: JsonObject): Message[] => [
   new UserMessage('q'),
   new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
   new UserMessage('injected', [], attributes),
-  new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer')]),
+  new ToolResultMessage([new ToolResult('a', 'f', {}, RECORDED('f'))]),
   new UserMessage('end'),
 ];
 
@@ -95,7 +97,7 @@ describe('additional attributes cannot rewrite a request\'s structure', () => {
       const extra = await send(route, [
         new UserMessage('q'),
         new AssistantMessage('', [new ToolCall('a', 'f', BAD)], { role: 'user', tool_calls: [{ id: 'a' }], tool_call_id: 'a' }),
-        new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer', null, [{ role: 'assistant', tool_calls: [{ id: 'a' }] } as never])]),
+        new ToolResultMessage([new ToolResult('a', 'f', {}, RECORDED('f'), null, [{ role: 'assistant', tool_calls: [{ id: 'a' }] } as never])]),
         new UserMessage('end'),
       ]);
 
@@ -122,7 +124,7 @@ describe('Mistral and Chat Completions check the pairing on the messages built',
     new UserMessage('q'),
     new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
     new UserMessage('between'),
-    new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer')]),
+    new ToolResultMessage([new ToolResult('a', 'f', {}, RECORDED('f'))]),
   ];
   const between = (message: Message): boolean => message.type === 'user' && message.text() === 'between';
   const refused = (build: () => unknown): string | null => {
@@ -153,22 +155,22 @@ describe('Mistral and Chat Completions check the pairing on the messages built',
       new UserMessage('q'),
       new ToolResultMessage([new ToolResult('a', 'f', {}, 'early')]),
       new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
-      new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer')]),
-    ], [], map((message) => (message.type === 'tool_result' && message.toolResults[0]?.result === 'answer' ? [] : null))))).toBe('malformed_tool_call_arguments');
+      new ToolResultMessage([new ToolResult('a', 'f', {}, RECORDED('f'))]),
+    ], [], map((message) => (message.type === 'tool_result' && message.toolResults[0]?.result === RECORDED('f') ? [] : null))))).toBe('malformed_tool_call_arguments');
   });
 
   it('refuses when only a message that is not a tool message names the id', () => {
-    expect(refused(() => buildIdKeyedMessages(conversation, [], map((message) => (message.type === 'tool_result' ? [{ role: 'user', tool_call_id: 'a', content: 'answer' }] : null))))).toBe('malformed_tool_call_arguments');
+    expect(refused(() => buildIdKeyedMessages(conversation, [], map((message) => (message.type === 'tool_result' ? [{ role: 'user', tool_call_id: 'a', content: RECORDED('f') }] : null))))).toBe('malformed_tool_call_arguments');
   });
 
-  it('refuses when the only tool message after the call names another id (replayableMessages bypassed: the call is answered in the conversation)', () => {
-    expect(refused(() => buildIdKeyedMessages(conversation, [], map((message) => (message.type === 'tool_result' ? [{ role: 'tool', tool_call_id: 'b', content: 'answer' }] : null))))).toBe('malformed_tool_call_arguments');
+  it('refuses when the only tool message after the call names another id (built directly, without replayableMessages: the call is answered in the conversation)', () => {
+    expect(refused(() => buildIdKeyedMessages(conversation, [], map((message) => (message.type === 'tool_result' ? [{ role: 'tool', tool_call_id: 'b', content: RECORDED('f') }] : null))))).toBe('malformed_tool_call_arguments');
   });
 
-  it('compares ids as the request serialises them: equal objects are one id, so the call is answered', () => {
+  it.each([['an ordinary answer'], [RECORDED('f')]])('compares ids as the request serialises them: equal objects are one id, so the call is answered, by "%s" too', (content) => {
     const built = buildIdKeyedMessages(conversation, [], map((message) => {
       if (message.type === 'assistant') return [{ role: 'assistant', tool_calls: [{ id: { k: 1 }, type: 'function', function: { name: 'f', arguments: '{}' } }] }];
-      if (message.type === 'tool_result') return [{ role: 'tool', tool_call_id: { k: 1 }, content: 'answer' }];
+      if (message.type === 'tool_result') return [{ role: 'tool', tool_call_id: { k: 1 }, content }];
       return null;
     }));
 
@@ -183,7 +185,7 @@ describe('Mistral and Chat Completions check the pairing on the messages built',
           { id: Number.NaN, type: 'function', function: { name: 'g', arguments: '{"q":1}' } },
         ] }];
       }
-      if (message.type === 'tool_result') return [{ role: 'tool', tool_call_id: null, content: 'answer' }];
+      if (message.type === 'tool_result') return [{ role: 'tool', tool_call_id: null, content: RECORDED('f') }];
       return null;
     })))).toBe('malformed_tool_call_arguments');
   });
@@ -205,20 +207,20 @@ describe('the b7a50b0 audit: ids that are not strings, results before their call
       ['NS1: distinct object ids that serialise alike, malformed far and well-formed near', [
         new UserMessage('q'), new AssistantMessage('', [call({ k: 1 }, BAD)]),
         new UserMessage('q'), new AssistantMessage('', [call({ k: 1 }, { q: 1 }, 'g')]),
-        new ToolResultMessage([result({ k: 1 }, 'answer')]), new UserMessage('end'),
+        new ToolResultMessage([result({ k: 1 }, RECORDED('f'))]), new UserMessage('end'),
       ]],
       ['NS2: a null id malformed far, a NaN id near, a result naming null', [
         new UserMessage('q'), new AssistantMessage('', [call(null, BAD)]),
         new UserMessage('q'), new AssistantMessage('', [call(Number.NaN, { q: 1 }, 'g')]),
-        new ToolResultMessage([result(null, 'answer')]), new UserMessage('end'),
+        new ToolResultMessage([result(null, RECORDED('f'))]), new UserMessage('end'),
       ]],
       ['NS5: two calls in one turn with distinct object ids that serialise alike, one malformed, one result', [
         new UserMessage('q'), new AssistantMessage('', [call({ k: 1 }, BAD), call({ k: 1 }, { q: 1 }, 'g')]),
-        new ToolResultMessage([result({ k: 1 }, 'answer')]), new UserMessage('end'),
+        new ToolResultMessage([result({ k: 1 }, RECORDED('f'))]), new UserMessage('end'),
       ]],
       ['U4: a null id malformed and a NaN id well-formed in one turn, a result naming null', [
         new UserMessage('q'), new AssistantMessage('', [call(null, BAD), call(Number.NaN, { q: 1 }, 'g')]),
-        new ToolResultMessage([result(null, 'answer')]), new UserMessage('end'),
+        new ToolResultMessage([result(null, RECORDED('f'))]), new UserMessage('end'),
       ]],
     ] as const)(`${route}: %s is refused as invalid_tool_call_id, sending nothing`, async (_label, messages) => {
       const { code, requests } = await send(route, [...messages]);
@@ -235,7 +237,8 @@ describe('the b7a50b0 audit: ids that are not strings, results before their call
         new AssistantMessage('', [new ToolCall('a', 'f', BAD)]), new UserMessage('end'),
       ]);
 
-      expect(code).toBe('malformed_tool_call_arguments');
+      // On OpenAI Responses the result is resolved first: it answers no call sent before it.
+      expect(code).toBe(route === 'openai' ? 'unresolved_tool_result' : 'malformed_tool_call_arguments');
       expect(requests).toBe(0);
     });
 
@@ -271,7 +274,7 @@ describe('the b7a50b0 audit: ids that are not strings, results before their call
       new UserMessage('end'),
     ]);
 
-    expect(code).toBe('malformed_tool_call_arguments');
+    expect(code).toBe('unreplayable_stored_content');
     expect(requests).toBe(0);
   });
 });
@@ -288,14 +291,14 @@ describe('replayableMessages: which call a result answers, by id alone', () => {
     expect(argumentsOf([
       new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
       new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', BAD)]),
-      new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer')]),
+      new ToolResultMessage([new ToolResult('a', 'f', {}, RECORDED('f'))]),
     ])).toEqual([BAD, {}]);
   });
 
   it('a result naming an id two calls of its turn share answers neither', () => {
     expect(argumentsOf([
       new UserMessage('q'), new AssistantMessage('', [new ToolCall('a', 'f', BAD), new ToolCall('a', 'f', BAD)]),
-      new ToolResultMessage([new ToolResult('a', 'f', {}, 'answer')]),
+      new ToolResultMessage([new ToolResult('a', 'f', {}, RECORDED('f'))]),
     ])).toEqual([BAD, BAD]);
   });
 });
@@ -309,7 +312,7 @@ describe('the d8f64f9 audit: ids holding a lone surrogate, reserved keys in anot
       expect(await send(route, [
         new UserMessage('q'), new AssistantMessage('', [new ToolCall(HIGH, 'f', BAD)]),
         new UserMessage('q'), new AssistantMessage('', [new ToolCall(LOW, 'g', { q: 1 })]),
-        new ToolResultMessage([new ToolResult(HIGH, 'f', {}, 'answer')]), new UserMessage('end'),
+        new ToolResultMessage([new ToolResult(HIGH, 'f', {}, RECORDED('f'))]), new UserMessage('end'),
       ])).toMatchObject({ code: 'invalid_tool_call_id', requests: 0 });
     });
 

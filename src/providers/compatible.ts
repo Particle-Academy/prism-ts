@@ -130,11 +130,12 @@ function validateEntry(entry: unknown): ValidEntry {
   }
 
   assertCompatibleUrl(url);
+  const format = apiFormatValue(apiFormat) ?? 'chat_completions';
 
   return {
     url,
     apiKey: credentialValue(apiKey),
-    apiFormat: apiFormatValue(apiFormat) ?? 'chat_completions',
+    apiFormat: format,
     organization: credentialValue(organization),
     project: credentialValue(project),
     allowPrivatePerCallUrl: optOutValue(allowPrivatePerCallUrl),

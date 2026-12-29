@@ -28,7 +28,7 @@ const providers = { anthropic: Anthropic, openai: OpenAI, mistral: Mistral };
 const names: Record<string, string> = { api_key: 'apiKey', version: 'apiVersion', anthropic_beta: 'betaFeatures', api_format: 'apiFormat' };
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-describe('installed PHP configuration observations (G230)', () => {
+describe('installed PHP configuration observations', () => {
   for (const entry of fixture.cases) {
     const row = { id: entry.id, ...entry.given, expected: entry.result.php };
     it(row.id, async () => {

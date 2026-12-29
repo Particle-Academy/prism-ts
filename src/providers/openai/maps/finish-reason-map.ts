@@ -1,6 +1,6 @@
 import type { JsonObject } from '../../../json.js';
 import { isJsonObject } from '../../../json.js';
-import { readString } from '../../../internal/filters.js';
+import { readArray, readString } from '../../../internal/filters.js';
 import { FinishReason } from '../../../enums.js';
 
 /**
@@ -48,6 +48,16 @@ export function mapFinishReasonFromOutput(status: string, type: string): FinishR
   }
 }
 
+/** The words of the output's refusal, or null when no message of it holds one: the model declined, whatever else it wrote. */
+export function refusalOf(data: JsonObject): string | null {
+  const parts = readArray(data.output).filter(isJsonObject)
+    .filter((item) => item.type === 'message')
+    .flatMap((item) => readArray(item.content).filter(isJsonObject))
+    .filter((part) => part.type === 'refusal');
+
+  return parts.length > 0 ? parts.map((part) => readString(part.refusal, '')).join('') : null;
+}
+
 /**
  * Map a whole response payload onto a finish reason.
  *
@@ -60,6 +70,8 @@ export function mapFinishReason(data: JsonObject): FinishReason {
 
     return details.reason === 'content_filter' ? FinishReason.ContentFilter : FinishReason.Length;
   }
+
+  if (readString(data.status, '') !== 'failed' && refusalOf(data) !== null) return FinishReason.Refusal;
 
   const last = lastOutputItem(data) ?? {};
 

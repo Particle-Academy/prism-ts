@@ -5,6 +5,7 @@ import { resolveProvider } from '../providers/registry.js';
 import { Audio } from '../value-objects/media/audio.js';
 import { SpeechToTextRequest, TextToSpeechRequest } from './request.js';
 import type { AudioResponse, AudioTextResponse } from './response.js';
+import { checkedClientOptions } from '../http/client-options.js';
 
 /**
  * The builder for both audio directions.
@@ -58,7 +59,7 @@ export class AudioPendingRequest {
   }
 
   withClientOptions(options: Record<string, unknown>): this {
-    this.#clientOptions = { ...options };
+    this.#clientOptions = { ...checkedClientOptions(options) };
 
     return this;
   }

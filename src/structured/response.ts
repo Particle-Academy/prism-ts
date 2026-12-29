@@ -2,6 +2,7 @@ import type { JsonObject } from '../json.js';
 import type { FinishReason } from '../enums.js';
 import type { Meta } from '../value-objects/meta.js';
 import type { Usage } from '../value-objects/usage.js';
+import { usageMissingMember } from '../value-objects/usage.js';
 import type { TextStep } from '../text/step.js';
 import type { ToolCall } from '../value-objects/tool-call.js';
 import type { ToolResult } from '../value-objects/tool-result.js';
@@ -66,6 +67,11 @@ export class StructuredResponse {
     this.toolResults = options.toolResults ?? [];
   }
 
+  /** True when the provider sent no usage, or left out a count it always sends: the counts are then not real. */
+  get usageMissing(): boolean {
+    return this.usage.usageMissing;
+  }
+
   toObject(): JsonObject {
     return {
       steps: this.steps.map((step) => step.toObject()),
@@ -73,6 +79,7 @@ export class StructuredResponse {
       structured: this.structured === null ? null : { ...this.structured },
       finish_reason: this.finishReason,
       usage: this.usage.toObject(),
+      ...usageMissingMember(this.usageMissing),
       meta: this.meta.toObject(),
       tool_calls: this.toolCalls.map((call) => call.toObject()),
       provider_tool_calls: this.providerToolCalls.map((call) => ({ ...call })),

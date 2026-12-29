@@ -13,8 +13,9 @@ const TOOL_CALL_BODY = {
 };
 
 describe('tool calls in core', () => {
-  it('has no approval check that could fail open', () => {
-    // If one is added, its failure behaviour needs its own test here.
+  it('a tool has no approval check, so there is none that could fail open', () => {
+    // If one is added, its failure behaviour needs its own test here. What a
+    // stored answer changes in a request: approved-call-without-result.test.ts.
     expect('requiresApproval' in Tool.prototype).toBe(false);
     expect('needsApproval' in Tool.prototype).toBe(false);
   });

@@ -1,3 +1,4 @@
+import { sentToolName } from './internal/tool-name.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { getByPath } from './json.js';
 import { PrismError } from './errors.js';
@@ -27,8 +28,15 @@ export class Tool {
 
   #handler: ToolHandler | null = null;
 
+  /**
+   * The tool's name, kept exactly as given. A name that is not a string, is
+   * empty, or is made only of invisible codepoints names no tool: refused as a
+   * programming error.
+   *
+   * @throws PrismError code `invalid_tool_name`
+   */
   as(name: string): this {
-    this.#name = name;
+    this.#name = sentToolName(name);
 
     return this;
   }

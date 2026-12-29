@@ -476,3 +476,80 @@ export function failuresBySuite(documents) {
 
   return failures;
 }
+
+/**
+ * What a probe actually caught, kept apart from what merely broke.
+ *
+ * A row is a DETECTION only when it carries both compared values and they
+ * differ by bytes. A row that failed because the probe threw, or because the
+ * builder raised an error with no code, measures the driver rather than the
+ * corpus, so it is a guard failure and never counts as catching anything.
+ *
+ * `failuresBySuite` stays as it is: the CLI exits non-zero on any failing row,
+ * which is the right answer for an ordinary run.
+ *
+ * @param {ReportDocument[]} documents
+ * @returns {{ detected: Record<string, string[]>, guardFailures: string[] }}
+ */
+export function judgeProbe(documents) {
+  /** @type {Record<string, string[]>} */
+  const detected = {};
+  /** @type {string[]} */
+  const guardFailures = [];
+
+  for (const document of documents) {
+    const ids = [];
+
+    for (const result of document.results) {
+      if (result.status !== 'fail') continue;
+
+      const problem = guardProblem(result);
+
+      if (problem === null) ids.push(result.id);
+      else guardFailures.push(`${document.suite}/${result.id}: ${problem}`);
+    }
+
+    if (ids.length > 0) detected[document.suite] = ids;
+  }
+
+  return { detected, guardFailures };
+}
+
+/** Why a failing row is not a detection, or null when it is one. */
+function guardProblem(result) {
+  if (!('expected' in result) || !('actual' in result)) {
+    return typeof result.reason === 'string' ? result.reason : 'failed with nothing compared';
+  }
+
+  if (typeof result.actual === 'string' && result.actual.startsWith('unmapped:')) return result.actual;
+
+  if (JSON.stringify(result.expected) === JSON.stringify(result.actual)) return 'compared bytes are equal';
+
+  return null;
+}
+
+/**
+ * A probe's verdict against the set of `suite/id` rows it is declared to fail.
+ *
+ * It passes only when the detections are exactly that set and nothing failed
+ * for any other reason. A mutation that changes nothing detects nothing, so it
+ * is missing every declared row and fails.
+ *
+ * @param {ReportDocument[]} documents
+ * @param {string[]} expected
+ */
+export function probeVerdict(documents, expected) {
+  const { detected, guardFailures } = judgeProbe(documents);
+  const observed = Object.entries(detected).flatMap(([suite, ids]) => ids.map((id) => `${suite}/${id}`));
+  const observedSet = new Set(observed);
+  const expectedSet = new Set(expected);
+  const missing = expected.filter((id) => !observedSet.has(id));
+  const unexpected = observed.filter((id) => !expectedSet.has(id)).sort();
+
+  return {
+    ok: missing.length === 0 && unexpected.length === 0 && guardFailures.length === 0 && expected.length > 0,
+    missing,
+    unexpected,
+    guardFailures,
+  };
+}

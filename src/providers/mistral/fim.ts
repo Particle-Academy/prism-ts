@@ -1,6 +1,6 @@
 import type { JsonObject, JsonValue } from '../../json.js';
 import { FinishReason } from '../../enums.js';
-import { readNumber, readObject, readString, whereNotNull } from '../../internal/filters.js';
+import { readObject, readString, whereNotNull } from '../../internal/filters.js';
 import type { FimRequest } from '../../fim/request.js';
 import { FimResponse } from '../../fim/response.js';
 import { Meta } from '../../value-objects/meta.js';
@@ -63,7 +63,7 @@ export function parseFimResponse(
   return new FimResponse(
     readString(message.content, ''),
     mapFimFinishReason(data),
-    new Usage(readNumber(usage.prompt_tokens, 0), readNumber(usage.completion_tokens, 0)),
+    Usage.fromCounts(usage.prompt_tokens, usage.completion_tokens),
     new Meta(readString(data.id, ''), readString(data.model, '') || request.model(), rateLimits, null),
     data,
   );
