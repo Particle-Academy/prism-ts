@@ -4,6 +4,8 @@ import type { JsonObject } from '../../json.js';
 import { PrismError, PrismUrlRefused } from '../../errors.js';
 import { assertPublicUrl, dnsHostResolver } from '../../internal/public-url.js';
 import type { HostResolver } from '../../internal/public-url.js';
+import { requestPublicUrl } from '../../internal/public-request.js';
+import type { PublicResponse } from '../../internal/public-request.js';
 import { abortable, withRequestDeadline } from '../../http/deadline.js';
 
 export interface PublicFetchOptions {
@@ -248,7 +250,7 @@ export abstract class Media {
 
     const url = this.url;
     return withRequestDeadline({}, async (signal) => {
-      const response = await abortable(fetchOrRefuse(url, { signal }), signal);
+      const response = await abortable(sentOrRefused(url, () => globalThis.fetch(url, { signal })), signal);
 
       if (!response.ok) {
         void response.body?.cancel().catch(() => undefined);
@@ -267,7 +269,9 @@ export abstract class Media {
   /**
    * Opt-in URL guard: check the literal and all DNS answers before each hop.
    * Redirects are followed manually so their destinations are checked too.
-   * DNS resolution is not pinned to the connection; this is not a sandbox.
+   * Each request connects only to the addresses that were checked for it. It is
+   * sent with Node's own HTTP client, not with `globalThis.fetch`, which cannot
+   * be told where to connect, and it uses no proxy.
    */
   async fetchPublic(options: PublicFetchOptions = {}): Promise<this> {
     if (this.url === null) {
@@ -286,8 +290,9 @@ export abstract class Media {
     return withRequestDeadline({ timeout: options.timeout, signal: options.signal }, async (signal) => {
     let url = initialUrl;
     for (let hop = 0; hop <= maxRedirects; hop++) {
+      let addresses: readonly string[];
       try {
-        await abortable(assertPublicUrl(url, resolver), signal);
+        addresses = await abortable(assertPublicUrl(url, resolver), signal);
       } catch (error) {
         if (hop > 0 && error instanceof PrismUrlRefused) {
           throw new PrismUrlRefused('redirect_refused', 'The media URL redirected to a refused destination.');
@@ -295,7 +300,7 @@ export abstract class Media {
         throw error;
       }
       signal.throwIfAborted();
-      const response = await abortable(fetchOrRefuse(url, { redirect: 'manual', signal }, hop > 0), signal);
+      const response = await abortable(sentOrRefused(url, () => requestPublicUrl(url, addresses, signal), hop > 0), signal);
       const location = response.headers.get('location');
       if (response.status >= 300 && response.status < 400 && location !== null && location !== '') {
         // We do not consume redirect bodies; release their transport before
@@ -429,15 +434,15 @@ export function guessMimeType(path: string): string | null {
 }
 
 /**
- * `fetch`, with its refusal of a url it cannot send replaced: its own error
+ * `send`, with its refusal of a url it cannot send replaced: its own error
  * quotes the url, and with it any credentials, so it is not kept as a cause
  * either. The same for a redirect to something that is no url, which it quotes
  * in its cause beside the url it asked for. Any other failure is rethrown
  * untouched. `redirected`: this url came from a redirect.
  */
-async function fetchOrRefuse(url: string, init: RequestInit, redirected = false): Promise<Response> {
+async function sentOrRefused<T>(url: string, send: () => Promise<T>, redirected = false): Promise<T> {
   try {
-    return await globalThis.fetch(url, init);
+    return await send();
   } catch (error) {
     const refusal = error instanceof TypeError ? unsendable(url) : null;
     if (refusal === null) {
@@ -469,7 +474,7 @@ function unsendable(url: string): string | null {
  * whole. A declared content-length over the cap is refused before anything is read. The URL was one the caller does
  * not trust, so the size of its answer is not theirs to choose either.
  */
-async function boundedBody(response: Response, maxBytes: number): Promise<Uint8Array> {
+async function boundedBody(response: PublicResponse, maxBytes: number): Promise<Uint8Array> {
   const declared = response.headers.get('content-length');
   if (declared !== null && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
     await response.body?.cancel();

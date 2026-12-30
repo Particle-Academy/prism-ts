@@ -414,7 +414,14 @@ Injected transports own their timeout and cancellation behavior.
 
 `fetchPublic({ timeout, signal })` applies its total budget across address
 checks, redirects and body consumption. Its existing address policy and body
-cap still apply; Node fetch does not pin the checked DNS answers to a connection.
+cap still apply. Each request, redirects included, connects only to the addresses
+that were checked for it. It is sent with Node's own HTTP client, so a `fetch`,
+dispatcher, `http.globalAgent` or proxy your app has set does not apply to it:
+behind a proxy that is the only way out, download the media yourself and pass the
+bytes. Code that replaces parts of Node's `http` or `https` before Prism loads, or
+changes their classes or `net` and `tls` themselves, still applies, and so does
+`NODE_TLS_REJECT_UNAUTHORIZED=0`. In a test, use `Image.fromBase64()` or a local
+server with `fetch()`, not a stubbed `fetch`.
 
 Stream event timestamps now default to **Unix seconds**, including serialized
 events. To construct a JavaScript date, use `new Date(event.timestamp * 1000)`.
