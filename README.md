@@ -335,9 +335,10 @@ Injected transports own their timeout and cancellation behavior.
 checks, redirects and body consumption. Its existing address policy and body
 cap still apply. Each request, redirects included, connects only to the addresses
 that were checked for it. It is sent with Node's own HTTP client, so a `fetch`,
-dispatcher or proxy your app has set does not apply to it: behind a proxy that is
-the only way out, download the media yourself and pass the bytes. In a test, use
-`Image.fromBase64()` or a local server with `fetch()`, not a stubbed `fetch`.
+dispatcher, `http.globalAgent` or proxy your app has set does not apply to it:
+behind a proxy that is the only way out, download the media yourself and pass the
+bytes. In a test, use `Image.fromBase64()` or a local server with `fetch()`, not a
+stubbed `fetch`.
 
 Stream event timestamps now default to **Unix seconds**, including serialized
 events. To construct a JavaScript date, use `new Date(event.timestamp * 1000)`.
