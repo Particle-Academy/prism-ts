@@ -105,6 +105,9 @@ const ANSWERS: Readonly<Record<string, readonly [Serve, string]>> = {
   'zstd and more in one piece': [ends(packed('zstd', join(zstd, 'garbage'))), '120000 48a7766d65e3 null'],
   'zstd cut off': [ends(packed('zstd', zstd.subarray(0, 20))), 'TypeError undefined terminated +cause'],
   'empty zstd': [stays(packed('zstd', '')), 'TypeError undefined terminated +cause'],
+  'zstd, the transfer cut off': [ends(answer(['content-encoding: zstd', `content-length: ${zstd.length + 9}`], zstd.subarray(0, 20))), 'TypeError undefined terminated +cause'],
+  'zstd whole, the transfer cut off': [ends(answer(['content-encoding: zstd', `content-length: ${zstd.length + 9}`], zstd)), 'TypeError undefined terminated +cause'],
+  'zstd in chunks without their end': [ends(answer(['content-encoding: zstd', 'transfer-encoding: chunked'], join(`14${CRLF}`, zstd.subarray(0, 20), CRLF))), 'TypeError undefined terminated +cause'],
 };
 
 // Two rows end in another way than the value beside them, and this is what they give.
@@ -112,6 +115,13 @@ const OTHERWISE: Readonly<Record<string, string>> = {
   '100, then 200': '5 6105d6cc76af null',
   '304 with a location': 'PrismUrlRefused too_many_redirects The media URL redirected more than 5 times.',
 };
+
+// The zlib of Node 22 reports nothing when a zstd body ends too early, so there these two are empty images.
+const ON_NODE_22: Readonly<Record<string, string>> = {
+  'zstd cut off': '0 e3b0c44298fc null',
+  'empty zstd': '0 e3b0c44298fc null',
+};
+const now: Readonly<Record<string, string>> = process.versions.node.startsWith('22.') ? { ...OTHERWISE, ...ON_NODE_22 } : OTHERWISE;
 
 let internet: LocalInternet;
 beforeAll(async () => { internet = await LocalInternet.start(); });
@@ -131,7 +141,11 @@ it.each(Object.entries(ANSWERS))('%s', async (name, [serve, expected]) => {
     const error = thrown as Error & { code?: unknown };
     result = `${error.name} ${String(error.code)} ${error.message}${error.cause === undefined ? '' : ' +cause'}`;
   }
-  if (name in OTHERWISE) expect(expected).not.toBe(OTHERWISE[name]);
-  expect(result).toBe(OTHERWISE[name] ?? expected);
-  await vi.waitFor(() => { expect(internet.sockets.filter((socket) => !socket.destroyed)).toHaveLength(0); });
+  if (name in now) expect(expected).not.toBe(now[name]);
+  expect(result).toBe(now[name] ?? expected);
+  // Red when an end is still open after a second.
+  await vi.waitFor(() => {
+    expect(internet.open).toBe(0);
+    expect(internet.sockets.filter((socket) => !socket.destroyed)).toHaveLength(0);
+  });
 });
