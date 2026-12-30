@@ -104,10 +104,13 @@ function ipv6Bytes(address: string): number[] {
   });
 }
 
-/** Validate the literal and every DNS answer before the caller sends HTTP.
- * Resolution is not connection pinning: DNS rebinding remains possible.
+/**
+ * Validate the literal and every DNS answer before the caller sends HTTP.
+ * Returns the addresses that were checked. A name can be looked up differently
+ * a moment later, so the request goes to these and nowhere else
+ * (`requestPublicUrl()`).
  */
-export async function assertPublicUrl(url: string, resolver: HostResolver): Promise<void> {
+export async function assertPublicUrl(url: string, resolver: HostResolver): Promise<readonly string[]> {
   let parsed: URL;
   try {
     if (!/^https?:\/\//i.test(url)) throw new Error('Not an absolute HTTP URL');
@@ -118,11 +121,13 @@ export async function assertPublicUrl(url: string, resolver: HostResolver): Prom
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   if (isIP(host) !== 0) {
     assertPublicAddress(host);
-    return;
+    return [host];
   }
-  const addresses = await resolver.resolve(host);
+  // A copy: what is checked is what is returned, whatever the resolver does with its own list later.
+  const addresses = Array.from(await resolver.resolve(host), String);
   if (addresses.length === 0) {
     throw new PrismUrlRefused('host_did_not_resolve', 'The hostname did not resolve to a verifiable public address.');
   }
   for (const address of addresses) assertPublicAddress(address);
+  return addresses;
 }
