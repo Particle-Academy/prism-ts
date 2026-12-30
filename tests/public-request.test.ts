@@ -149,7 +149,7 @@ describe('a guarded media fetch connects to the checked addresses only', () => {
     }
   });
 
-  const lead = (host: string, port: number, secure: boolean, done: () => void): net.Socket => (secure ? tls.connect({ host, port, rejectUnauthorized: false }, done) : net.connect({ host, port }, done));
+  const lead = (host: string, port: number, secure: boolean, done: () => void): net.Socket => (secure ? tls.connect({ host, port }, done) : net.connect({ host, port }, done));
   class PlainByName extends http.Agent { override createConnection = (options: object, done: () => void): net.Socket => lead((options as { servername: string }).servername, 80, false, done); }
   class SecureByName extends https.Agent { override createConnection = (options: object, done: () => void): net.Socket => lead((options as { servername: string }).servername, 443, true, done); }
   class PlainByProxy extends http.Agent { override createConnection = (_options: object, done: () => void): net.Socket => lead('proxy.test', 3128, false, done); }
@@ -163,7 +163,8 @@ describe('a guarded media fetch connects to the checked addresses only', () => {
     ['cannot be made without arguments', () => new PlainWithArguments(must), () => new SecureWithArguments(must)],
   ])('does not use a global agent of the application whose class %s', async (_what, plain, secure) => {
     const [plainAgent, secureAgent] = [http.globalAgent, https.globalAgent];
-    internet.certify(['public.test']);
+    // Good for the proxy too, so that a request led there would really arrive.
+    internet.certify(['public.test', 'proxy.test']);
     http.globalAgent = plain();
     https.globalAgent = secure();
     try {
