@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import type * as Http from 'node:http';
@@ -7,6 +8,7 @@ import * as net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import * as tls from 'node:tls';
+import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -212,12 +214,12 @@ describe('a guarded media fetch connects to the checked addresses only', () => {
     expect(internet.contacts).toEqual([]);
   });
 
-  /** The package loaded anew, without the setup file's stand-in; `at` runs in the tick in which the import resolves. */
-  const loadedAnew = async (at: () => void = () => undefined): Promise<typeof Image> => {
+  /** The package loaded anew, without the setup file's stand-in. */
+  const loadedAnew = async (): Promise<typeof Image> => {
     vi.doUnmock('../src/internal/public-request.js');
     vi.resetModules();
 
-    return await import('../src/index.js').then((module) => { at(); return module.Image; });
+    return (await import('../src/index.js')).Image;
   };
   const getBuiltinModule = process.getBuiltinModule;
   afterEach(() => { process.getBuiltinModule = getBuiltinModule; });
@@ -235,25 +237,29 @@ describe('a guarded media fetch connects to the checked addresses only', () => {
     expect(internet.contacts).toEqual([{ host: '93.184.216.34', port: 80 }]);
   });
 
-  it('has taken Node\'s client by the time the import of the package resolves', async () => {
-    const [plain, secure] = [{ ...http }, { ...https }];
-    internet.certify(['public.test']);
-    let asked = 0;
-    const other = ((): never => { asked += 1; throw new Error('Not this one.'); }) as unknown;
-    try {
-      const Fresh = await loadedAnew(() => {
-        Object.assign(http, { Agent: PlainByName, request: other });
-        Object.assign(https, { Agent: SecureByName, request: other });
-        syncBuiltinESMExports();
-      });
-      for (const scheme of ['http', 'https']) expect(text(await Fresh.fromUrl(`${scheme}://public.test/x`).fetchPublic(answers({ 'public.test': ['93.184.216.34'] })))).toBe('image');
-    } finally {
-      Object.assign(http, { Agent: plain.Agent, request: plain.request });
-      Object.assign(https, { Agent: secure.Agent, request: secure.request });
-      syncBuiltinESMExports();
-    }
-    expect(asked).toBe(0);
-    expect(internet.contacts.map(({ host }) => host)).toEqual(['93.184.216.34', '93.184.216.34']);
+  it.each(['imported right after the package', 'run in the tick in which its import resolves'])('has taken Node\'s client before code %s', async (when) => {
+    // The built package in plain Node: the test runner pauses between two modules, and a late look would go unseen.
+    const built = new URL('../dist/index.js', import.meta.url).href;
+    const patch = `
+      for (const name of ['node:http', 'node:https']) {
+        const module = process.getBuiltinModule(name);
+        module.request = () => { console.log('another request'); throw new Error('Not this one.'); };
+        module.Agent = class { constructor() { console.log('another agent'); } };
+      }
+      process.getBuiltinModule('node:module').syncBuiltinESMExports();`;
+    const start = when.startsWith('imported')
+      ? `import { Image } from '${built}'; import 'data:text/javascript;base64,${Buffer.from(patch).toString('base64')}';`
+      : `const { Image } = await import('${built}').then((module) => { ${patch} return module; });`;
+    const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', `${start}
+      process.getBuiltinModule('node:net').Socket.prototype.connect = function (...args) {
+        console.log((Array.isArray(args[0]) ? args[0][0] : args[0]).host);
+        setImmediate(() => this.destroy(new Error('No connection in this test.')));
+        return this;
+      };
+      for (const scheme of ['http', 'https']) {
+        await Image.fromUrl(scheme + '://public.test/x').fetchPublic({ resolver: { resolve: () => ['93.184.216.34'] } }).catch(() => undefined);
+      }`], { windowsHide: true });
+    expect(stdout.trim().split('\n')).toEqual(['93.184.216.34', '93.184.216.34']);
   });
 });
 
