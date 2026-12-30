@@ -15,6 +15,14 @@ BREAKING CHANGE: On Anthropic, a request whose own cache marks Anthropic would r
 - Anthropic: the cache-mark walk is iterative and linear in the content's size. Replayed content nested deep enough (a tool's output among it) used to exhaust the stack while the request was built.
 - Anthropic: the model name (for system messages in the list) and a cache hint's TTL are trimmed as PHP's `trim()` trims them, space, tab, newline, carriage return, NUL and vertical tab and nothing else, in linear time. The regex trims were quadratic on a long run of those characters followed by any other character (CodeQL `js/polynomial-redos`).
 
+## 0.13.3 — 2026-12-29
+
+This version contains a security fix. Update soon.
+
+BREAKING CHANGE: `fetchPublic()` sends its requests with Node's own HTTP client. A `fetch`, dispatcher, `http.globalAgent` or proxy your app has set does not apply to it. Behind a proxy that is the only way out, download the media yourself and pass the bytes, for example with `Image.fromBase64()`. If you pass a `resolver`, the request goes to the addresses it returns, so it must return the real ones. In a test, use a local server with `fetch()`, or `Image.fromBase64()`, in place of a stubbed `fetch`.
+
+BREAKING CHANGE: When a request of `fetchPublic()` fails, the error is a `TypeError` with the same message as before, but its `cause` is an error of Node's HTTP client and has other codes, for example `ECONNRESET` in place of `UND_ERR_SOCKET`. If you decide on a retry by `error.cause.code`, add those codes. Port 0 is refused.
+
 ## 0.13.2 — 2026-12-28
 
 Upgrading from 0.13.0 or 0.13.1:
