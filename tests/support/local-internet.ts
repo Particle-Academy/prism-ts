@@ -40,7 +40,7 @@ export class LocalInternet {
   behaviour: (address: string) => Behaviour = () => 'accepts';
   respond: (request: IncomingMessage, response: ServerResponse, at: number) => void = (_request, response) => { response.end('image'); };
 
-  /** What a `raw` address does once the request has come. The default is nothing at all. */
+  /** What a `raw` address does with each request that has come. The default is nothing at all. */
   serve: (socket: Socket, request: string, at: number) => void = () => undefined;
 
   #plain!: Server;
@@ -92,9 +92,12 @@ export class LocalInternet {
     this.#raw = net.createServer((socket) => {
       let request = '';
       socket.on('data', (data) => {
-        const had = request.includes('\r\n\r\n');
         request += data.toString('latin1');
-        if (!had && request.includes('\r\n\r\n')) this.serve(socket, request, requests++);
+        for (let end = request.indexOf('\r\n\r\n'); end !== -1; end = request.indexOf('\r\n\r\n')) {
+          const one = request.slice(0, end + 4);
+          request = request.slice(end + 4);
+          this.serve(socket, one, requests++);
+        }
       });
     });
     for (const server of [this.#plain, this.#secure, this.#raw]) {

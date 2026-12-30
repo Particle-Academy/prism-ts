@@ -1,8 +1,8 @@
-import type { Agent as NodeAgent, IncomingMessage, RequestOptions, request as nodeRequest } from 'node:http';
+import type * as Http from 'node:http';
+import type * as Https from 'node:https';
 import { isIP } from 'node:net';
-import { Transform, pipeline } from 'node:stream';
-import type { Readable } from 'node:stream';
-import * as zlib from 'node:zlib';
+import type * as Stream from 'node:stream';
+import type * as Zlib from 'node:zlib';
 import { PrismError } from '../errors.js';
 
 /** What the guarded media fetch reads of an answer: the same members as on a `Response`. */
@@ -25,23 +25,46 @@ const REFUSED_PORTS: ReadonlySet<string> = new Set([
   990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ].map(String));
 
-/**
- * Node's own client, taken when this module is loaded: what the app puts in its
- * place on the `node:http` module object later does not apply here. Null where
- * the runtime has none.
- */
-interface Client { request: typeof nodeRequest; Agent: typeof NodeAgent }
-const taken = async (load: () => Promise<Client>): Promise<Client | null> => {
-  try {
-    const { request, Agent } = await load();
+interface Client { request: typeof Http.request; Agent: typeof Http.Agent }
+interface NodeModules {
+  http: Client;
+  https: Client;
+  stream: Pick<typeof Stream, 'Transform' | 'pipeline'>;
+  zlib: typeof Zlib;
+}
 
-    return { request, Agent };
-  } catch {
-    return null;
+/** Copies: what the app puts on these modules later does not apply here. */
+function copied(http: typeof Http, https: typeof Https, stream: typeof Stream, zlib: typeof Zlib): NodeModules {
+  return {
+    http: { request: http.request, Agent: http.Agent },
+    https: { request: https.request as Client['request'], Agent: https.Agent },
+    stream: { Transform: stream.Transform, pipeline: stream.pipeline },
+    zlib,
+  };
+}
+
+const NAMES = ['node:http', 'node:https', 'node:stream', 'node:zlib'] as const;
+
+/**
+ * The modules of Node that send a request and read its answer, or null where the
+ * runtime has none. Taken at once, while this module loads, so nothing of the
+ * app runs in between. Asked for by name and not imported: a runtime or a bundle
+ * without them still loads this package.
+ */
+function nodeModules(): NodeModules | null | Promise<NodeModules | null> {
+  const { process } = globalThis as { process?: { getBuiltinModule?: (id: string) => object | undefined } };
+  if (typeof process?.getBuiltinModule === 'function') {
+    const [http, https, stream, zlib] = NAMES.map((id) => process.getBuiltinModule!(id));
+
+    return http && https && stream && zlib ? copied(http as typeof Http, https as typeof Https, stream as typeof Stream, zlib as typeof Zlib) : null;
   }
-};
-const HTTP = taken(() => import('node:http'));
-const HTTPS = taken(() => import('node:https') as Promise<Client>);
+
+  // Before Node 22.3. A little later than the above, which cannot be helped there. The names are not written into the
+  // import, so that no bundler has to find these modules.
+  return Promise.all(NAMES.map(async (id): Promise<unknown> => await import(/* webpackIgnore: true */ /* @vite-ignore */ id)))
+    .then((modules) => copied(...modules as [typeof Http, typeof Https, typeof Stream, typeof Zlib]), () => null);
+}
+const NODE = nodeModules();
 
 /** More codings than this in one answer are refused. */
 const MAX_CODINGS = 5;
@@ -65,12 +88,12 @@ export async function requestPublicUrl(url: string, addresses: readonly string[]
   if (addresses.length === 0 || addresses.some((address) => isIP(address) === 0)) throw failed(new Error('no address to connect to'));
 
   const secure = target.protocol === 'https:';
-  const client = await (secure ? HTTPS : HTTP);
+  const node = await NODE;
   // Never through `fetch` instead: it would look the name up again.
-  if (client === null) throw PrismError.unfetchableMedia('this runtime cannot connect to a given address');
+  if (node === null) throw PrismError.unfetchableMedia('this runtime cannot connect to a given address');
   signal.throwIfAborted();
 
-  const options: RequestOptions & { servername: string } = {
+  const options: Http.RequestOptions & { servername: string } = {
     port: target.port === '' ? (secure ? 443 : 80) : Number(target.port),
     path: `${target.pathname}${target.search}`,
     method: 'GET',
@@ -91,7 +114,7 @@ export async function requestPublicUrl(url: string, addresses: readonly string[]
   for (const [at, address] of addresses.entries()) {
     const last = at === addresses.length - 1;
     try {
-      return answer(await send(client, { ...options, host: address }, last ? CONNECT_MS : NEXT_ADDRESS_MS), signal);
+      return answer(await send(secure ? node.https : node.http, { ...options, host: address }, last ? CONNECT_MS : NEXT_ADDRESS_MS), signal, node);
     } catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof NotConnected)) throw failed(error);
@@ -112,7 +135,7 @@ function failed(cause: unknown): TypeError {
  * Settles whatever happens. A request ends with `response`, with `error`, or
  * with neither (an answer that switches protocols), and always with `close`.
  */
-function send(client: Client, options: RequestOptions, patience: number): Promise<IncomingMessage> {
+function send(client: Client, options: Http.RequestOptions, patience: number): Promise<Http.IncomingMessage> {
   return new Promise((resolve, reject) => {
     let connected = false;
     // Node's own agent, new for this request: with `agent: false` the class of the app's global agent would make the
@@ -147,7 +170,7 @@ function send(client: Client, options: RequestOptions, patience: number): Promis
   });
 }
 
-function answer(incoming: IncomingMessage, signal: AbortSignal): PublicResponse {
+function answer(incoming: Http.IncomingMessage, signal: AbortSignal, node: NodeModules): PublicResponse {
   const status = incoming.statusCode ?? 0;
   const headers = new Headers();
   try {
@@ -158,9 +181,9 @@ function answer(incoming: IncomingMessage, signal: AbortSignal): PublicResponse 
       incoming.destroy();
       return { ...found, body: null };
     }
-    const decoders = decodersOf(headers.get('content-encoding'));
+    const decoders = decodersOf(headers.get('content-encoding'), node);
     // A failure of one stream reaches the reader through the last one, and ending one ends them all.
-    if (decoders.length > 0) pipeline([incoming, ...decoders], () => undefined);
+    if (decoders.length > 0) node.stream.pipeline([incoming, ...decoders], () => undefined);
     return { ...found, body: bodyOf(incoming, decoders.at(-1) ?? incoming, signal) };
   } catch (error) {
     incoming.destroy();
@@ -169,7 +192,7 @@ function answer(incoming: IncomingMessage, signal: AbortSignal): PublicResponse 
 }
 
 /** What `last` gives, read only as far as it is asked for. The connection is closed as soon as the body ends, fails or is cancelled. */
-function bodyOf(incoming: IncomingMessage, last: Readable, signal: AbortSignal): ReadableStream<Uint8Array<ArrayBuffer>> {
+function bodyOf(incoming: Http.IncomingMessage, last: Stream.Readable, signal: AbortSignal): ReadableStream<Uint8Array<ArrayBuffer>> {
   // An error nobody is reading for must not end the process.
   for (const stream of new Set([incoming, last])) stream.on('error', () => undefined);
   const chunks = last[Symbol.asyncIterator]() as AsyncIterator<Uint8Array<ArrayBuffer>>;
@@ -195,14 +218,15 @@ function bodyOf(incoming: IncomingMessage, last: Readable, signal: AbortSignal):
 }
 
 /** What undoes the codings of a body, the last one first. A body with a coding this does not know is given as it came. */
-function decodersOf(encoding: string | null): Transform[] {
+function decodersOf(encoding: string | null, { stream, zlib }: NodeModules): Stream.Transform[] {
   const codings = (encoding ?? '').toLowerCase().split(',').map((coding) => coding.trim()).filter((coding) => coding !== '');
   if (codings.length > MAX_CODINGS) throw new Error('too many content codings');
-  const decoders: Transform[] = [];
+  const sync = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
+  const decoders: Stream.Transform[] = [];
   for (const coding of codings.reverse()) {
     // Flushed as `fetch` does it: a body cut off inside a coding gives what was read of it.
-    if (coding === 'gzip' || coding === 'x-gzip') decoders.push(zlib.createGunzip(SYNC));
-    else if (coding === 'deflate') decoders.push(new Inflate());
+    if (coding === 'gzip' || coding === 'x-gzip') decoders.push(zlib.createGunzip(sync));
+    else if (coding === 'deflate') decoders.push(inflate(stream, (first) => ((first & 0x0f) === 8 ? zlib.createInflate(sync) : zlib.createInflateRaw(sync))));
     else if (coding === 'br') decoders.push(zlib.createBrotliDecompress({ flush: zlib.constants.BROTLI_OPERATION_FLUSH, finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH }));
     // Not in every Node 22.
     else if (coding === 'zstd' && typeof zlib.createZstdDecompress === 'function') decoders.push(zlib.createZstdDecompress({ flush: zlib.constants.ZSTD_e_continue, finishFlush: zlib.constants.ZSTD_e_end }));
@@ -212,37 +236,34 @@ function decodersOf(encoding: string | null): Transform[] {
   return decoders;
 }
 
-const SYNC = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
-
 /** `deflate`, which servers send with the zlib header and without it. The first byte tells which. What comes after its end is ignored. */
-class Inflate extends Transform {
-  #inner: Transform | null = null;
+function inflate({ Transform }: NodeModules['stream'], create: (first: number) => Stream.Transform): Stream.Transform {
+  let inner: Stream.Transform | null = null;
 
-  override _transform(chunk: Buffer, _encoding: BufferEncoding, done: () => void): void {
-    if (this.#inner === null) {
-      if (chunk.length === 0) return done();
-      this.#inner = (chunk[0]! & 0x0f) === 8 ? zlib.createInflate(SYNC) : zlib.createInflateRaw(SYNC);
-      this.#inner.on('data', (data: Buffer) => { if (!this.push(data)) this.#inner!.pause(); });
-      // Here, not in _flush(): the packed data can end before the body does, and a write after that is never answered.
-      this.#inner.once('end', () => this.push(null));
-      this.#inner.on('error', (error) => this.destroy(error));
-    }
-    this.#inner.write(chunk, () => done());
-  }
-
-  override _read(size: number): void {
-    this.#inner?.resume();
-    super._read(size);
-  }
-
-  override _flush(done: () => void): void {
-    if (this.#inner === null || this.#inner.readableEnded) return done();
-    this.#inner.once('end', () => done());
-    this.#inner.end();
-  }
-
-  override _destroy(error: Error | null, done: (error: Error | null) => void): void {
-    this.#inner?.destroy();
-    done(error);
-  }
+  return new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      if (inner === null) {
+        if (chunk.length === 0) return done();
+        inner = create(chunk[0]!);
+        inner.on('data', (data: Buffer) => { if (!this.push(data)) inner!.pause(); });
+        // Here, not in flush(): the packed data can end before the body does, and a write after that is never answered.
+        inner.once('end', () => this.push(null));
+        inner.on('error', (error) => this.destroy(error));
+      }
+      inner.write(chunk, () => done());
+    },
+    read(size) {
+      inner?.resume();
+      Transform.prototype._read.call(this, size);
+    },
+    flush(done) {
+      if (inner === null || inner.readableEnded) return done();
+      inner.once('end', () => done());
+      inner.end();
+    },
+    destroy(error, done) {
+      inner?.destroy();
+      done(error);
+    },
+  });
 }

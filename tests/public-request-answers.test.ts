@@ -66,7 +66,7 @@ const ANSWERS: Readonly<Record<string, readonly [Serve, string]>> = {
   '204 with a length': [stays(answer(['content-length: 5'], 'image', 'HTTP/1.1 204 No')), '0 e3b0c44298fc null'],
   '205 with a body': [stays(answer(['content-length: 5'], 'image', 'HTTP/1.1 205 R')), '0 e3b0c44298fc null'],
   '304': [stays(answer([], '', 'HTTP/1.1 304 N')), 'PrismError unfetchable_media Could not fetch the media payload: the server responded 304.'],
-  '304 with a location': [stays(answer(['location: /x'], '', 'HTTP/1.1 304 N')), 'TimeoutError 23 Prism request timed out.'],
+  '304 with a location': [stays(answer(['location: /x'], '', 'HTTP/1.1 304 N')), 'PrismUrlRefused too_many_redirects The media URL redirected more than 5 times.'],
   '300 without a location': [stays(answer(['content-length: 5'], 'image', 'HTTP/1.1 300 M')), 'PrismError unfetchable_media Could not fetch the media payload: the server responded 300.'],
   '206': [stays(answer(['content-length: 5'], 'image', 'HTTP/1.1 206 P')), '5 6105d6cc76af null'],
   '999': [stays(answer(['content-length: 5'], 'image', 'HTTP/1.1 999 P')), 'PrismError unfetchable_media Could not fetch the media payload: the server responded 999.'],
@@ -110,10 +110,9 @@ const ANSWERS: Readonly<Record<string, readonly [Serve, string]>> = {
   'zstd in chunks without their end': [ends(answer(['content-encoding: zstd', 'transfer-encoding: chunked'], join(`14${CRLF}`, zstd.subarray(0, 20), CRLF))), 'TypeError undefined terminated +cause'],
 };
 
-// Two rows end in another way than the value beside them, and this is what they give.
+// One row ends in another way than the value beside it, and this is what it gives.
 const OTHERWISE: Readonly<Record<string, string>> = {
   '100, then 200': '5 6105d6cc76af null',
-  '304 with a location': 'PrismUrlRefused too_many_redirects The media URL redirected more than 5 times.',
 };
 
 // The zlib of Node 22 reports nothing when a zstd body ends too early, so there these two are empty images.

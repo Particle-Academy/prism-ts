@@ -22,7 +22,7 @@ const https = createRequire(import.meta.url)('node:https') as { Agent: typeof Ht
 let internet: LocalInternet;
 beforeAll(async () => { internet = await LocalInternet.start(); });
 beforeEach(() => { internet.forget(); });
-afterEach(() => { vi.unstubAllGlobals(); vi.doUnmock('node:http'); });
+afterEach(() => { vi.unstubAllGlobals(); });
 afterAll(async () => { await internet.stop(); });
 
 const answers = (table: Record<string, readonly string[]>): PublicFetchOptions => ({ resolver: { resolve: (host) => table[host] ?? [] } });
@@ -212,14 +212,48 @@ describe('a guarded media fetch connects to the checked addresses only', () => {
     expect(internet.contacts).toEqual([]);
   });
 
-  it('is refused, and not sent another way, where Node\'s HTTP client is missing', async () => {
-    vi.doMock('node:http', () => { throw new Error('No such module.'); });
+  /** The package loaded anew, without the setup file's stand-in; `at` runs in the tick in which the import resolves. */
+  const loadedAnew = async (at: () => void = () => undefined): Promise<typeof Image> => {
     vi.doUnmock('../src/internal/public-request.js');
     vi.resetModules();
-    const { Image: Fresh } = await import('../src/index.js');
-    const error = await failure(Fresh.fromUrl('http://public.test/x').fetchPublic(answers({ 'public.test': ['93.184.216.34'] })));
+
+    return await import('../src/index.js').then((module) => { at(); return module.Image; });
+  };
+  const getBuiltinModule = process.getBuiltinModule;
+  afterEach(() => { process.getBuiltinModule = getBuiltinModule; });
+
+  it.each(['node:http', 'node:https', 'node:stream', 'node:zlib'])('is refused, and not sent another way, where %s is missing', async (missing) => {
+    process.getBuiltinModule = ((id: string) => (id === missing ? undefined : getBuiltinModule(id))) as typeof getBuiltinModule;
+    const error = await failure((await loadedAnew()).fromUrl('http://public.test/x').fetchPublic(answers({ 'public.test': ['93.184.216.34'] })));
     expect(error).toMatchObject({ code: 'unfetchable_media', message: 'Could not fetch the media payload: this runtime cannot connect to a given address.' });
     expect(internet.contacts).toEqual([]);
+  });
+
+  it('is sent the same way where the runtime cannot be asked for a module by name', async () => {
+    process.getBuiltinModule = undefined as unknown as typeof getBuiltinModule;
+    expect(text(await (await loadedAnew()).fromUrl('http://public.test/x').fetchPublic(answers({ 'public.test': ['93.184.216.34'] })))).toBe('image');
+    expect(internet.contacts).toEqual([{ host: '93.184.216.34', port: 80 }]);
+  });
+
+  it('has taken Node\'s client by the time the import of the package resolves', async () => {
+    const [plain, secure] = [{ ...http }, { ...https }];
+    internet.certify(['public.test']);
+    let asked = 0;
+    const other = ((): never => { asked += 1; throw new Error('Not this one.'); }) as unknown;
+    try {
+      const Fresh = await loadedAnew(() => {
+        Object.assign(http, { Agent: PlainByName, request: other });
+        Object.assign(https, { Agent: SecureByName, request: other });
+        syncBuiltinESMExports();
+      });
+      for (const scheme of ['http', 'https']) expect(text(await Fresh.fromUrl(`${scheme}://public.test/x`).fetchPublic(answers({ 'public.test': ['93.184.216.34'] })))).toBe('image');
+    } finally {
+      Object.assign(http, { Agent: plain.Agent, request: plain.request });
+      Object.assign(https, { Agent: secure.Agent, request: secure.request });
+      syncBuiltinESMExports();
+    }
+    expect(asked).toBe(0);
+    expect(internet.contacts.map(({ host }) => host)).toEqual(['93.184.216.34', '93.184.216.34']);
   });
 });
 
