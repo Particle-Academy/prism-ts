@@ -30,8 +30,11 @@ const text = (image: Image): string => new TextDecoder().decode(image.rawContent
 const failure = async (attempt: Promise<unknown>): Promise<Error & { code?: string; cause?: Error & { code?: string } }> =>
   await attempt.then(() => { throw new Error('It did not fail.'); }, (error: unknown) => error as Error & { code?: string; cause?: Error & { code?: string } });
 const settled = async (): Promise<void> => {
-  await vi.waitFor(() => { expect(internet.open).toBe(0); });
-  expect(internet.sockets.filter((socket) => !socket.destroyed)).toHaveLength(0);
+  await vi.waitFor(() => {
+    expect(internet.open).toBe(0);
+    // Each end closes on its own, one a moment after the other.
+    expect(internet.sockets.filter((socket) => !socket.destroyed)).toHaveLength(0);
+  });
 };
 
 describe('a guarded media fetch connects to the checked addresses only', () => {
@@ -497,7 +500,8 @@ describe('the limits of a guarded media fetch on a real connection', () => {
     const image = await Image.fromUrl('http://public.test/x').fetchPublic(resolved);
     const platform = Image.fromUrl('http://127.0.0.1:1234/x');
     await platform.fetch();
-    expect(Buffer.from(image.rawContent()!)).toEqual(Buffer.from(platform.rawContent()!));
+    // The `fetch` of Node 22 gives a zstd body as it came, although its zlib can unpack it.
+    if (coding !== 'zstd' || !Buffer.from(platform.rawContent()!).equals(sent)) expect(Buffer.from(image.rawContent()!)).toEqual(Buffer.from(platform.rawContent()!));
     expect(Buffer.from(image.rawContent()!)).toEqual(png);
     expect(image.mimeType()).toBe('image/png');
   });
