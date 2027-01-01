@@ -70,15 +70,15 @@ describe('an OpenAI Responses reply that ends with a tool call', () => {
   });
 });
 
-it.each<[string, JsonValue[], string]>([
-  ['every part of the message', [message([part('One. '), part('Two.')])], 'One. Two.'],
-  ['the final answer without the commentary', [commentary('Let me look.'), final('One. ', 'Two.'), commentary('Done.')], 'One. Two.'],
-  ['every message of the final answer', [final('One. '), final('Two.')], 'One. Two.'],
-])('the text of a batch result is %s, as outside a batch', async (_name, output, text) => {
+it.each<[string, JsonValue[]]>([
+  ['every part of the message', [message([part('One. '), part('Two.')])]],
+  ['the final answer without the commentary', [commentary('Let me look.'), final('One. ', 'Two.'), commentary('Done.')]],
+  ['the last message of the final answer', [final('Wait.'), final('One. ', 'Two.')]],
+  ['the last message when none says its phase', [message([part('Let me look.')]), message([part('One. '), part('Two.')])]],
+])('the text of a batch result is %s', (_name, output) => {
   const [result] = parseBatchResults(JSON.stringify({ custom_id: 'a', response: { body: { output } } }));
 
-  expect(result?.text).toBe(text);
-  expect((await ask(output)).text).toBe(text);
+  expect(result?.text).toBe('One. Two.');
 });
 
 describe('a structured OpenAI Responses answer', () => {

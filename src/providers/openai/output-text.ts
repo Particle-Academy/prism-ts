@@ -5,9 +5,9 @@ import { lastOutputItem } from './maps/finish-reason-map.js';
 /**
  * The reply text, as the reference reads it: every text part, in order, of the
  * messages of the final answer, or of every message when none is labelled as
- * the final answer. Without a message, that of the last output item. A
- * structured answer is read from the last of those messages alone: two of them
- * joined would be no JSON.
+ * the final answer. Without a message, that of the last output item. With
+ * `lastMessageOnly`, that of the last of those messages alone: a structured
+ * answer (two joined would be no JSON) and a batch result.
  */
 export function outputText(data: JsonObject, lastMessageOnly = false): string {
   const messages = readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message');

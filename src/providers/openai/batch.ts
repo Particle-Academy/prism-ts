@@ -194,11 +194,12 @@ export function parseBatchResultItem(data: JsonObject): BatchResultItem {
 }
 
 /**
- * The assistant's text, from either API shape. A Responses body is read as the
- * same reply outside a batch is.
+ * The assistant's text, from either API shape. Of a Responses body, every text
+ * part of the last message of the answer: an unlabelled one in front of it may
+ * be what the model wrote before it used a tool.
  */
 function extractText(body: JsonObject): string {
-  const text = outputText(body);
+  const text = outputText(body, true);
 
   if (text !== '') {
     return text;
