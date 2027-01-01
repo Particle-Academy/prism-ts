@@ -80,8 +80,13 @@ export function mapFinishReason(data: JsonObject): FinishReason {
   const type = readString(last.type, '');
   const reason = mapFinishReasonFromOutput(readString(last.status, ''), type);
 
-  // A function call in front of a tool OpenAI ran is still to be answered.
-  return reason === FinishReason.Stop && RUN_BY_OPENAI.includes(type) && readArray(data.output).some((item) => isJsonObject(item) && item.type === 'function_call')
+  // A call in front of a tool OpenAI ran is still for the app to answer.
+  return reason === FinishReason.Stop && RUN_BY_OPENAI.includes(type) && readArray(data.output).filter(isJsonObject).some((item) => isForTheApp(readString(item.type, '')))
     ? FinishReason.ToolCalls
     : reason;
+}
+
+/** Whether an item of this type is a call that OpenAI leaves to the app. */
+function isForTheApp(type: string): boolean {
+  return type.endsWith('_call') && !RUN_BY_OPENAI.includes(type);
 }
