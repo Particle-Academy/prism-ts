@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FinishReason, ObjectSchema, Prism, StreamEndEvent, StringSchema, TextDeltaEvent, parseBatchResults } from '../src/index.js';
+import { FinishReason, ObjectSchema, Prism, PrismError, StreamEndEvent, StringSchema, TextDeltaEvent, parseBatchResults } from '../src/index.js';
 import type { HttpTransport, JsonObject, JsonValue } from '../src/index.js';
 
 /** An OpenAI Responses answer may come in several text parts and in several messages. */
@@ -48,6 +48,25 @@ describe('the text of an OpenAI Responses answer', () => {
 
     expect(response.text).toBe('One. Two.');
     expect(response.finishReason).toBe(FinishReason.ContentFilter);
+  });
+});
+
+describe('an OpenAI Responses reply that ends with a tool call', () => {
+  const item = (type: string, more: JsonObject = {}): JsonObject => ({ type, id: 'x_1', status: 'completed', ...more });
+  const ending = async (output: JsonValue[]): Promise<string> =>
+    ask(output).then((response) => `${response.finishReason}: ${response.text}`, (error: unknown) => (error instanceof PrismError ? error.code : String(error)));
+
+  it.each(['web_search_call', 'file_search_call', 'code_interpreter_call', 'image_generation_call', 'mcp_call'])('a %s, which OpenAI ran itself: the answer is finished', async (type) => {
+    expect(await ending([message([part('One.')]), item(type)])).toBe('stop: One.');
+    expect(await ending([item(type)])).toBe('stop: ');
+  });
+
+  it.each(['function_call', 'computer_call', 'custom_tool_call', 'local_shell_call', 'a_new_call'])('a %s, which the app has to run: refused, as Prism runs no tools here', async (type) => {
+    expect(await ending([message([part('One.')]), item(type, { call_id: 'call_1', name: 'lookup', arguments: '{}' })])).toBe('tool_loop_not_supported');
+  });
+
+  it('a function call in front of a tool OpenAI ran still has to be run', async () => {
+    expect(await ending([item('function_call', { call_id: 'call_1', name: 'lookup', arguments: '{}' }), item('web_search_call', { id: 'ws_1' })])).toBe('tool_loop_not_supported');
   });
 });
 

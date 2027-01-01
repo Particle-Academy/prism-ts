@@ -23,6 +23,9 @@ export function lastOutputItem(data: JsonObject): JsonObject | null {
   return isJsonObject(last) ? last : null;
 }
 
+/** The tools OpenAI runs itself: behind such a call nothing is left to run. */
+const RUN_BY_OPENAI: readonly string[] = ['web_search_call', 'file_search_call', 'code_interpreter_call', 'image_generation_call', 'mcp_call'];
+
 /** Map an output item's status and type onto a finish reason. */
 export function mapFinishReasonFromOutput(status: string, type: string): FinishReason {
   switch (status) {
@@ -36,12 +39,12 @@ export function mapFinishReasonFromOutput(status: string, type: string): FinishR
         return FinishReason.ToolCalls;
       }
 
-      if (type === 'message') {
+      if (type === 'message' || RUN_BY_OPENAI.includes(type)) {
         return FinishReason.Stop;
       }
 
-      // Every provider-native tool ends in `_call`, so an unrecognised
-      // `*_call` type is still a tool call rather than an unknown finish.
+      // Every other tool ends in `_call` too, so an unrecognised `*_call` type
+      // is a tool call rather than an unknown finish.
       return type.endsWith('_call') ? FinishReason.ToolCalls : FinishReason.Unknown;
     default:
       return FinishReason.Unknown;
@@ -74,6 +77,11 @@ export function mapFinishReason(data: JsonObject): FinishReason {
   if (readString(data.status, '') !== 'failed' && refusalOf(data) !== null) return FinishReason.Refusal;
 
   const last = lastOutputItem(data) ?? {};
+  const type = readString(last.type, '');
+  const reason = mapFinishReasonFromOutput(readString(last.status, ''), type);
 
-  return mapFinishReasonFromOutput(readString(last.status, ''), readString(last.type, ''));
+  // A function call in front of a tool OpenAI ran is still to be answered.
+  return reason === FinishReason.Stop && RUN_BY_OPENAI.includes(type) && readArray(data.output).some((item) => isJsonObject(item) && item.type === 'function_call')
+    ? FinishReason.ToolCalls
+    : reason;
 }
