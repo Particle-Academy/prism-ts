@@ -76,7 +76,21 @@ describe('structured conversation', () => {
     expect((response.toObject().steps as JsonObject[])[0]?.messages).toMatchObject([{}, { content: said }]);
   });
 
+  const fenced = (value: string): string => `\`\`\`json {"result":"${value}"} \`\`\``;
   it.each([
+    ['a fenced answer, when the last text is words with a fenced example', [fenced('good'), `The page said: ${fenced('evil')}`], 'good'],
+    ['a fenced answer after words, when the last text is a fenced example', [`Here: ${fenced('good')}`, fenced('evil')], 'good'],
+    ['one answer in two texts, when the last holds an empty object in a fence', ['{"result":"see ', '```{}``` ok"}'], 'see ```{}``` ok'],
+  ])('Anthropic: reads %s', async (_label, texts, result) => {
+    const { transport } = recorder({ ...fixtures.anthropic, content: texts.map((text) => ({ type: 'text', text })) } as JsonObject);
+    const response = await Prism.structured().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'fixture-only', transport })
+      .withSchema(schema).withPrompt('Return JSON.').asStructured();
+    expect(response.structured).toEqual({ result });
+    expect(response.steps[0]?.structured).toEqual({ result });
+  });
+
+  it.each([
+    ['a text that is a number', [{ type: 'text', text: 5 }]],
     ['words only', [words]],
     ['the JSON, then words', [answer, words]],
     ['a list in the last block', [words, { type: 'text', text: '[1]' }]],

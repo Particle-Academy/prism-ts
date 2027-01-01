@@ -61,7 +61,8 @@ function firstFencedBlock(text: string): string | null {
   return close === -1 ? null : text.slice(start, close);
 }
 
-function parseObject(candidate: string): JsonObject | null {
+/** The whole text as one JSON object, or null: no fence is looked for. */
+export function parseObject(candidate: string): JsonObject | null {
   const trimmed = candidate.trim();
 
   if (trimmed === '') {
