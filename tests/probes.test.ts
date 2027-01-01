@@ -112,9 +112,11 @@ describe('the corpus itself', () => {
     // change only harness suites, which this runner does not run. 0.1.53 also
     // changes suites it does run: it adds provider-replay-request row rpl-0009
     // (rpl-0008 changes in its notes only), adds and corrects text-errors rows,
-    // and names rpl-0009 in the probe declarations.
+    // and names rpl-0009 in the probe declarations. 0.1.54 adds rows to two
+    // suites it runs: openai-text-response trs-0009..0011 and
+    // structured-response str-0011.
     // The runnable inventory below is the same as 0.1.29's, which is what this asserts.
-    const reviewedAfter029 = Array.from({ length: 24 }, (_, i) => `0.1.${30 + i}`);
+    const reviewedAfter029 = Array.from({ length: 25 }, (_, i) => `0.1.${30 + i}`);
     expect(['0.1.13', '0.1.14', '0.1.15', '0.1.16', '0.1.17', '0.1.18', '0.1.19', '0.1.20', '0.1.21', '0.1.22', '0.1.23', '0.1.24', '0.1.25', '0.1.26', '0.1.27', '0.1.28', '0.1.29', ...reviewedAfter029]).toContain(corpus.version);
     const structuredSuites = ['0.1.14', '0.1.15', '0.1.16', '0.1.17', '0.1.18', '0.1.19', '0.1.20', '0.1.21', '0.1.22', '0.1.23', '0.1.24', '0.1.25', '0.1.26', '0.1.27', '0.1.28', '0.1.29', ...reviewedAfter029].includes(corpus.version)
       ? ['mistral-structured-response', 'structured-response']
