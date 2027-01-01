@@ -303,7 +303,7 @@ export class OpenAI extends Provider {
           for (const [at, { messageId, id, timestamp }] of held.entries()) {
             yield new ToolCallEvent(received[at]!, messageId || calls[at]!.itemId, id, timestamp);
           }
-          if (refusal.size > 0) event = new StreamEndEvent(FinishReason.Refusal, event.usage, event.id, event.timestamp, event.usageMissing, { refusal: [...refusal.values()].join('') });
+          if (refusal.size > 0) event = new StreamEndEvent(FinishReason.Refusal, event.usage, event.id, event.timestamp, event.usageMissing, { ...event.additionalContent, refusal: [...refusal.values()].join('') });
         }
         yield event;
         return;

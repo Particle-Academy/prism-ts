@@ -189,3 +189,16 @@ describe('the phase of an OpenAI Responses answer', () => {
     expect(sent[0]).not.toHaveProperty('phase');
   });
 });
+
+it('a streamed refusal keeps the phase at the end of the stream', async () => {
+  const refused = message([{ type: 'refusal', refusal: 'No.' }], { id: 'msg_2', phase: 'final_answer' });
+  const events = await streaming([
+    created,
+    { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'One.' },
+    { type: 'response.refusal.delta', item_id: 'msg_2', output_index: 1, content_index: 0, delta: 'No.' },
+    { type: 'response.refusal.done', item_id: 'msg_2', output_index: 1, content_index: 0, refusal: 'No.' },
+    completed([commentary('One.'), refused]),
+  ]);
+
+  expect(events.at(-1)).toMatchObject({ finishReason: FinishReason.Refusal, additionalContent: { phase: 'final_answer', refusal: 'No.' } });
+});
