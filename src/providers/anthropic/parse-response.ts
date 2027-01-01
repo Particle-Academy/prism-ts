@@ -177,6 +177,17 @@ function outputText(content: readonly JsonValue[]): string {
     .join('');
 }
 
+/**
+ * The last text block of a reply: a structured answer is read from it first.
+ *
+ * Claude can write words around a tool the provider ran, in blocks of their
+ * own, so the JSON is in the last one. It can also write the JSON in several
+ * blocks, with thinking between them; then only all of them together are it.
+ */
+export function lastText(data: JsonObject): string {
+  return readString(readArray(data.content).filter(isJsonObject).filter((block) => block.type === 'text').at(-1)?.text, '');
+}
+
 /** The blocks, where a tool_use that came with no usable id has one of its own (receivedCallIds()): the call and its stored block share it. */
 function withCallIds(content: readonly JsonValue[], history: readonly string[]): JsonValue[] {
   const isCall = (block: JsonValue): block is JsonObject => isJsonObject(block) && block.type === 'tool_use';

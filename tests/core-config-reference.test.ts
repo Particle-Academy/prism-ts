@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Anthropic, FimRequest, Mistral, OpenAI, TextRequest } from '../src/index.js';
+import { Anthropic, FimRequest, Mistral, OpenAI, Prism, TextRequest } from '../src/index.js';
 import type { HttpRequest, HttpTransport, JsonObject, JsonValue } from '../src/index.js';
 
 interface Case {
@@ -22,15 +22,20 @@ interface Case {
 // results; independent prewritten predictions were checked before generation.
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/provider-configuration.json', import.meta.url), 'utf8')) as {
   environment_names: string[];
-  cases: { id: string; given: Omit<Case, 'id' | 'expected'>; result: { php: Case['expected'] } }[];
+  cases: { id: string; given: Omit<Case, 'id' | 'expected'>; result: { php: Case['expected']; ts: Case['expected'] } }[];
 };
 const providers = { anthropic: Anthropic, openai: OpenAI, mistral: Mistral };
 const names: Record<string, string> = { api_key: 'apiKey', version: 'apiVersion', anthropic_beta: 'betaFeatures', api_format: 'apiFormat' };
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+// PHP refuses an empty address when the provider is set up; the provider class
+// of this port keeps it and a request through Prism is refused, so nothing is sent either way. Those rows
+// are checked against this port's own recorded value.
+const phpRefusesTheUrl = fixture.cases.filter((entry) => entry.result.php.error === 'PrismUrlRefused');
+
 describe('installed PHP configuration observations', () => {
   for (const entry of fixture.cases) {
-    const row = { id: entry.id, ...entry.given, expected: entry.result.php };
+    const row = { id: entry.id, ...entry.given, expected: phpRefusesTheUrl.includes(entry) ? entry.result.ts : entry.result.php };
     it(row.id, async () => {
       vi.stubGlobal('fetch', () => { throw new Error('Unowned fetch in configuration corpus.'); });
       for (const name of fixture.environment_names) vi.stubEnv(name, undefined);
@@ -71,6 +76,17 @@ describe('installed PHP configuration observations', () => {
       expect(body.thinking ?? null).toEqual(row.expected.thinking);
     });
   }
+
+  it('refuses a request with the empty address PHP refuses at setup, and sends nothing', async () => {
+    expect(phpRefusesTheUrl.map((entry) => entry.id)).toEqual(['cfg-0011', 'cfg-0035', 'cfg-0065']);
+    for (const { given } of phpRefusesTheUrl) {
+      let sent = 0;
+      const transport: HttpTransport = () => { sent += 1; return Promise.reject(new Error('A request left.')); };
+      const ask = async (): Promise<unknown> => Prism.text().using(given.provider ?? '', 'fixture', { apiKey: 'synthetic', url: '', transport }).withPrompt('q').asText();
+      await expect(ask()).rejects.toMatchObject({ code: 'scheme_not_allowed' });
+      expect(sent).toBe(0);
+    }
+  });
 
   it('does not consume or warn about a legacy beta when explicit null wins', () => {
     vi.stubEnv('ANTHROPIC_BETA', 'canonical-secret');

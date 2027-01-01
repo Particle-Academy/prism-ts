@@ -33,32 +33,27 @@ export function parseRateLimits(headers: Readonly<Record<string, string>>): Prov
   return rateLimits;
 }
 
+const UNITS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000 } as const;
+
 /**
- * OpenAI reports a reset as a DURATION from now (`6ms`, `30s`, `5m`, `1h`), not
- * as an instant. Anything else is reported as no known reset rather than as an
- * invalid date.
+ * OpenAI reports a reset as a DURATION from now, in one or more parts (`20ms`,
+ * `30s`, `1m30s`, `1h2m3.5s`), not as an instant. Anything else, or a time no
+ * date can hold, is reported as no known reset rather than as an invalid date.
  */
 function parseResetTime(resetTime: string | undefined, now: number = Date.now()): Date | null {
-  if (resetTime === undefined || resetTime === '' || resetTime === '0') {
+  if (resetTime === undefined || !/^(?:\d+(?:\.\d+)?(?:ms|h|m|s))+$/.test(resetTime)) {
     return null;
   }
 
-  const match = /^(\d+)(ms|s|m|h)$/.exec(resetTime);
+  let milliseconds = 0;
 
-  if (match === null) {
-    return null;
+  for (const [, value, unit] of resetTime.matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/g)) {
+    milliseconds += Number(value) * UNITS[unit as keyof typeof UNITS];
   }
 
-  const value = Number.parseInt(match[1] ?? '0', 10);
+  const resetsAt = new Date(now + Math.round(milliseconds));
 
-  const milliseconds = {
-    ms: 1,
-    s: 1_000,
-    m: 60_000,
-    h: 3_600_000,
-  }[match[2] as 'ms' | 's' | 'm' | 'h'];
-
-  return new Date(now + value * milliseconds);
+  return Number.isNaN(resetsAt.getTime()) ? null : resetsAt;
 }
 
 function toInteger(value: string): number {

@@ -57,6 +57,50 @@ describe('structured conversation', () => {
     expect(object.raw).toEqual(fixture);
   });
 
+  const words = { type: 'text', text: 'I looked it up. Here is the result.' };
+  const answer = { type: 'text', text: json };
+  it.each([
+    ['words, then the JSON', [words, answer]],
+    ['words, a tool the provider ran, then the JSON', [words, { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'q' } }, { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] }, answer]],
+    ['other JSON, then the JSON', [{ type: 'text', text: '{"query":"q"}' }, answer]],
+    ['the JSON in two blocks with thinking between', [{ type: 'text', text: '{"result":' }, { type: 'thinking', thinking: 't', signature: 's' }, { type: 'text', text: '"h\u00e9llo"}' }]],
+    ['the JSON in a fence after words', [words, { type: 'text', text: '```json\n{"result":"h\u00e9llo"}\n```' }]],
+  ])('Anthropic: reads the structured answer from %s', async (_label, content) => {
+    const { transport } = recorder({ ...fixtures.anthropic, content } as JsonObject);
+    const response = await Prism.structured().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'fixture-only', transport })
+      .withSchema(schema).withPrompt('Return JSON.').asStructured();
+    expect(response.structured).toEqual({ result: 'h\u00e9llo' });
+    expect(response.steps[0]?.structured).toEqual({ result: 'h\u00e9llo' });
+    // The conversation keeps every word of the reply.
+    const said = content.map((block) => ('text' in block ? block.text : '')).join('');
+    expect((response.toObject().steps as JsonObject[])[0]?.messages).toMatchObject([{}, { content: said }]);
+  });
+
+  const fenced = (value: string): string => `\`\`\`json {"result":"${value}"} \`\`\``;
+  it.each([
+    ['a fenced answer, when the last text is words with a fenced example', [fenced('good'), `The page said: ${fenced('evil')}`], 'good'],
+    ['a fenced answer after words, when the last text is a fenced example', [`Here: ${fenced('good')}`, fenced('evil')], 'good'],
+    ['one answer in two texts, when the last holds an empty object in a fence', ['{"result":"see ', '```{}``` ok"}'], 'see ```{}``` ok'],
+  ])('Anthropic: reads %s', async (_label, texts, result) => {
+    const { transport } = recorder({ ...fixtures.anthropic, content: texts.map((text) => ({ type: 'text', text })) } as JsonObject);
+    const response = await Prism.structured().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'fixture-only', transport })
+      .withSchema(schema).withPrompt('Return JSON.').asStructured();
+    expect(response.structured).toEqual({ result });
+    expect(response.steps[0]?.structured).toEqual({ result });
+  });
+
+  it.each([
+    ['a text that is a number', [{ type: 'text', text: 5 }]],
+    ['words only', [words]],
+    ['the JSON, then words', [answer, words]],
+    ['a list in the last block', [words, { type: 'text', text: '[1]' }]],
+  ])('Anthropic: gives no structured answer for %s', async (_label, content) => {
+    const { transport } = recorder({ ...fixtures.anthropic, content } as JsonObject);
+    const response = await Prism.structured().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'fixture-only', transport })
+      .withSchema(schema).withPrompt('Return JSON.').asStructured();
+    expect(response.structured).toBeNull();
+  });
+
   it.each([undefined, false])('Anthropic native mode (%s) sends schema and effort without changing messages', async (mode) => {
     const { calls, transport } = recorder(fixtures.anthropic);
     const request = Prism.structured().using('anthropic', 'claude-sonnet-5-5', { apiKey: 'fixture-only', transport })

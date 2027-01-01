@@ -23,7 +23,7 @@ import type { CacheMarkReport } from './cache-control.js';
 import { anthropicAcceptsSystemMessages } from './system-messages.js';
 import { CLEAR_AT_BETA } from './maps/message-map.js';
 import { historyCallIds } from '../../internal/mint-call-id.js';
-import { parseTextResponse } from './parse-response.js';
+import { lastText, parseTextResponse } from './parse-response.js';
 import { readJson, replyBody } from '../../internal/exact-numbers.js';
 import { parseRateLimits } from './rate-limits.js';
 import { headerKey, headerSetting } from '../../http/header-values.js';
@@ -181,6 +181,7 @@ export class Anthropic extends Provider {
   override async structured(request: StructuredRequest): Promise<StructuredResponse> {
     return structuredFromTextResponse(await this.#send(request, buildStructuredBody(request, this.defaultThinkingBudget, this.#reportDropped)), {
       nativeOutputFormat: true,
+      lastTextOf: lastText,
     });
   }
 
