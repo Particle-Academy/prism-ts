@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+import { FinishReason, ObjectSchema, Prism, StreamEndEvent, StringSchema, TextDeltaEvent } from '../src/index.js';
+import type { HttpTransport, JsonObject, JsonValue } from '../src/index.js';
+
+/** An OpenAI Responses answer may come in several text parts and in several messages. */
+const part = (text: JsonValue): JsonObject => ({ type: 'output_text', text, annotations: [] });
+const message = (content: JsonValue[], more: JsonObject = {}): JsonObject => ({ type: 'message', status: 'completed', role: 'assistant', content, ...more });
+const final = (...texts: string[]): JsonObject => message(texts.map(part), { phase: 'final_answer' });
+const commentary = (text: string): JsonObject => message([part(text)], { phase: 'commentary' });
+const other = (...content: JsonValue[]): JsonObject => ({ type: 'a_new_kind', status: 'completed', content });
+
+const answering = (output: JsonValue[], more: JsonObject = {}): HttpTransport => {
+  const body: JsonObject = { id: 'resp_1', model: 'gpt-4o', status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1 }, ...more };
+  return () => Promise.resolve({ status: 200, headers: {}, body, rawBody: JSON.stringify(body) });
+};
+const ask = (output: JsonValue[], more: JsonObject = {}) =>
+  Prism.text().using('openai', 'gpt-4o', { apiKey: 'sk-test', transport: answering(output, more) }).withPrompt('Hi').asText();
+const askStructured = (output: JsonValue[]) =>
+  Prism.structured().using('openai', 'gpt-4o', { apiKey: 'sk-test', transport: answering(output) })
+    .withSchema(new ObjectSchema('person', 'A person', [new StringSchema('name', 'Their name')], { requiredFields: ['name'] }))
+    .withPrompt('Who?').asStructured();
+
+describe('the text of an OpenAI Responses answer', () => {
+  it.each<[string, JsonValue[], string]>([
+    ['every part of the message', [message([part('One. '), part('Two. '), part('Three.')])], 'One. Two. Three.'],
+    ['every message when none says its phase', [message([part('One. ')]), message([part('Two.')])], 'One. Two.'],
+    ['the final answer without the commentary', [commentary('Let me look.'), final('One. ', 'Two.')], 'One. Two.'],
+    ['every message of the final answer', [final('One. '), commentary('More to come.'), final('Two.')], 'One. Two.'],
+    ['the final answer in front of commentary', [final('One.'), commentary('Done.')], 'One.'],
+    ['commentary when there is nothing else', [commentary('One. '), commentary('Two.')], 'One. Two.'],
+    ['the message behind a reasoning item', [{ type: 'reasoning', id: 'rs_1', summary: [] }, message([part('One. '), part('Two.')])], 'One. Two.'],
+    ['the message in front of another item', [message([part('One. '), part('Two.')]), other(part('no'))], 'One. Two.'],
+    ['the last item when there is no message', [other(part('no')), other(part('One. '), part('Two.'))], 'One. Two.'],
+    ['only parts that are text', [message([part('One. '), { type: 'a_new_part', text: 'no' }, part(null), 'no', part('Two.')])], 'One. Two.'],
+  ])('is %s', async (_name, output, text) => {
+    expect((await ask(output)).text).toBe(text);
+  });
+
+  it('is what the model wrote beside a refusal', async () => {
+    const response = await ask([message([part('One. '), { type: 'refusal', refusal: 'No.' }, part('Two.')])]);
+
+    expect(response.text).toBe('One. Two.');
+    expect(response.finishReason).toBe(FinishReason.Refusal);
+  });
+
+  it('is every part of a response that a filter cut off', async () => {
+    const response = await ask([message([part('One. '), part('Two.')], { status: 'incomplete' })], { status: 'incomplete', incomplete_details: { reason: 'content_filter' } });
+
+    expect(response.text).toBe('One. Two.');
+    expect(response.finishReason).toBe(FinishReason.ContentFilter);
+  });
+});
+
+describe('a structured OpenAI Responses answer', () => {
+  it.each<[string, JsonValue[]]>([
+    ['every part of the message', [message([part('{"name":'), part('"Ada"}')])]],
+    ['the final answer, not the commentary behind it', [final('{"name":', '"Ada"}'), commentary('Done.')]],
+    ['the last message of the final answer', [final('{"name":"Bob"}'), final('{"name":"Ada"}')]],
+    ['the last message when none says its phase', [message([part('{"name":"Bob"}')]), message([part('{"name":"Ada"}')])]],
+  ])('is read from %s', async (_name, output) => {
+    const response = await askStructured(output);
+
+    expect(response.text).toBe('{"name":"Ada"}');
+    expect(response.structured).toEqual({ name: 'Ada' });
+  });
+});
+
+it('a streamed answer gives the text of every part', async () => {
+  const event = (data: JsonObject): string => `data: ${JSON.stringify(data)}\n\n`;
+  const output = [message([part('One. '), part('Two.')], { id: 'msg_1' })];
+  const chunks = [
+    event({ type: 'response.created', response: { model: 'gpt-4o' } }),
+    event({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'One. ' }),
+    event({ type: 'response.output_text.done', item_id: 'msg_1', output_index: 0, content_index: 0, text: 'One. ' }),
+    event({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 1, delta: 'Two.' }),
+    event({ type: 'response.output_text.done', item_id: 'msg_1', output_index: 0, content_index: 1, text: 'Two.' }),
+    event({ type: 'response.completed', response: { status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1 } } }),
+  ];
+  const events = [];
+  const stream = Prism.text().using('openai', 'gpt-4o', {
+    apiKey: 'sk-test',
+    streamTransport: () => Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { for (const chunk of chunks) yield await Promise.resolve(chunk); })() }),
+  }).withPrompt('Hi').asStream();
+  for await (const one of stream) events.push(one);
+
+  expect(events.filter((one) => one instanceof TextDeltaEvent).map((one) => one.delta).join('')).toBe('One. Two.');
+  expect(events.at(-1)).toBeInstanceOf(StreamEndEvent);
+});

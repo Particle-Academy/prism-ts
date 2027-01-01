@@ -109,10 +109,11 @@ function buildStep(
   // The model declined, or stopped at the token limit, which a completed response may say too.
   const stopped = finishReason === FinishReason.Refusal || readObject(data.incomplete_details)?.reason === 'max_output_tokens';
   const toolCalls = mapToolCalls(finishedCalls(data, output), request, !stopped);
-  refuseUnsendableReply(mapMessages, outputText(data), toolCalls, replay.length > 0 ? { output_items: replay } : {});
+  const text = outputText(data, structured);
+  refuseUnsendableReply(mapMessages, text, toolCalls, replay.length > 0 ? { output_items: replay } : {});
 
   return new TextStep({
-    text: outputText(data),
+    text,
     finishReason,
     toolCalls,
     usage: new Usage(
@@ -156,21 +157,23 @@ function buildStep(
 }
 
 /**
- * The reply text: the first content part of the last output item, or nothing.
- * Of a response that was cut off, that of its last message: what was cut off
- * may stand behind it.
+ * The reply text, as the reference reads it: every text part, in order, of the
+ * messages of the final answer, or of every message when none is labelled as
+ * the final answer. Without a message, that of the last output item. A
+ * structured answer is read from the last of those messages alone: two of them
+ * joined would be no JSON.
  */
-function outputText(data: JsonObject): string {
-  const last = data.status === 'incomplete' ? readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message').at(-1) : lastOutputItem(data);
-  const content = last?.content;
+function outputText(data: JsonObject, lastMessageOnly: boolean): string {
+  const messages = readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message');
+  const answers = messages.filter((item) => item.phase === 'final_answer');
+  const last = lastOutputItem(data);
+  const read = answers.length > 0 ? answers : messages.length > 0 ? messages : last === null ? [] : [last];
 
-  if (!Array.isArray(content)) {
-    return '';
-  }
-
-  const first = content[0];
-
-  return isJsonObject(first) ? readString(first.text, '') : '';
+  return (lastMessageOnly ? read.slice(-1) : read)
+    .flatMap((item) => readArray(item.content).filter(isJsonObject))
+    .filter((part) => part.type === 'output_text')
+    .map((part) => readString(part.text, ''))
+    .join('');
 }
 
 /**
