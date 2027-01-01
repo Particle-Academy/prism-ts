@@ -65,7 +65,7 @@ describe('an OpenAI Responses reply that ends with a tool call', () => {
     expect(await ending([message([part('One.')]), item(type, { call_id: 'call_1', name: 'lookup', arguments: '{}' })])).toBe('tool_loop_not_supported');
   });
 
-  it.each(['function_call', 'computer_call', 'custom_tool_call', 'local_shell_call', 'apply_patch_call', 'a_new_call'])('a %s in front of a tool OpenAI ran still has to be run', async (type) => {
+  it.each(['function_call', 'computer_call', 'custom_tool_call', 'local_shell_call', 'apply_patch_call', 'a_new_call', 'mcp_approval_request'])('a %s in front of a tool OpenAI ran still has to be run', async (type) => {
     const call = item(type, { call_id: 'call_1', name: 'lookup', arguments: '{}' });
 
     expect(await ending([call, item('web_search_call', { id: 'ws_1' })])).toBe('tool_loop_not_supported');

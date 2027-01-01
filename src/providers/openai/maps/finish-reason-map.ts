@@ -88,7 +88,7 @@ export function mapFinishReason(data: JsonObject): FinishReason {
   return data.status === 'failed' ? FinishReason.Error : reason;
 }
 
-/** Whether an item of this type is a call that OpenAI leaves to the app. */
+/** Whether an item of this type is a call, or a question about one, that OpenAI leaves to the app. */
 function isForTheApp(type: string): boolean {
-  return type.endsWith('_call') && !RUN_BY_OPENAI.includes(type);
+  return type === 'mcp_approval_request' || (type.endsWith('_call') && !RUN_BY_OPENAI.includes(type));
 }
