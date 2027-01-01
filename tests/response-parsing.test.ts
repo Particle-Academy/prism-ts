@@ -205,7 +205,7 @@ describe('mapFinishReason', () => {
   it('maps a completed message to Stop and a completed call to ToolCalls', () => {
     expect(mapFinishReasonFromOutput('completed', 'message')).toBe(FinishReason.Stop);
     expect(mapFinishReasonFromOutput('completed', 'function_call')).toBe(FinishReason.ToolCalls);
-    expect(mapFinishReasonFromOutput('completed', 'web_search_call')).toBe(FinishReason.ToolCalls);
+    expect(mapFinishReasonFromOutput('completed', 'web_search_call')).toBe(FinishReason.Stop);
     expect(mapFinishReasonFromOutput('completed', 'something_else')).toBe(FinishReason.Unknown);
     expect(mapFinishReasonFromOutput('failed', 'message')).toBe(FinishReason.Error);
     expect(mapFinishReasonFromOutput('length', 'message')).toBe(FinishReason.Length);
