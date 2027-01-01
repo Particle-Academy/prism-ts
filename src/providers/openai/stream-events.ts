@@ -33,8 +33,12 @@ export function mapStreamEvent(payload: JsonObject, failureUsage: StreamFailureU
     case 'response.created':
       return new StreamStartEvent(readModel(payload));
 
-    case 'response.output_item.added':
-      return new TextStartEvent(readString(payload.item_id) || readString(payload.id));
+    case 'response.output_item.added': {
+      // Only a message holds text: a reasoning item or a call starts none.
+      const item = readObject(payload.item);
+
+      return item?.type === 'message' ? new TextStartEvent(readString(item.id) || readString(payload.item_id)) : null;
+    }
 
     case 'response.output_text.delta':
       return new TextDeltaEvent(readString(payload.delta), readString(payload.item_id));

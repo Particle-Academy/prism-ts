@@ -95,24 +95,52 @@ describe('a structured OpenAI Responses answer', () => {
   });
 });
 
-it('a streamed answer gives the text of every part', async () => {
-  const event = (data: JsonObject): string => `data: ${JSON.stringify(data)}\n\n`;
-  const output = [message([part('One. '), part('Two.')], { id: 'msg_1' })];
-  const chunks = [
-    event({ type: 'response.created', response: { model: 'gpt-4o' } }),
-    event({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'One. ' }),
-    event({ type: 'response.output_text.done', item_id: 'msg_1', output_index: 0, content_index: 0, text: 'One. ' }),
-    event({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 1, delta: 'Two.' }),
-    event({ type: 'response.output_text.done', item_id: 'msg_1', output_index: 0, content_index: 1, text: 'Two.' }),
-    event({ type: 'response.completed', response: { status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1 } } }),
-  ];
+const streaming = async (payloads: JsonObject[]) => {
+  const chunks = payloads.map((payload) => `data: ${JSON.stringify(payload)}\n\n`);
   const events = [];
   const stream = Prism.text().using('openai', 'gpt-4o', {
     apiKey: 'sk-test',
     streamTransport: () => Promise.resolve({ status: 200, headers: {}, chunks: (async function* () { for (const chunk of chunks) yield await Promise.resolve(chunk); })() }),
   }).withPrompt('Hi').asStream();
   for await (const one of stream) events.push(one);
+  return events;
+};
+const created: JsonObject = { type: 'response.created', response: { model: 'gpt-4o' } };
+const completed = (output: JsonValue[]): JsonObject => ({ type: 'response.completed', response: { status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1 } } });
+
+it('a streamed answer gives the text of every part', async () => {
+  const events = await streaming([
+    created,
+    { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'One. ' },
+    { type: 'response.output_text.done', item_id: 'msg_1', output_index: 0, content_index: 0, text: 'One. ' },
+    { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 1, delta: 'Two.' },
+    { type: 'response.output_text.done', item_id: 'msg_1', output_index: 0, content_index: 1, text: 'Two.' },
+    completed([message([part('One. '), part('Two.')], { id: 'msg_1' })]),
+  ]);
 
   expect(events.filter((one) => one instanceof TextDeltaEvent).map((one) => one.delta).join('')).toBe('One. Two.');
   expect(events.at(-1)).toBeInstanceOf(StreamEndEvent);
+});
+
+it('a stream starts a text for a message only, under the id its text has', async () => {
+  const items: JsonObject[] = [
+    { type: 'reasoning', id: 'rs_1', summary: [] },
+    { type: 'web_search_call', id: 'ws_1', status: 'completed' },
+    message([part('One.')], { id: 'msg_1' }),
+    { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{}', status: 'completed' },
+  ];
+  const text = { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 2, content_index: 0, delta: 'One.' };
+  const events = await streaming([
+    created,
+    ...items.flatMap((item, output_index) => [
+      { type: 'response.output_item.added', output_index, item },
+      ...(item.type === 'message' ? [text] : []),
+      { type: 'response.output_item.done', output_index, item },
+    ]),
+    completed(items),
+  ]);
+
+  expect(events.map((one) => [one.type(), ...('messageId' in one ? [one.messageId] : [])])).toEqual([
+    ['stream_start'], ['text_start', 'msg_1'], ['text_delta', 'msg_1'], ['tool_call', 'fc_1'], ['stream_end'],
+  ]);
 });
