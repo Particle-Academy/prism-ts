@@ -15,6 +15,7 @@ BREAKING CHANGE: On Anthropic, a request whose own cache marks Anthropic would r
 - Anthropic: the cache-mark walk is iterative and linear in the content's size. Replayed content nested deep enough (a tool's output among it) used to exhaust the stack while the request was built.
 - Anthropic: the model name (for system messages in the list) and a cache hint's TTL are trimmed as PHP's `trim()` trims them, space, tab, newline, carriage return, NUL and vertical tab and nothing else, in linear time. The regex trims were quadratic on a long run of those characters followed by any other character (CodeQL `js/polynomial-redos`).
 - OpenAI Responses: the text of a whole reply holds every text part of the answer, and every message of it. It held only the first part of the last output item, so an answer in several parts was cut short. Messages the model labels as commentary are left out when the reply has a final answer. A structured answer is read from the last message of the answer.
+- OpenAI Responses: the text of a batch result is read in the same way. It was the first text part of the last message.
 
 ## 0.13.3 — 2026-12-29
 

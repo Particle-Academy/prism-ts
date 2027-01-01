@@ -30,6 +30,7 @@ import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { lastOutputItem, mapFinishReason, refusalOf } from './maps/finish-reason-map.js';
 import { mapMessages } from './maps/message-map.js';
+import { outputText } from './output-text.js';
 import { responseReplayItems } from './replay.js';
 
 export interface ParseTextResponseOptions {
@@ -154,26 +155,6 @@ function buildStep(
     }),
     raw: data,
   });
-}
-
-/**
- * The reply text, as the reference reads it: every text part, in order, of the
- * messages of the final answer, or of every message when none is labelled as
- * the final answer. Without a message, that of the last output item. A
- * structured answer is read from the last of those messages alone: two of them
- * joined would be no JSON.
- */
-function outputText(data: JsonObject, lastMessageOnly: boolean): string {
-  const messages = readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message');
-  const answers = messages.filter((item) => item.phase === 'final_answer');
-  const last = lastOutputItem(data);
-  const read = answers.length > 0 ? answers : messages.length > 0 ? messages : last === null ? [] : [last];
-
-  return (lastMessageOnly ? read.slice(-1) : read)
-    .flatMap((item) => readArray(item.content).filter(isJsonObject))
-    .filter((part) => part.type === 'output_text')
-    .map((part) => readString(part.text, ''))
-    .join('');
 }
 
 /**

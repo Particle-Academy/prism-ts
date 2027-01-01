@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FinishReason, ObjectSchema, Prism, StreamEndEvent, StringSchema, TextDeltaEvent } from '../src/index.js';
+import { FinishReason, ObjectSchema, Prism, StreamEndEvent, StringSchema, TextDeltaEvent, parseBatchResults } from '../src/index.js';
 import type { HttpTransport, JsonObject, JsonValue } from '../src/index.js';
 
 /** An OpenAI Responses answer may come in several text parts and in several messages. */
@@ -49,6 +49,17 @@ describe('the text of an OpenAI Responses answer', () => {
     expect(response.text).toBe('One. Two.');
     expect(response.finishReason).toBe(FinishReason.ContentFilter);
   });
+});
+
+it.each<[string, JsonValue[], string]>([
+  ['every part of the message', [message([part('One. '), part('Two.')])], 'One. Two.'],
+  ['the final answer without the commentary', [commentary('Let me look.'), final('One. ', 'Two.'), commentary('Done.')], 'One. Two.'],
+  ['every message of the final answer', [final('One. '), final('Two.')], 'One. Two.'],
+])('the text of a batch result is %s, as outside a batch', async (_name, output, text) => {
+  const [result] = parseBatchResults(JSON.stringify({ custom_id: 'a', response: { body: { output } } }));
+
+  expect(result?.text).toBe(text);
+  expect((await ask(output)).text).toBe(text);
 });
 
 describe('a structured OpenAI Responses answer', () => {

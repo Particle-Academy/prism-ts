@@ -12,6 +12,7 @@ import type { BatchJobError } from '../../batch/batch-job.js';
 import type { BatchRequestItem, ListBatchesRequest } from '../../batch/request.js';
 import { Usage } from '../../value-objects/usage.js';
 import { buildRequestBody } from './build-request-body.js';
+import { outputText } from './output-text.js';
 
 /** The JSONL body OpenAI's batch endpoint expects, one request per line. */
 export function buildBatchInputFile(items: readonly BatchRequestItem[]): string {
@@ -193,27 +194,14 @@ export function parseBatchResultItem(data: JsonObject): BatchResultItem {
 }
 
 /**
- * The assistant's text, from either API shape.
- *
- * Responses output is searched from the END: a turn that used tools has the
- * message last, and taking the first would return whatever preceded the tool
- * call.
+ * The assistant's text, from either API shape. A Responses body is read as the
+ * same reply outside a batch is.
  */
 function extractText(body: JsonObject): string {
-  const output = Array.isArray(body.output) ? body.output : [];
+  const text = outputText(body);
 
-  for (const item of [...output].reverse()) {
-    if (!isJsonObject(item) || item.type !== 'message') {
-      continue;
-    }
-
-    const content = Array.isArray(item.content) ? item.content : [];
-
-    for (const part of content) {
-      if (isJsonObject(part) && part.type === 'output_text' && typeof part.text === 'string') {
-        return part.text;
-      }
-    }
+  if (text !== '') {
+    return text;
   }
 
   // The chat-completions shape, for a batch submitted against that endpoint.
