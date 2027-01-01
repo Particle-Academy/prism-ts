@@ -7,7 +7,8 @@ import { lastOutputItem } from './maps/finish-reason-map.js';
  * messages of the final answer, or of every message when none is labelled as
  * the final answer. Without a message, that of the last output item. With
  * `lastMessageOnly`, that of the last of those messages alone: a structured
- * answer (two joined would be no JSON) and a batch result.
+ * answer (two joined would be no JSON) and a batch result. The
+ * reference does not read a batch result this way yet (prism 0.157.2).
  */
 export function outputText(data: JsonObject, lastMessageOnly = false): string {
   const messages = readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message');
