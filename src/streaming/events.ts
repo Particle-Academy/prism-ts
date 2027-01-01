@@ -204,7 +204,7 @@ export class StreamEndEvent extends StreamEvent {
     id?: string,
     timestamp?: number,
     usageMissing = false,
-    /** What the provider sent beside the text: `refusal`, the words of a refusal. Serialised as fields of the event. */
+    /** What the provider sent beside the text: `refusal`, the words of a refusal, and `phase`, that of the last message. Serialised as fields of the event. */
     readonly additionalContent: JsonObject = {},
   ) {
     super(id, timestamp);

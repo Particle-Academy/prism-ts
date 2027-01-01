@@ -30,6 +30,7 @@ import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { lastOutputItem, mapFinishReason, refusalOf } from './maps/finish-reason-map.js';
 import { mapMessages } from './maps/message-map.js';
+import { outputText, phaseOf } from './output-text.js';
 import { responseReplayItems } from './replay.js';
 
 export interface ParseTextResponseOptions {
@@ -109,10 +110,11 @@ function buildStep(
   // The model declined, or stopped at the token limit, which a completed response may say too.
   const stopped = finishReason === FinishReason.Refusal || readObject(data.incomplete_details)?.reason === 'max_output_tokens';
   const toolCalls = mapToolCalls(finishedCalls(data, output), request, !stopped);
-  refuseUnsendableReply(mapMessages, outputText(data), toolCalls, replay.length > 0 ? { output_items: replay } : {});
+  const text = outputText(data, structured);
+  refuseUnsendableReply(mapMessages, text, toolCalls, replay.length > 0 ? { output_items: replay } : {});
 
   return new TextStep({
-    text: outputText(data),
+    text,
     finishReason,
     toolCalls,
     usage: new Usage(
@@ -139,8 +141,9 @@ function buildStep(
     messages: request.messages(),
     systemPrompts: request.systemPrompts(),
     additionalContent: structured ? whereNotNull({
-      refusal: refusalOf(data),
       output_items: replay.length > 0 ? replay : null,
+      phase: phaseOf(data),
+      refusal: refusalOf(data),
     }) : whereNotNull({
       searchQueries: webSearchValues(output, 'search', 'query'),
       openPageUrls: webSearchValues(output, 'open_page', 'url'),
@@ -148,29 +151,12 @@ function buildStep(
       reasoningSummaries: reasoningSummaries(output),
       generatedImages: generatedImages(output),
       imageGenerationCalls: imageGenerationCalls(output),
-      refusal: refusalOf(data),
       output_items: replay.length > 0 ? replay : null,
+      phase: phaseOf(data),
+      refusal: refusalOf(data),
     }),
     raw: data,
   });
-}
-
-/**
- * The reply text: the first content part of the last output item, or nothing.
- * Of a response that was cut off, that of its last message: what was cut off
- * may stand behind it.
- */
-function outputText(data: JsonObject): string {
-  const last = data.status === 'incomplete' ? readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message').at(-1) : lastOutputItem(data);
-  const content = last?.content;
-
-  if (!Array.isArray(content)) {
-    return '';
-  }
-
-  const first = content[0];
-
-  return isJsonObject(first) ? readString(first.text, '') : '';
 }
 
 /**
