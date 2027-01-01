@@ -53,8 +53,8 @@ describe('the text of an OpenAI Responses answer', () => {
 
 describe('an OpenAI Responses reply that ends with a tool call', () => {
   const item = (type: string, more: JsonObject = {}): JsonObject => ({ type, id: 'x_1', status: 'completed', ...more });
-  const ending = async (output: JsonValue[]): Promise<string> =>
-    ask(output).then((response) => `${response.finishReason}: ${response.text}`, (error: unknown) => (error instanceof PrismError ? error.code : String(error)));
+  const ending = async (output: JsonValue[], more: JsonObject = {}): Promise<string> =>
+    ask(output, more).then((response) => `${response.finishReason}: ${response.text}`, (error: unknown) => (error instanceof PrismError ? error.code : String(error)));
 
   it.each(['web_search_call', 'file_search_call', 'code_interpreter_call', 'image_generation_call', 'mcp_call'])('a %s, which OpenAI ran itself: the answer is finished', async (type) => {
     expect(await ending([message([part('One.')]), item(type)])).toBe('stop: One.');
@@ -70,6 +70,10 @@ describe('an OpenAI Responses reply that ends with a tool call', () => {
 
     expect(await ending([call, item('web_search_call', { id: 'ws_1' })])).toBe('tool_loop_not_supported');
     expect(await ending([call, message([part('One.')]), item('web_search_call', { id: 'ws_1' })])).toBe('tool_loop_not_supported');
+  });
+
+  it('a tool OpenAI ran does not finish a response that failed', async () => {
+    expect(await ending([message([part('One.')]), item('web_search_call')], { status: 'failed' })).toBe('error: One.');
   });
 
   it('several tools OpenAI ran leave nothing to run', async () => {

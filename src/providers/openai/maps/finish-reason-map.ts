@@ -80,10 +80,12 @@ export function mapFinishReason(data: JsonObject): FinishReason {
   const type = readString(last.type, '');
   const reason = mapFinishReasonFromOutput(readString(last.status, ''), type);
 
+  if (reason !== FinishReason.Stop || !RUN_BY_OPENAI.includes(type)) return reason;
   // A call in front of a tool OpenAI ran is still for the app to answer.
-  return reason === FinishReason.Stop && RUN_BY_OPENAI.includes(type) && readArray(data.output).filter(isJsonObject).some((item) => isForTheApp(readString(item.type, '')))
-    ? FinishReason.ToolCalls
-    : reason;
+  if (readArray(data.output).filter(isJsonObject).some((item) => isForTheApp(readString(item.type, '')))) return FinishReason.ToolCalls;
+
+  // The tool may have finished in a response that failed.
+  return data.status === 'failed' ? FinishReason.Error : reason;
 }
 
 /** Whether an item of this type is a call that OpenAI leaves to the app. */
