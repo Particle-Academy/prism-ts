@@ -525,10 +525,13 @@ describe('responses: a reply that a content filter cut off', () => {
     ['a half call last, without a name', [message(), { type: 'function_call', id: 'fc_1', call_id: 'call_1', arguments: '' }]],
     ['a half call last, without a name or an id', [message(), { type: 'function_call', arguments: '{"' }]],
     ['two half calls last, under one id', [message(), call(), call()]],
-    ['two messages, a half call last', [message([{ type: 'output_text', text: 'first' }]), message(), call()]],
     ['reasoning last', [message(), { type: 'reasoning', id: 'rs_1', summary: [] }]],
   ])('%s: the text of its last message is given with that finish reason, and no call', async (_label, output) => {
     expect(await whole('responses', cut(output))).toEqual({ code: null, calls: [], text: 'ok', reason: FinishReason.ContentFilter });
+  });
+
+  it('two messages, a half call last: the text of both is given with that finish reason, and no call', async () => {
+    expect(await whole('responses', cut([message([{ type: 'output_text', text: 'first' }]), message(), call()]))).toEqual({ code: null, calls: [], text: 'firstok', reason: FinishReason.ContentFilter });
   });
 
   it('no message at all: no text and no call', async () => {
