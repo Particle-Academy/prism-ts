@@ -21,3 +21,10 @@ export function outputText(data: JsonObject, lastMessageOnly = false): string {
     .map((part) => readString(part.text, ''))
     .join('');
 }
+
+/** The phase the last message of the output says it is in, or null when it says none. */
+export function phaseOf(data: JsonObject): string | null {
+  const phase = readArray(data.output).filter(isJsonObject).filter((item) => item.type === 'message').at(-1)?.phase;
+
+  return typeof phase === 'string' ? phase : null;
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FinishReason, ObjectSchema, Prism, PrismError, StreamEndEvent, StringSchema, TextDeltaEvent, parseBatchResults } from '../src/index.js';
+import { FinishReason, ObjectSchema, Prism, PrismError, UserMessage, StreamEndEvent, StringSchema, TextDeltaEvent, parseBatchResults } from '../src/index.js';
 import type { HttpTransport, JsonObject, JsonValue } from '../src/index.js';
 
 /** An OpenAI Responses answer may come in several text parts and in several messages. */
@@ -143,4 +143,49 @@ it('a stream starts a text for a message only, under the id its text has', async
   expect(events.map((one) => [one.type(), ...('messageId' in one ? [one.messageId] : [])])).toEqual([
     ['stream_start'], ['text_start', 'msg_1'], ['text_delta', 'msg_1'], ['tool_call', 'fc_1'], ['stream_end'],
   ]);
+});
+
+describe('the phase of an OpenAI Responses answer', () => {
+  const output = [commentary('Let me look.'), final('One. ', 'Two.'), commentary('Done.')];
+
+  it('is that of the last message, on the response, its step and its message', async () => {
+    const response = await ask(output);
+
+    for (const one of [response, response.steps[0], response.messages.at(-1)]) expect(one).toMatchObject({ additionalContent: { phase: 'commentary', output_items: output } });
+    expect(Object.keys(response.additionalContent)).toEqual(['reasoningSummaries', 'output_items', 'phase']);
+    expect(response.toObject()).toMatchObject({ additional_content: { phase: 'commentary' } });
+  });
+
+  it('stands in front of the words of a refusal', async () => {
+    const response = await ask([message([{ type: 'refusal', refusal: 'No.' }], { phase: 'final_answer' })]);
+
+    expect(Object.keys(response.additionalContent)).toEqual(['reasoningSummaries', 'output_items', 'phase', 'refusal']);
+  });
+
+  it('is given for a structured answer', async () => {
+    expect((await askStructured([final('{"name":"Ada"}')])).additionalContent).toMatchObject({ phase: 'final_answer' });
+  });
+
+  it.each<[string, JsonObject]>([['says none', {}], ['says null', { phase: null }], ['says no text', { phase: 1 }]])('is left out when the last message %s', async (_name, more) => {
+    const output = [final('One.'), message([part('Two.')], more)];
+
+    expect((await ask(output)).additionalContent).not.toHaveProperty('phase');
+    expect((await streaming([created, completed(output)])).at(-1)?.toObject()).not.toHaveProperty('phase');
+  });
+
+  it('is given at the end of a stream', async () => {
+    expect((await streaming([created, completed(output)])).at(-1)?.toObject()).toMatchObject({ type: 'stream_end', finish_reason: 'stop', phase: 'commentary' });
+  });
+
+  it('is sent back with each message in the next turn, and only there', async () => {
+    const sent: JsonValue[] = [];
+    const transport: HttpTransport = (request) => {
+      sent.push(JSON.parse(request.body as string) as JsonValue);
+      return answering([final('Ok.')])(request);
+    };
+    await Prism.text().using('openai', 'gpt-4o', { apiKey: 'sk-test', transport }).withMessages([...(await ask(output)).messages, new UserMessage('More')]).asText();
+
+    expect(sent).toMatchObject([{ input: [{ role: 'user' }, ...output, { role: 'user' }] }]);
+    expect(sent[0]).not.toHaveProperty('phase');
+  });
 });

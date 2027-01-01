@@ -3,6 +3,7 @@ import { isJsonObject, type JsonObject } from '../../json.js';
 import { finishReasonFromValue, FinishReason } from '../../enums.js';
 import { ToolCall } from '../../value-objects/tool-call.js';
 import { refusalOf } from './maps/finish-reason-map.js';
+import { phaseOf } from './output-text.js';
 import { Usage } from '../../value-objects/usage.js';
 import type { StreamFailureUsage } from '../../value-objects/stream-failure-usage.js';
 import type {
@@ -61,9 +62,10 @@ export function mapStreamEvent(payload: JsonObject, failureUsage: StreamFailureU
       // The response's status decides, whatever reason stands beside it.
       if (type === 'response.incomplete' && response?.status === 'failed') return failedEvent(payload, failureUsage);
       if (type === 'response.incomplete' && response?.status === 'cancelled') return new ErrorEvent('incomplete_stream', 'The stream ended before the response completed.', undefined, undefined, false, failureUsage);
+      const phase = response === null ? null : phaseOf(response);
       const refusal = type === 'response.completed' && response !== null ? refusalOf(response) : null;
 
-      return new StreamEndEvent(refusal === null ? finishReason(payload) : FinishReason.Refusal, reported, undefined, undefined, reported === null || reported.usageMissing, refusal === null ? {} : { refusal });
+      return new StreamEndEvent(refusal === null ? finishReason(payload) : FinishReason.Refusal, reported, undefined, undefined, reported === null || reported.usageMissing, { ...(phase === null ? {} : { phase }), ...(refusal === null ? {} : { refusal }) });
     }
 
     default:

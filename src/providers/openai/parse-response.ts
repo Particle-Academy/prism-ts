@@ -30,7 +30,7 @@ import { ToolCall } from '../../value-objects/tool-call.js';
 import { Usage } from '../../value-objects/usage.js';
 import { lastOutputItem, mapFinishReason, refusalOf } from './maps/finish-reason-map.js';
 import { mapMessages } from './maps/message-map.js';
-import { outputText } from './output-text.js';
+import { outputText, phaseOf } from './output-text.js';
 import { responseReplayItems } from './replay.js';
 
 export interface ParseTextResponseOptions {
@@ -141,8 +141,9 @@ function buildStep(
     messages: request.messages(),
     systemPrompts: request.systemPrompts(),
     additionalContent: structured ? whereNotNull({
-      refusal: refusalOf(data),
       output_items: replay.length > 0 ? replay : null,
+      phase: phaseOf(data),
+      refusal: refusalOf(data),
     }) : whereNotNull({
       searchQueries: webSearchValues(output, 'search', 'query'),
       openPageUrls: webSearchValues(output, 'open_page', 'url'),
@@ -150,8 +151,9 @@ function buildStep(
       reasoningSummaries: reasoningSummaries(output),
       generatedImages: generatedImages(output),
       imageGenerationCalls: imageGenerationCalls(output),
-      refusal: refusalOf(data),
       output_items: replay.length > 0 ? replay : null,
+      phase: phaseOf(data),
+      refusal: refusalOf(data),
     }),
     raw: data,
   });
