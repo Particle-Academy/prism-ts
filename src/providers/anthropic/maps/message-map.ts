@@ -99,8 +99,6 @@ export function mapMessagesWithMarks(given: readonly Message[], options: Message
   // may not reuse one.
   const callIds = new Set(replayable.flatMap((message) => (message.type === 'assistant' ? Array.from(message.toolCalls, (call) => call.id) : [])));
 
-  const answered = answeredInTheirSteps(replayable);
-
   for (const [index, message] of replayable.entries()) {
     const before = items.length;
     switch (message.type) {
@@ -127,7 +125,7 @@ export function mapMessagesWithMarks(given: readonly Message[], options: Message
         });
         break;
       case 'assistant':
-        mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns, { answered: answered[index]!, callIds });
+        mapAssistantMessage(message, items, messages[index]?.type === 'assistant' ? messages[index].toolCalls : [], standIns, callIds);
         break;
       case 'tool_result':
         contributed.set(index, mapToolResultMessage(message, items));
@@ -517,17 +515,17 @@ function isToolShaped(block: JsonObject): boolean {
  * lower-case name; never a block a client or a user turn writes; a type not
  * documented here only when it could not carry a client call or result; and
  * every tool_use, wherever it sits, is one of the turn's calls (the same id,
- * name and canonical input), each call held once, or one no call holds that
- * a tool result of its own step answers by its id, an id no call of the
- * request makes. An empty list input reads as {}, as the replay sends it
- * (withObjectInput()). Anything else is refused, never dropped or sent.
+ * name and canonical input), each call held once. A tool result that answers
+ * one no call holds does not make it the turn's. An empty list input reads as
+ * {}, as the replay sends it (withObjectInput()). Anything else is refused,
+ * never dropped or sent.
  *
  * @throws PrismError code `unreplayable_stored_content`
  * @throws PrismError code `invalid_tool_call_id`
  * @throws PrismError code `duplicate_tool_call_id` for one no call holds that
  *   reuses the id of a call another turn makes
  */
-function refuseForeignBlocks(blocks: readonly JsonValue[], toolCalls: readonly ToolCall[], step: Step): void {
+function refuseForeignBlocks(blocks: readonly JsonValue[], toolCalls: readonly ToolCall[], callIds: ReadonlySet<string>): void {
   const ids = new Set<JsonValue | undefined>(Array.from(toolCalls, (toolCall) => toolCall.id));
   const unclaimed = byId(toolCalls);
   const dropped = blocks.every(isJsonObject) ? droppedBeforeFallback(blocks) : new Set<number>();
@@ -549,21 +547,14 @@ function refuseForeignBlocks(blocks: readonly JsonValue[], toolCalls: readonly T
     if (isProviderRun(block) && 'input' in block && !isJsonObject(withObjectInput(block).input)) throw PrismError.malformedToolCallArguments(typeof block.name === 'string' ? block.name : '');
     if (!ASSISTANT_BLOCK_TYPES.includes(block.type) && isToolShaped(block)) throw PrismError.unreplayableStoredContent();
     if (block.type !== 'tool_use') continue;
-    const stored = withObjectInput(block);
-    const sent = replayableToolUse(stored);
+    const sent = replayableToolUse(withObjectInput(block));
     const sharing = unclaimed.get(sent.id) ?? [];
     const found = sharing.findIndex((toolCall) => sent.name === toolCall.name && sameInput(sent.input, inputOf(toolCall)));
     if (found !== -1) { sharing.splice(found, 1); continue; }
-    // No call holds it: sent only when its own step answers it, under an id
-    // no call of the request makes.
-    // One reusing the id of a call another turn makes repeats that id; one
-    // with this turn's call id but not that call is not the turn's.
-    if (typeof sent.id !== 'string' || ids.has(sent.id)) throw PrismError.unreplayableStoredContent();
-    if (step.callIds.has(sent.id)) throw PrismError.duplicateToolCallId();
-    if (!step.answered.has(sent.id)) throw PrismError.unreplayableStoredContent();
-    // Its input must be sendable as stored: with no call behind it there is no
-    // call input to stand in for one that is not.
-    if (sent !== stored) throw PrismError.unreplayableStoredContent();
+    // No call holds it. One reusing the id of a call another turn makes
+    // repeats that id; any other is not the turn's.
+    if (typeof sent.id === 'string' && !ids.has(sent.id) && callIds.has(sent.id)) throw PrismError.duplicateToolCallId();
+    throw PrismError.unreplayableStoredContent();
   }
 }
 
@@ -577,14 +568,6 @@ function byId<Item extends { readonly id?: JsonValue }>(items: readonly Item[]):
   }
 
   return groups;
-}
-
-/** What an assistant turn's step says about its stored tool_use blocks. */
-interface Step {
-  /** The ids the tool results of the turn's own step answer. */
-  readonly answered: ReadonlySet<string>;
-  /** Every call id the request's turns make. */
-  readonly callIds: ReadonlySet<string>;
 }
 
 /** A call's input as it is sent, or null when it has none that can be sent (never matched here). */
@@ -659,29 +642,12 @@ export function mapSystemWithMarks(systemPrompts: readonly SystemMessage[]): { s
   return { system, origins };
 }
 
-/**
- * For each turn, the ids the tool results of its own step answer: those of the
- * first turn after it that is not an assistant turn, when that turn is a tool
- * result. Read once, from the last turn to the first.
- */
-function answeredInTheirSteps(messages: readonly Message[]): readonly ReadonlySet<string>[] {
-  const answered: ReadonlySet<string>[] = [];
-  let next: ReadonlySet<string> = new Set();
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    answered.push(next);
-    if (message.type !== 'assistant') next = new Set(message.type === 'tool_result' ? message.toolResults.map((result) => result.toolCallId) : []);
-  }
-
-  return answered.reverse();
-}
-
 function mapAssistantMessage(
   message: AssistantMessage,
   items: JsonObject[],
   sources: readonly ToolCall[],
   standIns: Map<JsonObject, ToolCall>,
-  step: Step,
+  callIds: ReadonlySet<string>,
 ): void {
   // The call each of the message's calls stands for, as given (before an
   // answered call's unusable arguments were replaced by none).
@@ -696,7 +662,7 @@ function mapAssistantMessage(
     // arguments would refuse) is replayed as {}, the same replay every other
     // path sends for an answered call with unusable arguments, and is sent
     // only if the request built answers it.
-    refuseForeignBlocks(replay, message.toolCalls, step);
+    refuseForeignBlocks(replay, message.toolCalls, callIds);
     // Every stored block is checked, whether or not it is sent.
     refuseAmbiguousStoredContent(replay.filter(isJsonObject));
     const stored = replayContentBlocks(replay);

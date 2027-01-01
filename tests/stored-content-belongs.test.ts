@@ -81,26 +81,18 @@ describe('anthropic: stored content blocks that do not belong to their turn are 
 });
 
 describe('a stored tool_use on a turn that makes no call', () => {
-  it('anthropic: is sent as stored when a result answers it in the turn right after it, its own step (the reference replay)', async () => {
+  it('anthropic: is refused though a result answers it in the turn right after it, and nothing is sent', async () => {
     const blocks = [{ type: 'thinking', thinking: 'Owned thought', signature: 'synthetic-owned-opaque-\u03b1+/=' }, use('call_owned_replay', 'lookup', {})];
-    const outcome = await send('anthropic', [
+    expect(await send('anthropic', [
       U('Owned replay fixture'),
       A([], { content_blocks: blocks }, 'Legacy fallback must not duplicate replay'),
       R(new ToolResult('call_owned_replay', 'lookup', {}, 'owned result')),
-    ]);
-    expect(outcome).toMatchObject({ code: null, requests: 1 });
-    expect(conversation('anthropic', outcome.raw)).toEqual([
-      { role: 'user', content: [{ type: 'text', text: 'Owned replay fixture' }] },
-      { role: 'assistant', content: blocks },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_owned_replay', content: 'owned result' }] },
-    ]);
+    ])).toMatchObject(refused);
   });
 
-  it('anthropic: is sent as stored beside the turn\'s own call when both are answered in the turn right after it', async () => {
+  it('anthropic: is refused beside the turn\'s own call though both are answered in the turn right after it, and nothing is sent', async () => {
     const blocks = [use('toolu_1', 'lookup', { q: 'a' }), use('toolu_x', 'other', { all: true })];
-    const outcome = await send('anthropic', [U(), A([new ToolCall('toolu_1', 'lookup', { q: 'a' })], { content_blocks: blocks }), R(new ToolResult('toolu_1', 'lookup', {}, 'ok'), new ToolResult('toolu_x', 'other', {}, 'done')), U()]);
-    expect(outcome).toMatchObject({ code: null, requests: 1 });
-    expect((conversation('anthropic', outcome.raw) as JsonObject[])[1]).toEqual({ role: 'assistant', content: blocks });
+    expect(await send('anthropic', [U(), A([new ToolCall('toolu_1', 'lookup', { q: 'a' })], { content_blocks: blocks }), R(new ToolResult('toolu_1', 'lookup', {}, 'ok'), new ToolResult('toolu_x', 'other', {}, 'done')), U()])).toMatchObject(refused);
   });
 
   it('anthropic: control, one reusing the id of a call of the request is refused as a repeated id, and nothing is sent', async () => {
@@ -165,8 +157,8 @@ describe('openai: stored output items that do not belong to their turn are refus
 });
 
 describe('every stored tool_use is judged, wherever it sits', () => {
-  it('anthropic: a tool_use no call makes, after the last fallback block and answered in the turn right after it, is sent', async () => {
-    expect(await send('anthropic', [U(), A([], { content_blocks: [{ type: 'fallback' }, use('toolu_x', 'other', { all: true })] }), R(new ToolResult('toolu_x', 'other', {}, 'done')), U()])).toMatchObject({ code: null, requests: 1 });
+  it('anthropic: a tool_use no call makes, after the last fallback block, is refused though the turn right after it answers it', async () => {
+    expect(await send('anthropic', [U(), A([], { content_blocks: [{ type: 'fallback' }, use('toolu_x', 'other', { all: true })] }), R(new ToolResult('toolu_x', 'other', {}, 'done')), U()])).toMatchObject(refused);
   });
 
   it.each([
