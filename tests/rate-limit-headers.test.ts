@@ -80,6 +80,27 @@ describe('reading quota through a title-casing gateway', () => {
     expect(limits[0]?.limit).toBe(200_000);
   });
 
+  it.each([
+    ['1m30s', 90_000],
+    ['6m0s', 360_000],
+    ['1h2m3.5s', 3_723_500],
+    ['20ms', 20],
+    ['1.6s', 1_600],
+  ])('reads the OpenAI reset %s, in as many parts as the service sends', (reset, milliseconds) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_787_656_500 * 1000);
+    const [limit] = openaiLimits({ 'x-ratelimit-limit-tokens': '1', 'x-ratelimit-remaining-tokens': '0', 'x-ratelimit-reset-tokens': reset });
+
+    expect(limit?.resetsAt?.getTime()).toBe(1_787_656_500 * 1000 + milliseconds);
+  });
+
+  it.each(['', '0', '30', 's', '1m30', '1m 30s', '-1s', '1m30s!', '1,5s', '1.s', '\u0661s', `${'9'.repeat(400)}h`])('reports no reset, and keeps the bucket, for the OpenAI reset %j', (reset) => {
+    const [limit] = openaiLimits({ 'x-ratelimit-limit-tokens': '1', 'x-ratelimit-remaining-tokens': '0', 'x-ratelimit-reset-tokens': reset });
+
+    expect(limit?.remaining).toBe(0);
+    expect(limit?.resetsAt).toBeNull();
+  });
+
   it('reads Mistral quota', () => {
     const limits = mistralLimits({
       'RateLimitBySize-Limit': '500000',
